@@ -119,7 +119,7 @@ The transit agency runs buses, sells passes, and takes single fares.
 
 **What the paths show:**
 
-- **Coverage pays only from what the reserve has free.** The reserve kept back from a top-up goes first to that top-up's own chargeback, so in a town with few top-ups a business's coverage pays little or nothing (paths 3 and 4) and the business carries its share until it disputes it. A town's reserve needs volume, or a starting balance, before coverage means much.
+- **Coverage pays only from what the reserve has free.** The reserve kept back from a top-up goes first to that top-up's own chargeback, so in a town with few top-ups a business's coverage pays little or nothing (paths 3 and 4) and the business carries its share until it disputes it. The town can now fund the reserve from accounts its board lists (its treasury's, an insurer's): first-loss money that covers businesses from the start and is never refunded to them as patronage.
 - **The certified merchant is where liability stops.** A certified shop's scam is caught before anything leaves (path 3). An uncertified one's lands on whoever it paid (path 4). That business's wallet now shows how much of a payment its payer was itself paid, and refuses more than the business's cap. Within the cap, the reserve covers the business's share in good faith, and the people in the middle are held from new tickets.
 
 ## The gaps, in order
@@ -132,7 +132,7 @@ The walks share a short list, most important first:
 4. **The swapper for large takings:** the ramp now swaps its credit and carries chargeback claims; what's left is reissuing a merchant's large takings in limited pieces, at a rate set by its record, so a business can spend a big payment in town.
 5. **Recovery:** a lost phone's pass and balance (W9).
 6. **A real provider** behind `Rails`.
-7. **From the fraudster paths:** a young town's reserve, which has little free to cover anyone (path 4). A double spend of card credit is now the card's to pay, credit paid on is shown and capped, and a stolen trade key can be replaced.
+7. **From the fraudster paths:** all four are built: a double spend of card credit is the card's to pay, credit paid on is shown, capped and covered with its passers held, a stolen trade key can be replaced, and a town can fund its reserve. Still open: refusing a held wallet at once through gossip rather than when its tickets run out, and returning a funder's money, which is a board decision.
 
 ## Cost note: circulation
 

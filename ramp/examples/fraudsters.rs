@@ -390,7 +390,7 @@ fn uncertified_scam() -> Outcome {
     outcome(
         "An uncertified scam shop passes visitors' money on to an honest business",
         "at the baker's door, which shows how much came to the payer as a payment and refuses more than its cap; at its cash-out, by the reversal; and the people in the middle are held from new tickets until they come forward".into(),
-        format!("the reserve, in good faith, {} (and {} of the baker's coverage), as far as it was free; the baker {}. In a town this young the reserve has little free (gap 1)", dollars(s.fair), dollars(s.covered), dollars(s.paid())),
+        format!("the reserve, in good faith, {} (and {} of the baker's coverage), as far as it was free; the baker {}. A town this young has little free in its reserve unless its treasury or an insurer funds it, which would have covered the baker in full", dollars(s.fair), dollars(s.covered), dollars(s.paid())),
         "RP20, RP27, RP33",
     )
 }
