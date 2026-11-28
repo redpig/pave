@@ -539,14 +539,14 @@ impl CardRamp {
         self.reversals.push(r);
     }
 
-    /// What the ramp owes against what it holds: credit outstanding that no
-    /// reversal claims, and cash-outs due, less what businesses owe.
+    /// What the ramp owes: credit outstanding that no reversal claims, and
+    /// cash-outs due. What businesses owe isn't counted against it until
+    /// it's netted: a shop that took a scam's money and left may never pay.
     pub fn obligations(&self, node: &Node) -> i64 {
         let outstanding = node.ramp_ledger(&self.info.schema).outstanding() as i64;
         let claimed: u64 = self.reversals.iter().map(|r| r.left).sum();
         let due: u64 = self.cashouts.iter().map(|c| c.due).sum();
-        let owed: u64 = self.businesses.values().map(|b| b.owed).sum();
-        outstanding - claimed as i64 + due as i64 - owed as i64
+        outstanding - claimed as i64 + due as i64
     }
 
     /// Whether a named payment's dispute has settled, and how: `None` while
