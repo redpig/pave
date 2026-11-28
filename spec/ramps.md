@@ -59,6 +59,22 @@ That's 44 bytes in an `OP_RETURN` on Bitcoin, or a storage write on Ethereum. Th
 
 A ramp charges a **fee at the edges**: a part of each deposit or withdrawal, minted or paid to the town's operations key. That pays for boards, clerks and dispute panels, and transfers inside the town stay free, which matters for small local payments. The rate is public on the board and set by vote. Several ramps can serve one town; each is its own clerk with its own pool and schema, so none of them becomes the platform.
 
+The fees are separate terms, each public and set by vote:
+- **an enrollment fee,** flat, once: on a card ramp, from a card's first top-up;
+- **a top-up fee,** which can be nothing up to a cap per card over the trailing epochs, so visitors and residents load credit free;
+- **a cash-out fee,** paid by the businesses that take credit back out, as merchants pay to accept cards today.
+
+**Overages go back.** The fees are set a little above what's needed, so costs that rise don't catch the town short. What isn't needed is returned:
+- **The ramp's reserve** keeps a target: a share of the live credit, or what it paid out over the last few epochs, whichever is more. The hold, and how long it's reckoned over, are voted on.
+- **Each refund period,** whatever the reserve has free beyond that target goes back to the businesses, each by the cash-out fees it paid in the period, and at most those fees: a patronage refund, as co-ops pay one, returning what they overpaid. Anything beyond (expired visitors' credit, say) stays in the reserve for the town to vote on, such as lower fees.
+- **The treasury** follows the same rule as town policy: it holds its operating budget for the epochs the town votes, and returns the rest the same way.
+
+**Expired credit** goes back to the reserve. Credit past its hard expiry can never be spent, so what wasn't cashed out isn't owed. Its backing is the reserve's, and it flows out through the same refund. A wallet should show when its balance expires, and let it be given away first.
+
+Whether a free top-up is sustainable depends on the provider's fee on each top-up, chargeback losses, the town's costs, and how much credit expires unspent. [`sim/ramp_cost_sim.py`](../sim/ramp_cost_sim.py) works out the cash-out fee that breaks even for a few kinds of town, with invented numbers, so read it relatively.
+- **Little breakage:** in a town of residents, free card top-ups need a cash-out fee near 4%, above what merchants pay to take cards, because the provider charges on every top-up. A cheaper way in (a bank transfer, which also can't be charged back) or a small top-up fee closes the gap.
+- **Real breakage:** in a town of visitors who leave credit behind, the fee can be far lower, and the rest goes back to the businesses.
+
 The pool's yield is another possible source. It brings custody and regulatory questions, so it's out of scope here.
 
 ## The unit
@@ -134,7 +150,7 @@ The trust model is weaker than Bitcoin's. Co-signers can't co-sign a bank accoun
     - forged registrations, cash-outs and contests;
     - a restart.
 
-    Bonds from the right and wrong accounts, coverage and allowances, withholding at cash-out, a share refunded or forgiven, and tracing through merges and splits have their own tests.
+    Bonds from the right and wrong accounts, coverage and allowances, withholding at cash-out, a share refunded or forgiven, the enrollment fee and free top-ups, expired credit freeing the reserve, patronage refunds, and tracing through merges and splits have their own tests.
   - **Certified merchants and the respend limit** ([`board/src/merchant.rs`](../board/src/merchant.rs), and the respend check in `pave-protocol`'s acceptance check). [`board/tests/merchant.rs`](../board/tests/merchant.rs) covers:
     - certification and its ration, and another licence refused;
     - a payer's wallet seeing the licence;
@@ -162,6 +178,7 @@ Not yet built:
 - **A ramp daemon.** The rounds run from tests; nothing runs them against a node on a timer yet.
 - **For the card ramp:**
   - **A real provider.** Only `SimPsp` exists.
+  - **The treasury's refund.** Only the ramp's reserve refunds today; the treasury's budget and its return are town policy, not yet code.
   - **The swapper for merchant takings.** It should reissue large takings as limited pieces at a rate set by the merchant's record, and carry any chargeback claim onto the new coins. Today it simply retires what it takes.
   - **Scaling a merchant's limits by its bond.** The registrar sets them by hand.
   - **Swaps.** A swap mints a fresh coin, which would wash a reversal's claim off it. The ramp credit's offline-transfer limit (five hops) and soft expiry (four epochs) force a swap long before a chargeback's months-long window ends, so the ramp must swap its own credit and carry each claim onto the new coin.

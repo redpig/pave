@@ -782,14 +782,28 @@ fn expired_credit_frees_the_reserve() {
 
 #[test]
 fn overages_go_back_to_businesses() {
-    // A 10% reserve, refunded every two epochs above 5% of the credit
-    // outstanding, or the last two epochs' losses. Two businesses cash out;
-    // the surplus goes back by the fees each paid.
+    // A 10% reserve: more surplus than the 80 they paid, so each gets back
+    // its fees, no more; what's beyond stays in the reserve, above its target.
+    assert_eq!(overages(1_000), (60, 20));
+}
+
+#[test]
+fn overages_are_shared_by_fees() {
+    // A 1.7% reserve: 170 kept back of the 10,000, of which the target (5%
+    // of the 1,910 outstanding) holds 95, leaving 75: less than their
+    // fees, shared 3 to 1 as they paid.
+    assert_eq!(overages(170), (75 * 60 / 80, 75 * 20 / 80));
+}
+
+/// A reserve of `reserve_bps`, refunded every two epochs above 5% of the
+/// credit outstanding, or the last two epochs' losses. Two businesses cash
+/// out, fees of 60 and 20. Returns what each was refunded.
+fn overages(reserve_bps: u16) -> (u64, u64) {
     let mut terms = CardTerms::new("Pine dollars", 1_000_000);
-    terms.reserve_bps = 1_000;
+    terms.reserve_bps = reserve_bps;
     terms.refund_period = 2;
     terms.hold_epochs = 2;
-    let (dir, mut town, mut rampn, mut cafe, mut ramp, mut psp, cafe_id) = small_town("patronage", terms);
+    let (dir, mut town, mut rampn, mut cafe, mut ramp, mut psp, cafe_id) = small_town(&format!("patronage-{reserve_bps}"), terms);
     let schema = ramp.info.schema;
     let mut bar = join(&mut town, "bar", &dir, &[]);
     let t = trade(&mut bar, &register_bytes(&schema, "bar-acct")).unwrap();
@@ -819,10 +833,9 @@ fn overages_go_back_to_businesses() {
     let refunds: Vec<(Hash, u64)> = ev.iter().filter_map(|x| match x { CardEvent::Patronage { business, amount } => Some((*business, *amount)), _ => None }).collect();
     assert_eq!(refunds.len(), 2, "{ev:?}");
     let (cafe_r, bar_r) = (refunds.iter().find(|r| r.0 == cafe_id).unwrap().1, refunds.iter().find(|r| r.0 == bar_id).unwrap().1);
-    assert!(bar_r > 0 && 3 * bar_r <= cafe_r && cafe_r <= 3 * bar_r + 3, "by the fees each paid, 3 to 1: {cafe_r} {bar_r}");
-    // What's left free is the target: 5% of what's outstanding, here more than any losses.
+    // What's left free is at least the target.
     let left = ramp.free_reserve(&rampn, &psp, e).unwrap() as u64;
-    assert!(left >= ramp.reserve_target(&rampn, e) && left <= ramp.reserve_target(&rampn, e) + 2, "{left}");
+    assert!(left >= ramp.reserve_target(&rampn, e), "{left}");
     // Besides, their cash-outs: paid within their allowances, or still due.
     let due = |id: Hash| ramp.cashouts.iter().filter(|c| c.business == id).map(|c| c.due).sum::<u64>();
     assert_eq!((psp.paid("cafe-acct") - cafe_r + due(cafe_id), psp.paid("bar-acct") - bar_r + due(bar_id)), (5_940, 1_980));
@@ -831,4 +844,5 @@ fn overages_go_back_to_businesses() {
     ramp.losses.push((e, 5_000));
     assert!(ramp.reserve_target(&rampn, e) >= 5_000);
     let _ = std::fs::remove_dir_all(&dir);
+    (cafe_r, bar_r)
 }

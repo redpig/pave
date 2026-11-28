@@ -917,7 +917,9 @@ impl CardRamp {
 
     /// A patronage refund, if one is due: what the reserve has free beyond
     /// its target goes back to the businesses, each by the cash-out fees it
-    /// paid since the last.
+    /// paid since the last, and at most those fees: it returns what they
+    /// overpaid. Anything beyond stays in the reserve, for the town to vote
+    /// on (lower fees, say).
     pub fn patronage(&mut self, node: &Node, rails: &mut impl Rails, epoch: u32) -> Result<Vec<CardEvent>, String> {
         if self.terms.refund_period == 0 || epoch < self.last_refund + self.terms.refund_period {
             return Ok(vec![]);
@@ -930,7 +932,7 @@ impl CardRamp {
         let mut ev = vec![];
         if surplus > 0 && total > 0 {
             for (id, f) in fees {
-                let share = (surplus as u128 * f as u128 / total as u128) as u64;
+                let share = ((surplus as u128 * f as u128 / total as u128) as u64).min(f);
                 if share > 0 {
                     let account = self.businesses[&id].account.clone();
                     rails.payout(&account, share, "pave patronage refund")?;
