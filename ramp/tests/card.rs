@@ -742,6 +742,9 @@ fn the_board_sets_budget_policy() {
     let mut members: Vec<Node> = (0..3).map(|i| join(&mut town, &format!("member{i}"), &dir, &[])).collect();
     let mut gus = join(&mut town, "gus", &dir, &[]);
     let ids: Vec<Hash> = members.iter_mut().map(|m| pave_board::board::contractor(&m.trade_key().unwrap())).collect();
+    for q in [0, 4] {
+        assert!(ramp.seat_board(Board { members: ids.clone(), quorum: q }).unwrap_err().contains("quorum"));
+    }
     ramp.seat_board(Board { members: ids.clone(), quorum: 2 }).unwrap();
     assert!(ramp.seat_board(Board { members: ids, quorum: 1 }).unwrap_err().contains("already seated"));
     let e = rampn.epoch();
