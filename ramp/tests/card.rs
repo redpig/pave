@@ -946,6 +946,12 @@ fn a_deep_coin_is_swapped() {
     let e = rampn.epoch();
     let outstanding = rampn.ramp_ledger(&schema).outstanding();
     let swap = ramp.swap_invoice(&mut rampn, 700).unwrap();
+    // A payment to any other invoice of the ramp's isn't a swap.
+    let other = rampn.invoice_in(schema, 100, Hash([5; 32])).unwrap();
+    meet(&mut cafe, &mut rampn);
+    let not_swap = pay_record(&mut cafe, &mut rampn, &other);
+    let stranger = cafe.receive().unwrap();
+    assert!(ramp.swap(&mut rampn, &not_swap, stranger).unwrap_err().contains("no swap waiting"));
     let rec = pay_record(&mut vic, &mut rampn, &swap);
     let to = vic.receive().unwrap();
     let (ack, new) = ramp.swap(&mut rampn, &rec, to).unwrap();
@@ -973,6 +979,9 @@ fn a_deep_coin_is_swapped() {
     for n in [&mut rampn, &mut vic] {
         refill(&mut town, n);
     }
+    // What left the mints, swapped or cashed out, isn't counted twice now
+    // they're dead: what the ramp owes doesn't go below nothing.
+    assert!(ramp.obligations(&rampn, rampn.epoch()) >= 0, "{}", ramp.obligations(&rampn, rampn.epoch()));
     let left = common::held(&vic, &schema);
     let swap = ramp.swap_invoice(&mut rampn, left).unwrap();
     assert!(matches!(verdict(&mut vic, &mut rampn, &swap), pave_board::pay::PayVerdict::Refuse(e) if e.contains("CoinExpired")));

@@ -41,7 +41,7 @@ fn a_three_day_pass() {
     std::fs::create_dir_all(&dir).unwrap();
     let mut town = Node::init_town(&dir.join("town"), "test").unwrap();
     let mut agency = join(&mut town, "agency", &dir, &[]);
-    let mut ben = join(&mut town, "ben", &dir, &[2_500, 1]);
+    let mut ben = join(&mut town, "ben", &dir, &[2_500, 1, 1]);
     let mut bus7 = join(&mut town, "bus7", &dir, &[]);
     let mut bus9 = join(&mut town, "bus9", &dir, &[]);
     let mut books = pave_board::transit::Agency::default();
@@ -108,8 +108,9 @@ fn a_three_day_pass() {
     ben.view.apply(&fake).unwrap();
     let forged = Ride { record: fake, history: ben.view.records().to_vec(), terms: terms.clone() };
     assert!(bus9.check_ride(&info, &forged, &books.revoked, "bus 9", t0 + 4 * HOUR).unwrap_err().contains("not one of the agency's passes"));
-    // Nor is one moved with a pass's receipt: it wasn't minted from the agency's budget.
-    let cash = ben.my_coins().into_iter().find(|c| c.amount == 1).unwrap();
+    // Nor is one moved with a pass's receipt: it wasn't minted from the
+    // agency's budget. (Another cent, straight from the town's mint.)
+    let cash = ben.my_coins().into_iter().find(|c| c.amount == 1 && ben.view.creator(&c.state).is_some_and(|r| matches!(r.op, Op::Mint { .. }))).unwrap();
     let as_pass = ben.receive().unwrap();
     let dressed = pave_kernel::sign(ben.view.scheme(), &ben.key, &cash.holder, Op::Transfer { state: cash.state, to: as_pass.clone(), receipt: pave_board::transit::pass_receipt(&terms) });
     ben.view.apply(&dressed).unwrap();
