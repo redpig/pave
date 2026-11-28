@@ -123,5 +123,10 @@ fn a_ramps_float_isnt_outstanding() {
     assert_eq!(ramp.ramp_credits(&schema).len(), 2);
     assert_eq!(ramp.ramp_credit(&schema, &match first.op { Op::Split { receipt, .. } => receipt, _ => panic!() }), Some(first.output(0)));
     assert_eq!(ramp.ramp_mints(&schema).len(), 1, "one refill");
+    // A deposit that empties the float exactly leaves no change: its last
+    // part is the town's fee, which is outstanding like the rest.
+    credit(&mut ramp, &mut alice, "d3", 47_000);
+    let l = ramp.ramp_ledger(&schema);
+    assert_eq!((l.minted, l.float, l.outstanding()), (50_000, 0, 50_000));
     let _ = std::fs::remove_dir_all(&dir);
 }

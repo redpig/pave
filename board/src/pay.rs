@@ -145,7 +145,7 @@ impl Node {
     }
 
     /// Every record in a coin's provenance.
-    pub(crate) fn provenance(&self, state: &Hash) -> Vec<Record> {
+    pub fn provenance(&self, state: &Hash) -> Vec<Record> {
         // In the view's order, so a receiver can apply them one by one.
         let ids: BTreeSet<Hash> = ancestry(&self.view, state).iter().filter_map(|s| self.view.creator(s)).map(|r| r.id()).collect();
         self.view.records().iter().filter(|r| ids.contains(&r.id())).cloned().collect()

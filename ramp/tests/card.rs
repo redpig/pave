@@ -15,7 +15,7 @@ use pave_board::node::Node;
 use pave_kernel::hash::Hash;
 use pave_protocol::gossip;
 use pave_ramp::card::{
-    bond_reference, cashout_bytes, chargeback_subject, contest_bytes, register_bytes, resolution_bytes, share_subject, trade, unbond_bytes, Board, CardEvent, CardRamp, CardTerms, Decision, Resolution, SimPsp, QUESTION, SHARE_QUESTION,
+    bond_reference, cashout_bytes, chargeback_subject, contest_bytes, register_bytes, resolution_bytes, share_subject, spend_claim, spend_claim_bytes, trade, unbond_bytes, Board, CardEvent, CardRamp, CardTerms, Decision, Resolution, SimPsp, QUESTION, SHARE_QUESTION,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1019,4 +1019,106 @@ fn a_merchants_takings_arent_swapped() {
     let to = cafe.receive().unwrap();
     assert!(ramp.swap(&mut rampn, &rec, to).unwrap_err().contains("cash-out"));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_double_spend_is_the_cards_to_pay() {
+    double_spend(false);
+}
+
+#[test]
+fn a_declined_card_pays_from_its_next_top_up() {
+    double_spend(true);
+}
+
+fn double_spend(declines: bool) {
+    // Vic's phone is copied, and both copies spend his credit offline: at
+    // the café and at the diner. The café's reaches the ramp first. The
+    // diner claims for the coin no one will take, and Vic's card pays it.
+    let (dir, mut town, mut rampn, mut cafe, mut ramp, mut psp, _) = small_town(&format!("double-{declines}"), CardTerms::new("Pine dollars", 1_000_000));
+    let schema = ramp.info.schema;
+    let mut diner = join(&mut town, "diner", &dir, &[]);
+    let t = trade(&mut diner, &register_bytes(&schema, "diner-acct")).unwrap();
+    let diner_id = ramp.register(&rampn, &t, "diner-acct", rampn.epoch()).unwrap();
+    let mut vic = join(&mut town, "vic", &dir, &[]);
+    let mut top_up = |ramp: &mut CardRamp, rampn: &mut Node, psp: &mut SimPsp, town: &mut Node, vic: &mut Node, amount: u64| {
+        let (claim, c) = vic.deposit_claim(&schema).unwrap();
+        let cap = psp.top_up_with("vic's card", amount, c.0);
+        ramp.claim(c, claim).unwrap();
+        (cap, round(ramp, rampn, psp, town))
+    };
+    top_up(&mut ramp, &mut rampn, &mut psp, &mut town, &mut vic, 2_000);
+    meet(&mut vic, &mut rampn);
+    if declines {
+        psp.declines.insert("vic's card".into());
+    }
+    vic.save().unwrap();
+    let mut copy = Node::load(&dir.join("vic")).unwrap();
+    let a = cafe.invoice_in(schema, 1_500, Hash([1; 32])).unwrap();
+    meet(&mut vic, &mut cafe);
+    common::pay(&mut vic, &mut cafe, &a);
+    let b = diner.invoice_in(schema, 1_500, Hash([2; 32])).unwrap();
+    meet(&mut copy, &mut diner);
+    common::pay(&mut copy, &mut diner, &b);
+    meet(&mut cafe, &mut rampn);
+    cash_out(&mut ramp, &mut rampn, &psp, &mut cafe, 1_500);
+    meet(&mut diner, &mut rampn);
+    let coin = diner.my_coins_in(&schema)[0].state;
+
+    // A claim the coin's holder didn't sign is refused; so is one for a coin
+    // no double spend left, and a second claim for the same coin.
+    let mut forged = spend_claim(&mut diner, &schema, &coin).unwrap();
+    forged.holder.sig = trade(&mut cafe, &spend_claim_bytes(&schema, &coin)).unwrap().sig;
+    assert!(ramp.claim_double_spend(&mut rampn, &mut psp, &forged).unwrap_err().contains("holder"));
+    let mut gus = join(&mut town, "gus", &dir, &[]);
+    top_up_other(&mut ramp, &mut rampn, &mut psp, &mut town, &mut gus);
+    let c = cafe.invoice_in(schema, 100, Hash([3; 32])).unwrap();
+    meet(&mut gus, &mut cafe);
+    common::pay(&mut gus, &mut cafe, &c);
+    meet(&mut cafe, &mut rampn);
+    let honest = cafe.my_coins_in(&schema)[0].state;
+    let not_twice = spend_claim(&mut cafe, &schema, &honest).unwrap();
+    assert!(ramp.claim_double_spend(&mut rampn, &mut psp, &not_twice).unwrap_err().contains("doesn't come from a double spend"));
+    let claim = spend_claim(&mut diner, &schema, &coin).unwrap();
+    let ev = ramp.claim_double_spend(&mut rampn, &mut psp, &claim).unwrap();
+    assert!(ramp.claim_double_spend(&mut rampn, &mut psp, &claim).unwrap_err().contains("already"));
+
+    if declines {
+        // His card declines: it owes the diner until it tops up again. That
+        // top-up isn't credited; it pays the diner, and the rest goes back.
+        assert_eq!(ev, vec![CardEvent::CardOwes { card: "vic's card".into(), business: diner_id, amount: 1_500 }]);
+        let (cap, ev) = top_up(&mut ramp, &mut rampn, &mut psp, &mut town, &mut vic, 2_000);
+        assert!(ev.contains(&CardEvent::Refused { capture: cap.clone(), paid: 1_500, returned: 500 }), "{ev:?}");
+        assert!(!ev.iter().any(|e| matches!(e, CardEvent::Credited(_))), "{ev:?}");
+        assert_eq!(psp.refunds, vec![(cap, 500)]);
+    } else {
+        assert_eq!(ev, vec![CardEvent::CardCharged { card: "vic's card".into(), business: diner_id, amount: 1_500 }]);
+        // Barred: his next top-up goes back whole.
+        let (cap, ev) = top_up(&mut ramp, &mut rampn, &mut psp, &mut town, &mut vic, 2_000);
+        assert!(ev.contains(&CardEvent::Refused { capture: cap.clone(), paid: 0, returned: 2_000 }), "{ev:?}");
+        // If he charges back the ramp's charge, it was never credit: the
+        // reserve pays it.
+        let ch = psp.charges[0].2.clone();
+        let cb = psp.charge_back(&ch, 1_500);
+        round(&mut ramp, &mut rampn, &mut psp, &mut town);
+        psp.decide(&cb, Decision::Lost);
+        let ev = round(&mut ramp, &mut rampn, &mut psp, &mut town);
+        assert!(ev.contains(&CardEvent::FromReserve { chargeback: cb, amount: 1_500 }), "{ev:?}");
+    }
+    // Either way the diner is paid, as a refund: what it took in good faith.
+    let mut all: Vec<&mut Node> = vec![&mut rampn];
+    next_epoch(&mut town, &mut all);
+    round(&mut ramp, &mut rampn, &mut psp, &mut town);
+    assert_eq!(psp.paid("diner-acct"), 1_500);
+    assert_eq!(common::held(&vic, &schema), 460, "nothing more credited to him");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Another visitor's top-up, from a card of its own.
+fn top_up_other(ramp: &mut CardRamp, rampn: &mut Node, psp: &mut SimPsp, town: &mut Node, who: &mut Node) {
+    let (claim, c) = who.deposit_claim(&ramp.info.schema).unwrap();
+    psp.top_up(1_000, c.0);
+    ramp.claim(c, claim).unwrap();
+    round(ramp, rampn, psp, town);
+    meet(who, rampn);
 }

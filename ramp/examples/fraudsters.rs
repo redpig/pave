@@ -14,7 +14,7 @@ use pave_board::pay::{Invoice, PayVerdict};
 use pave_board::transit::{Agency, PassTerms};
 use pave_kernel::hash::Hash;
 use pave_protocol::gossip;
-use pave_ramp::card::{bond_reference, cashout_bytes, contest_bytes, register_bytes, resolution_bytes, trade, Board, CardEvent, CardRamp, CardTerms, Decision, Resolution, SimPsp};
+use pave_ramp::card::{bond_reference, cashout_bytes, contest_bytes, register_bytes, resolution_bytes, spend_claim, trade, Board, CardEvent, CardRamp, CardTerms, Decision, Resolution, SimPsp};
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -438,7 +438,7 @@ fn double_spend() -> Outcome {
     say("7. Two copies of a wallet spend the same credit offline");
     let mut t = Town::new("double");
     let (mut cafe, _) = t.business("cafe", "cafe-acct");
-    let (mut diner, _) = t.business("diner", "diner-acct");
+    let (mut diner, diner_id) = t.business("diner", "diner-acct");
     let mut vic = t.join("vic");
     t.top_up(&mut vic, "vic's card", 2_000);
     // A copy of the phone's storage as it is now.
@@ -462,10 +462,20 @@ fn double_spend() -> Outcome {
     meet(&mut vic, &mut cafe);
     let again = refused(verdict(&mut vic, &mut cafe, &inv));
     see("cafe", &format!("refuses Vic's next payment ({again})"));
+    // The diner claims for the coin no one will take, and Vic's card pays.
+    let coin = diner.my_coins_in(&t.schema)[0].state;
+    let claim = spend_claim(&mut diner, &t.schema, &coin).unwrap();
+    let ev = t.ramp.claim_double_spend(&mut t.rampn, &mut t.psp, &claim).unwrap();
+    assert_eq!(ev, vec![CardEvent::CardCharged { card: "vic's card".into(), business: diner_id, amount: 1_500 }]);
+    see("diner", "claims for the coin, signed as its holder; the ramp follows it back to the state spent twice");
+    see("ramp", &format!("charges {} to the card that state was credit from, for the diner, and bars the card from topping up again", dollars(1_500)));
+    t.epoch(&mut [&mut diner]);
+    t.round();
+    assert_eq!(t.psp.paid("diner-acct"), 1_500);
     outcome(
         "Two copies of a wallet spend the same credit offline",
         "where the two payments' records first meet (here, at the ramp): evidence naming the cheat, which every wallet that hears it then refuses".into(),
-        format!("the diner, {}: the second to cash out holds a coin no one takes. The ramp knows the card that topped it up, and doesn't yet use that", dollars(1_500)),
+        format!("the cheat's card, {}: the diner claims for the coin no one takes, and the ramp charges the card whose credit was spent twice, and bars it. A card that declines pays from its next top-up, which isn't credited", dollars(1_500)),
         "K3, RP32",
     )
 }

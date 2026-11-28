@@ -98,6 +98,12 @@ pub trait Rails {
     /// What the ramp's merchant account holds: under zero after a
     /// chargeback it couldn't cover.
     fn balance(&self) -> Result<i64, String>;
+    /// Charge a card the ramp has on file `amount`, under the terms its
+    /// holder accepted when topping up: the charge's id, or none if the
+    /// card declines.
+    fn charge(&mut self, card: &str, amount: u64, reference: &str) -> Result<Option<String>, String>;
+    /// Give `amount` of a capture back to its card.
+    fn refund(&mut self, capture: &str, amount: u64) -> Result<(), String>;
 }
 
 /// A payment service provider in memory, for tests: cardholders top up,
@@ -109,6 +115,12 @@ pub struct SimPsp {
     chargebacks: Vec<Chargeback>,
     pub responses: Vec<(String, Vec<u8>)>,
     pub payouts: Vec<(String, u64, String)>,
+    /// Cards that decline a charge.
+    pub declines: BTreeSet<String>,
+    /// Charges to cards on file: card, amount, id.
+    pub charges: Vec<(String, u64, String)>,
+    /// Captures given back: capture, amount.
+    pub refunds: Vec<(String, u64)>,
     balance: i64,
     n: u32,
 }
@@ -197,6 +209,22 @@ impl Rails for SimPsp {
 
     fn balance(&self) -> Result<i64, String> {
         Ok(self.balance)
+    }
+
+    fn charge(&mut self, card: &str, amount: u64, _reference: &str) -> Result<Option<String>, String> {
+        if self.declines.contains(card) {
+            return Ok(None);
+        }
+        let id = self.id("ch");
+        self.charges.push((card.into(), amount, id.clone()));
+        self.balance += amount as i64;
+        Ok(Some(id))
+    }
+
+    fn refund(&mut self, capture: &str, amount: u64) -> Result<(), String> {
+        self.refunds.push((capture.into(), amount));
+        self.balance -= amount as i64;
+        Ok(())
     }
 }
 
@@ -313,6 +341,58 @@ pub fn chargeback_subject(chargeback: &str, payment: &Hash) -> Hash {
 /// The subject of a business's dispute about its share of a chargeback.
 pub fn share_subject(chargeback: &str, business: &Hash) -> Hash {
     hash_of("pave/ramp/card/share/v1", &(chargeback, business))
+}
+
+/// What a business signs, with its trade key and as the coin's holder, to
+/// claim for a coin of the ramp's credit that a double spend left it
+/// holding.
+pub fn spend_claim_bytes(schema: &Hash, coin: &Hash) -> Vec<u8> {
+    encode(&("pave/ramp/card/double-spend/v1", schema, coin))
+}
+
+/// A business's claim for a coin no one will take: the other payment from
+/// the same state reached the ramp first. The coin, its provenance, and
+/// signatures by the business's trade key and by the coin's holder.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SpendClaim {
+    pub coin: Hash,
+    pub records: Vec<Record>,
+    pub trade: Trade,
+    pub holder: Trade,
+}
+
+/// Business: claim for `coin`, which a double spend left this wallet
+/// holding.
+pub fn spend_claim(node: &mut Node, schema: &Hash, coin: &Hash) -> Result<SpendClaim, String> {
+    let c = node.view.coin(coin).filter(|c| node.mine.contains(&c.holder)).cloned().ok_or("this wallet doesn't hold that coin")?;
+    let bytes = spend_claim_bytes(schema, coin);
+    let t = trade(node, &bytes)?;
+    let sig = node.view.scheme().sign(&node.key, &c.holder, &bytes, None);
+    Ok(SpendClaim { coin: *coin, records: node.provenance(coin), trade: t, holder: Trade { key: c.holder, sig } })
+}
+
+/// What a card owes a business for credit of its that was spent twice.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Debt {
+    pub card: String,
+    pub business: Hash,
+    pub left: u64,
+}
+
+/// Double spends of the ramp's credit, made the card's to pay.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Spends {
+    /// Coins claimed for, each once.
+    pub claimed: BTreeSet<Hash>,
+    /// What cards owe, where a charge was declined.
+    pub debts: Vec<Debt>,
+    /// Cards whose credit was spent twice: their top-ups aren't credited,
+    /// but pay what they owe, and the rest goes back to the card.
+    pub barred: BTreeSet<String>,
+    /// Top-ups from barred cards, already handled.
+    pub refused: BTreeSet<String>,
+    /// The ramp's own charges to cards, which a cardholder may charge back.
+    pub charges: BTreeSet<String>,
 }
 
 /// What a cardholder's dispute asks. Yes: the business pays.
@@ -453,6 +533,13 @@ pub enum CardEvent {
     Patronage { business: Hash, amount: u64 },
     /// A board resolution's terms in force from this round.
     Adopted { number: u32 },
+    /// A card charged for its credit that was spent twice, for a business.
+    CardCharged { card: String, business: Hash, amount: u64 },
+    /// A card that declined: what it owes a business until it tops up again.
+    CardOwes { card: String, business: Hash, amount: u64 },
+    /// A top-up from a barred card: what it paid of the card's debts, and
+    /// what went back to it.
+    Refused { capture: String, paid: u64, returned: u64 },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -482,6 +569,8 @@ struct SavedCard {
     swaps: Vec<(pave_kernel::Credential, u64)>,
     #[serde(default)]
     swapped: Vec<Hash>,
+    #[serde(default)]
+    spends: Spends,
 }
 
 pub struct CardRamp {
@@ -511,6 +600,7 @@ pub struct CardRamp {
     swaps: Vec<(pave_kernel::Credential, u64)>,
     /// Coins taken in swaps, retired.
     pub swapped: Vec<Hash>,
+    pub spends: Spends,
     path: PathBuf,
     vault: std::sync::Mutex<Box<dyn Keystore>>,
 }
@@ -524,7 +614,7 @@ impl CardRamp {
         ramp_node.set_retires(true)?;
         let schema = town.issue_ramp_budget(&terms.label, terms.budget, holder.clone())?;
         let info = RampInfo { label: terms.label.clone(), schema, key: holder, fee_bps: terms.fee_bps, treasury, chain: "card".into(), pool: "the ramp's merchant account".into(), min_conf: 0, float: terms.float };
-        let r = CardRamp { info, terms, claims: BTreeMap::new(), businesses: BTreeMap::new(), cashouts: vec![], cases: vec![], reversals: vec![], shares: vec![], transfers: BTreeSet::new(), cards: BTreeMap::new(), losses: vec![], last_refund: 0, board: None, pending: vec![], adopted: 0, swaps: vec![], swapped: vec![], path: path.into(), vault: std::sync::Mutex::new(Box::new(keystore(path)?)) };
+        let r = CardRamp { info, terms, claims: BTreeMap::new(), businesses: BTreeMap::new(), cashouts: vec![], cases: vec![], reversals: vec![], shares: vec![], transfers: BTreeSet::new(), cards: BTreeMap::new(), losses: vec![], last_refund: 0, board: None, pending: vec![], adopted: 0, swaps: vec![], swapped: vec![], spends: Spends::default(), path: path.into(), vault: std::sync::Mutex::new(Box::new(keystore(path)?)) };
         r.save()?;
         Ok(r)
     }
@@ -550,6 +640,7 @@ impl CardRamp {
             adopted: s.adopted,
             swaps: s.swaps,
             swapped: s.swapped,
+            spends: s.spends,
             path: path.into(),
             vault: std::sync::Mutex::new(Box::new(vault)),
         })
@@ -574,6 +665,7 @@ impl CardRamp {
             adopted: self.adopted,
             swaps: self.swaps.clone(),
             swapped: self.swapped.clone(),
+            spends: self.spends.clone(),
         };
         write_sealed(&mut **self.vault.lock().unwrap(), &self.path, &encode(&s))
     }
@@ -664,6 +756,9 @@ impl CardRamp {
         let mut out = vec![];
         for c in rails.captures()? {
             let Some(claim) = self.claims.get(&Hash(c.reference)).cloned() else { continue };
+            if self.spends.barred.contains(&c.card) {
+                continue;
+            }
             let dep = self.deposit(&c);
             if !credited.insert(deposit_receipt(&dep)) {
                 continue;
@@ -867,6 +962,133 @@ impl CardRamp {
         self.collect(node, i, epoch, balance, &mut ev);
         self.save()?;
         Ok((ack, ev))
+    }
+
+    /// A business claims for a coin a double spend left it holding: the
+    /// other payment from the same state reached the ramp first, so no one
+    /// will take it. The coin must come, through the records given, from a
+    /// payment the ramp holds evidence of: two payments from one state. The
+    /// card whose credit that state was is charged for it, for the
+    /// business, and barred from topping up again; if it declines, what it
+    /// owes waits for its next top-up.
+    pub fn claim_double_spend(&mut self, node: &mut Node, rails: &mut impl Rails, claim: &SpendClaim) -> Result<Vec<CardEvent>, String> {
+        let bytes = spend_claim_bytes(&self.info.schema, &claim.coin);
+        let business = Self::signed(node, &claim.trade, &bytes)?;
+        if !self.businesses.contains_key(&business) {
+            return Err("not a registered business".into());
+        }
+        if !node.view.scheme().verify(&claim.holder.key, &bytes, None, &claim.holder.sig) {
+            return Err("not signed by the coin's holder".into());
+        }
+        if self.spends.claimed.contains(&claim.coin) {
+            return Err("that coin was already claimed for".into());
+        }
+        for r in &claim.records {
+            let _ = node.view.apply(r);
+        }
+        // Back from the coin, through the records given, to the payment
+        // that spent a state already spent in the ramp's view.
+        let mut made: BTreeMap<Hash, (&Record, pave_kernel::Credential, Option<u64>)> = BTreeMap::new();
+        for r in &claim.records {
+            match &r.op {
+                Op::Transfer { to, .. } => {
+                    made.insert(r.output(0), (r, to.clone(), None));
+                }
+                Op::Split { parts, .. } => {
+                    for (i, (a, to)) in parts.iter().enumerate() {
+                        made.insert(r.output(i as u32), (r, to.clone(), Some(*a)));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let (_, holder, mut value) = made.get(&claim.coin).cloned().ok_or("the coin isn't in the records given")?;
+        if holder != claim.holder.key {
+            return Err("not signed by the coin's holder".into());
+        }
+        let twice: BTreeSet<Hash> = node.view.evidence().map(|e| e.basename).collect();
+        let mut at = claim.coin;
+        let spent = loop {
+            let (rec, _, _) = made.get(&at).ok_or("the coin doesn't come from a double spend the ramp knows of")?;
+            let from = *rec.op.consumes().first().ok_or("not a payment")?;
+            if twice.contains(&from) && node.view.creator(&rec.output(0)).map(|r| r.id()) != Some(rec.id()) {
+                break from;
+            }
+            at = from;
+            if value.is_none() {
+                value = made.get(&at).and_then(|m| m.2);
+            }
+        };
+        let (_, worth) = node.traced(&spent, &BTreeMap::new());
+        let amount = value.unwrap_or(worth).min(worth);
+        // Whose card credit the state spent twice was.
+        let mut shares: Vec<(String, u64)> = vec![];
+        for c in rails.captures()? {
+            if let Some(root) = self.credited(node, rails, &c.id)? {
+                let v = node.traced(&root, &BTreeMap::new()).1;
+                let s = node.traced(&spent, &BTreeMap::from([(root, v)])).0;
+                if s > 0 {
+                    shares.push((c.card.clone(), s));
+                }
+            }
+        }
+        let total: u64 = shares.iter().map(|(_, s)| s).sum();
+        if total == 0 {
+            return Err("that state wasn't card credit".into());
+        }
+        let mut parts: Vec<(String, u64)> = shares.iter().map(|(c, s)| (c.clone(), (amount as u128 * *s as u128 / total as u128) as u64)).collect();
+        parts[0].1 += amount - parts.iter().map(|(_, a)| a).sum::<u64>();
+        let mut ev = vec![];
+        for (card, part) in parts.into_iter().filter(|(_, a)| *a > 0) {
+            self.spends.barred.insert(card.clone());
+            match rails.charge(&card, part, &format!("pave double spend {:?}", claim.coin))? {
+                Some(id) => {
+                    self.spends.charges.insert(id);
+                    self.businesses.get_mut(&business).unwrap().refund += part;
+                    ev.push(CardEvent::CardCharged { card, business, amount: part });
+                }
+                None => {
+                    self.spends.debts.push(Debt { card: card.clone(), business, left: part });
+                    ev.push(CardEvent::CardOwes { card, business, amount: part });
+                }
+            }
+        }
+        self.spends.claimed.insert(claim.coin);
+        self.save()?;
+        Ok(ev)
+    }
+
+    /// Top-ups from barred cards since they were barred: each pays what
+    /// its card owes, and the rest goes back to it. None of it is credited.
+    fn refuse_barred(&mut self, node: &Node, rails: &mut impl Rails) -> Result<Vec<CardEvent>, String> {
+        let mut ev = vec![];
+        if self.spends.barred.is_empty() {
+            return Ok(ev);
+        }
+        let credited = node.ramp_credits(&self.info.schema);
+        for c in rails.captures()? {
+            if !self.spends.barred.contains(&c.card) || self.spends.refused.contains(&c.id) || credited.contains_key(&deposit_receipt(&self.deposit(&c))) {
+                continue;
+            }
+            let mut left = c.amount;
+            for d in self.spends.debts.iter_mut().filter(|d| d.card == c.card && d.left > 0) {
+                let take = d.left.min(left);
+                d.left -= take;
+                left -= take;
+                if let Some(b) = self.businesses.get_mut(&d.business) {
+                    b.refund += take;
+                }
+            }
+            if left > 0 {
+                rails.refund(&c.id, left)?;
+            }
+            self.spends.refused.insert(c.id.clone());
+            ev.push(CardEvent::Refused { capture: c.id, paid: c.amount - left, returned: left });
+        }
+        if !ev.is_empty() {
+            self.save()?;
+        }
+        Ok(ev)
     }
 
     /// A holder asks to swap a coin of `amount`: an invoice to pay it to.
@@ -1160,6 +1382,14 @@ impl CardRamp {
                 self.cases[i].done = true;
                 continue;
             }
+            // The ramp's own charge for a double spend, charged back: it
+            // was never credit, and the reserve pays it.
+            if self.spends.charges.contains(&cb.payment) {
+                ev.push(CardEvent::FromReserve { chargeback: cb.id.clone(), amount: cb.amount });
+                self.losses.push((epoch, cb.amount));
+                self.cases[i].done = true;
+                continue;
+            }
             // Lost: the cardholder has the money back. A payment it named
             // waits for its dispute, for a while.
             let mut ruled_scam = None;
@@ -1235,6 +1465,7 @@ impl CardRamp {
     /// holds beyond its target when that's due.
     pub fn tick(&mut self, node: &mut Node, rails: &mut impl Rails, disputes: &BTreeMap<Hash, Dispute>, epoch: u32) -> Result<Vec<CardEvent>, String> {
         let mut ev = self.in_force(epoch)?;
+        ev.extend(self.refuse_barred(node, rails)?);
         ev.extend(self.scan(node, &*rails, epoch)?.iter().map(|r| CardEvent::Credited(r.id())));
         ev.extend(self.bonds(rails)?);
         ev.extend(self.follow(node, rails, disputes, epoch)?);
