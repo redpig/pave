@@ -277,6 +277,11 @@ pub struct CardTerms {
     /// reached it that way.
     #[serde(default)]
     pub max_cap: u64,
+    /// Accounts the town lets fund the reserve: its treasury's, an
+    /// insurer's. What they send is first-loss money, free to cover
+    /// businesses, and never refunded to them as patronage.
+    #[serde(default)]
+    pub funders: Vec<String>,
 }
 
 impl CardTerms {
@@ -287,7 +292,7 @@ impl CardTerms {
     /// a reserve of 5% of the credit outstanding or seven epochs of what it
     /// paid out.
     pub fn new(label: &str, budget: u64) -> CardTerms {
-        CardTerms { label: label.into(), budget, fee_bps: 100, reserve_bps: 200, allowance: 2_000, trailing: 7, new_account_hold: 1, coverage_bps: 100, dispute_window: 2, topup_bps: 0, enrollment_fee: 0, refund_period: 7, reserve_target_bps: 500, hold_epochs: 7, float: 100_000, max_cap: 5_000 }
+        CardTerms { label: label.into(), budget, fee_bps: 100, reserve_bps: 200, allowance: 2_000, trailing: 7, new_account_hold: 1, coverage_bps: 100, dispute_window: 2, topup_bps: 0, enrollment_fee: 0, refund_period: 7, reserve_target_bps: 500, hold_epochs: 7, float: 100_000, max_cap: 5_000, funders: vec![] }
     }
 }
 
@@ -331,6 +336,11 @@ pub fn contest_bytes(schema: &Hash, chargeback: &str, evidence: &[u8]) -> Vec<u8
 /// What a business signs with its trade key to have its bond back.
 pub fn unbond_bytes(schema: &Hash, epoch: u32) -> Vec<u8> {
     encode(&("pave/ramp/card/unbond/v1", schema, epoch))
+}
+
+/// The reference on a bank transfer that funds a card ramp's reserve.
+pub fn reserve_reference(schema: &Hash) -> [u8; 32] {
+    hash_of("pave/ramp/card/reserve/v1", schema).0
 }
 
 /// What a replacement trade key signs to stand for `business`.
@@ -590,6 +600,8 @@ pub enum CardEvent {
     /// What the reserve paid of a business's share in good faith: it
     /// reached the business through someone else's payment, within its cap.
     GoodFaith { business: Hash, amount: u64 },
+    /// The reserve funded from one of the town's funders' accounts.
+    ReserveFunded { account: String, amount: u64 },
     /// A business's trade key replaced, confirmed by a transfer from this
     /// account, which is its payout account again.
     Rekeyed { business: Hash, account: String },
@@ -632,6 +644,8 @@ struct SavedCard {
     held: Vec<Hash>,
     #[serde(default)]
     keys: Keys,
+    #[serde(default)]
+    funded: Vec<(String, u64)>,
 }
 
 pub struct CardRamp {
@@ -665,6 +679,8 @@ pub struct CardRamp {
     /// Records already reported for holding.
     pub held: BTreeSet<Hash>,
     pub keys: Keys,
+    /// What each funder has put into the reserve.
+    pub funded: BTreeMap<String, u64>,
     path: PathBuf,
     vault: std::sync::Mutex<Box<dyn Keystore>>,
 }
@@ -678,7 +694,7 @@ impl CardRamp {
         ramp_node.set_retires(true)?;
         let schema = town.issue_ramp_budget(&terms.label, terms.budget, holder.clone())?;
         let info = RampInfo { label: terms.label.clone(), schema, key: holder, fee_bps: terms.fee_bps, treasury, chain: "card".into(), pool: "the ramp's merchant account".into(), min_conf: 0, float: terms.float };
-        let r = CardRamp { info, terms, claims: BTreeMap::new(), businesses: BTreeMap::new(), cashouts: vec![], cases: vec![], reversals: vec![], shares: vec![], transfers: BTreeSet::new(), cards: BTreeMap::new(), losses: vec![], last_refund: 0, board: None, pending: vec![], adopted: 0, swaps: vec![], swapped: vec![], spends: Spends::default(), held: BTreeSet::new(), keys: Keys::default(), path: path.into(), vault: std::sync::Mutex::new(Box::new(keystore(path)?)) };
+        let r = CardRamp { info, terms, claims: BTreeMap::new(), businesses: BTreeMap::new(), cashouts: vec![], cases: vec![], reversals: vec![], shares: vec![], transfers: BTreeSet::new(), cards: BTreeMap::new(), losses: vec![], last_refund: 0, board: None, pending: vec![], adopted: 0, swaps: vec![], swapped: vec![], spends: Spends::default(), held: BTreeSet::new(), keys: Keys::default(), funded: BTreeMap::new(), path: path.into(), vault: std::sync::Mutex::new(Box::new(keystore(path)?)) };
         r.save()?;
         Ok(r)
     }
@@ -707,6 +723,7 @@ impl CardRamp {
             spends: s.spends,
             held: s.held.into_iter().collect(),
             keys: s.keys,
+            funded: s.funded.into_iter().collect(),
             path: path.into(),
             vault: std::sync::Mutex::new(Box::new(vault)),
         })
@@ -734,6 +751,7 @@ impl CardRamp {
             spends: self.spends.clone(),
             held: self.held.iter().copied().collect(),
             keys: self.keys.clone(),
+            funded: self.funded.iter().map(|(a, v)| (a.clone(), *v)).collect(),
         };
         write_sealed(&mut **self.vault.lock().unwrap(), &self.path, &encode(&s))
     }
@@ -925,6 +943,12 @@ impl CardRamp {
                 continue;
             }
             let schema = self.info.schema;
+            // The reserve's funding, from an account the town lists.
+            if t.reference == reserve_reference(&schema) && self.terms.funders.contains(&t.from) {
+                *self.funded.entry(t.from.clone()).or_default() += t.amount;
+                ev.push(CardEvent::ReserveFunded { account: t.from, amount: t.amount });
+                continue;
+            }
             // A transfer confirming a replacement trade key: from the payout
             // account, or, for `trailing` epochs after the account changed,
             // only from the account before.
@@ -1492,7 +1516,10 @@ impl CardRamp {
         }
         let since = self.last_refund;
         self.last_refund = epoch;
-        let surplus = (self.free_reserve(node, rails, epoch)? - self.reserve_target(node, epoch) as i64).max(0) as u64;
+        // What the town's funders put in is first-loss money, theirs, and
+        // never refunded to businesses: what's over is beyond it too.
+        let funded: u64 = self.funded.values().sum();
+        let surplus = (self.free_reserve(node, rails, epoch)? - self.reserve_target(node, epoch) as i64 - funded as i64).max(0) as u64;
         let fees: Vec<(Hash, u64)> = self.businesses.iter().map(|(id, b)| (*id, b.fees.iter().filter(|(e, _)| *e >= since && *e < epoch).map(|(_, f)| f).sum())).filter(|(_, f)| *f > 0).collect();
         let total: u64 = fees.iter().map(|(_, f)| f).sum();
         let mut ev = vec![];

@@ -378,6 +378,7 @@ fn uncertified_scam() -> Outcome {
     let s = t.ramp.shares.iter().find(|s| s.chargeback == cb && s.business == baker_id).cloned().unwrap();
     assert_eq!(s.covered + s.fair + s.paid(), 2_871, "the baker's cash-out, after the fee");
     assert!(s.fair > 0, "{s:?}");
+    assert!(s.paid() > 0, "a young town's reserve covers only as far as it's free: {s:?}");
     see("ramp", &format!("vic's chargeback follows the money to the baker: {} from its coverage, {} in good faith, {} its own", dollars(s.covered), dollars(s.fair), dollars(s.paid())));
     // The pop-up, in the middle, is reported and held from new tickets.
     let holds: Vec<_> = ev.iter().filter_map(|e| match e { CardEvent::Hold { record } => Some(record.clone()), _ => None }).collect();

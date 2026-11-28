@@ -15,7 +15,7 @@ use pave_board::node::Node;
 use pave_kernel::hash::Hash;
 use pave_protocol::gossip;
 use pave_ramp::card::{
-    bond_reference, cashout_bytes, chargeback_subject, contest_bytes, register_bytes, resolution_bytes, share_subject, spend_claim, spend_claim_bytes, trade, cap_bytes, rekey_bytes, rekey_reference, unbond_bytes, Board, CardEvent, CardRamp, CardTerms, Decision, Resolution, SimPsp, QUESTION, SHARE_QUESTION,
+    bond_reference, cashout_bytes, chargeback_subject, contest_bytes, register_bytes, resolution_bytes, share_subject, spend_claim, spend_claim_bytes, trade, cap_bytes, rekey_bytes, rekey_reference, reserve_reference, unbond_bytes, Board, CardEvent, CardRamp, CardTerms, Decision, Resolution, SimPsp, QUESTION, SHARE_QUESTION,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1314,5 +1314,57 @@ fn a_copied_wallet_loses_its_trade_key() {
     round(&mut ramp, &mut rampn, &mut psp, &mut town);
     assert_eq!((psp.paid("cafe-acct"), psp.paid("thief-acct"), psp.paid("thief2-acct")), (1_980, 0, 1), "the thief got back only its own cent");
     assert_eq!(ramp.businesses[&cafe_id].bond, 1, "the café's cent is held as its bond");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_funded_reserve_covers_a_young_town() {
+    // A new town's reserve has little free: what a top-up keeps back goes
+    // to its own chargeback first. The town's treasury funds it, as an
+    // insurer could, and the baker downstream of a pop-up is covered in
+    // full. What the treasury put in is never refunded to businesses.
+    let mut terms = CardTerms::new("Pine dollars", 1_000_000);
+    terms.funders = vec!["town-treasury".into()];
+    terms.refund_period = 2;
+    let (dir, mut town, mut rampn, _cafe, mut ramp, mut psp, _) = small_town("funded", terms);
+    let schema = ramp.info.schema;
+    psp.bank_transfer("town-treasury", 50_000, reserve_reference(&schema));
+    psp.bank_transfer("someone-else", 1_000, reserve_reference(&schema));
+    let ev = round(&mut ramp, &mut rampn, &mut psp, &mut town);
+    assert!(ev.contains(&CardEvent::ReserveFunded { account: "town-treasury".into(), amount: 50_000 }), "{ev:?}");
+    assert!(ev.contains(&CardEvent::Returned { account: "someone-else".into(), amount: 1_000 }), "only from an account the town lists: {ev:?}");
+    let mut baker = join(&mut town, "baker", &dir, &[]);
+    let t = trade(&mut baker, &register_bytes(&schema, "baker-acct")).unwrap();
+    let baker_id = ramp.register(&rampn, &t, "baker-acct", rampn.epoch()).unwrap();
+    let t = trade(&mut baker, &cap_bytes(&schema, 5_000)).unwrap();
+    ramp.set_cap(&rampn, &t, 5_000).unwrap();
+    baker.set_exposure_cap(&schema, Some(5_000)).unwrap();
+    let mut vic = join(&mut town, "vic", &dir, &[]);
+    let cap = top_up_with(&mut ramp, &mut rampn, &mut psp, &mut town, &mut vic, "vic's card", 3_000);
+    let mut popup = join(&mut town, "popup", &dir, &[]);
+    let pass = |from: &mut Node, to: &mut Node, memo: u8| {
+        meet(from, to);
+        let inv = to.invoice_in(schema, 2_900, Hash([memo; 32])).unwrap();
+        common::pay(from, to, &inv);
+    };
+    pass(&mut vic, &mut popup, 1);
+    pass(&mut popup, &mut baker, 2);
+    meet(&mut baker, &mut rampn);
+    cash_out(&mut ramp, &mut rampn, &psp, &mut baker, 2_900);
+    let cb = psp.charge_back(&cap, 3_000);
+    round(&mut ramp, &mut rampn, &mut psp, &mut town);
+    psp.decide(&cb, Decision::Lost);
+    round(&mut ramp, &mut rampn, &mut psp, &mut town);
+    let b = ramp.shares.iter().find(|s| s.chargeback == cb && s.business == baker_id).cloned().unwrap();
+    assert_eq!((b.covered + b.fair, b.paid()), (2_871, 0), "covered in full: {b:?}");
+    // Refund periods pass with no more losses: what's free is the
+    // treasury's money, not an overage, so nothing goes out as patronage.
+    let mut ev = vec![];
+    for _ in 0..4 {
+        let mut all: Vec<&mut Node> = vec![&mut rampn];
+        next_epoch(&mut town, &mut all);
+        ev.extend(round(&mut ramp, &mut rampn, &mut psp, &mut town));
+    }
+    assert!(!ev.iter().any(|e| matches!(e, CardEvent::Patronage { .. })), "{ev:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
