@@ -15,7 +15,7 @@ use pave_board::node::Node;
 use pave_kernel::hash::Hash;
 use pave_protocol::gossip;
 use pave_ramp::card::{
-    bond_reference, cashout_bytes, chargeback_subject, contest_bytes, register_bytes, share_subject, trade, unbond_bytes, CardEvent, CardRamp, CardTerms, Decision, SimPsp, QUESTION, SHARE_QUESTION,
+    bond_reference, cashout_bytes, chargeback_subject, contest_bytes, register_bytes, resolution_bytes, share_subject, trade, unbond_bytes, Board, CardEvent, CardRamp, CardTerms, Decision, Resolution, SimPsp, QUESTION, SHARE_QUESTION,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -167,6 +167,7 @@ fn card_visitors() {
     terms.reserve_bps = 1_000;
     terms.allowance = 1_000;
     terms.coverage_bps = 1_000;
+    terms.topup_bps = 100;
     let mut ramp = CardRamp::open(&mut town, &mut rampn, terms, treasury, &state).unwrap();
     meet(&mut rampn, &mut town);
     let schema = ramp.info.schema;
@@ -516,6 +517,7 @@ fn bonds_come_from_the_payout_account() {
     let treasury = rampn.receive().unwrap();
     let mut terms = CardTerms::new("Pine dollars", 1_000_000);
     terms.trailing = 3;
+    terms.topup_bps = 100;
     // Coverage of half what a business cashes out: more than the reserve
     // has free here.
     terms.coverage_bps = 5_000;
@@ -704,42 +706,87 @@ fn small_town(name: &str, terms: CardTerms) -> (std::path::PathBuf, Node, Node, 
 }
 
 #[test]
-fn enrollment_and_free_top_ups() {
-    // A 500 enrollment fee once per card, the first 2,000 of credit free
-    // over the trailing epochs, and 1% beyond.
+fn enrollment_once_and_top_ups_free() {
+    // A 500 enrollment fee once per card; top-ups otherwise free, however
+    // much and however often.
     let mut terms = CardTerms::new("Pine dollars", 1_000_000);
     terms.enrollment_fee = 500;
-    terms.free_topup = 2_000;
-    terms.trailing = 3;
     let (dir, mut town, mut rampn, _cafe, mut ramp, mut psp, _) = small_town("fees", terms);
     let schema = ramp.info.schema;
     let mut vic = join(&mut town, "vic", &dir, &[]);
     let top_up = |ramp: &mut CardRamp, rampn: &mut Node, psp: &mut SimPsp, town: &mut Node, vic: &mut Node, card: &str, amount: u64| {
+        let before = common::held(vic, &schema);
         let (claim, c) = vic.deposit_claim(&schema).unwrap();
         psp.top_up_with(card, amount, c.0);
         ramp.claim(c, claim).unwrap();
         round(ramp, rampn, psp, town);
         meet(vic, rampn);
-        common::held(vic, &schema)
+        common::held(vic, &schema) - before
     };
-    // 1,500 less the 2% reserve is 1,470 of credit: free, but the card's first, so 500 to join.
+    // 1,500 less the 2% reserve is 1,470 of credit, less 500 to join.
     assert_eq!(top_up(&mut ramp, &mut rampn, &mut psp, &mut town, &mut vic, "vic's card", 1_500), 970);
-    // Another 1,470: 530 of the 2,000 left free, 1% of the other 940.
-    assert_eq!(top_up(&mut ramp, &mut rampn, &mut psp, &mut town, &mut vic, "vic's card", 1_500) - 970, 1_470 - 9);
+    for amount in [1_500, 20_000] {
+        assert_eq!(top_up(&mut ramp, &mut rampn, &mut psp, &mut town, &mut vic, "vic's card", amount), amount - amount / 50, "free after joining");
+    }
     // Another card joins once too.
-    assert_eq!(top_up(&mut ramp, &mut rampn, &mut psp, &mut town, &mut vic, "vic's other card", 1_000), 970 + 1_461 + 980 - 500);
-    // Once the trailing epochs pass, the first card's allowance is free again.
-    for _ in 0..3 {
-        town.roll_epoch(Default::default(), Default::default()).unwrap();
-        let mut all: Vec<&mut Node> = vec![&mut rampn, &mut vic];
-        next_epoch(&mut town, &mut all);
+    assert_eq!(top_up(&mut ramp, &mut rampn, &mut psp, &mut town, &mut vic, "vic's other card", 1_000), 980 - 500);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_board_sets_budget_policy() {
+    // A board of three, two to a quorum, adopts a budget policy: a 2%
+    // cash-out fee and a 1% top-up fee from the next epoch.
+    let (dir, mut town, mut rampn, mut cafe, mut ramp, mut psp, _) = small_town("board", CardTerms::new("Pine dollars", 1_000_000));
+    let schema = ramp.info.schema;
+    let mut members: Vec<Node> = (0..3).map(|i| join(&mut town, &format!("member{i}"), &dir, &[])).collect();
+    let mut gus = join(&mut town, "gus", &dir, &[]);
+    let ids: Vec<Hash> = members.iter_mut().map(|m| pave_board::board::contractor(&m.trade_key().unwrap())).collect();
+    ramp.seat_board(Board { members: ids.clone(), quorum: 2 }).unwrap();
+    assert!(ramp.seat_board(Board { members: ids, quorum: 1 }).unwrap_err().contains("already seated"));
+    let e = rampn.epoch();
+    let mut terms = ramp.terms.clone();
+    terms.fee_bps = 200;
+    terms.topup_bps = 100;
+    let r = Resolution { number: 1, from: e + 1, terms };
+    let bytes = resolution_bytes(&schema, &r);
+    let sig = |n: &mut Node| trade(n, &bytes).unwrap();
+    let (s0, s1, sg) = (sig(&mut members[0]), sig(&mut members[1]), sig(&mut gus));
+    assert!(ramp.adopt(&rampn, &r, std::slice::from_ref(&s0)).unwrap_err().contains("1 of the board signed; 2 needed"));
+    assert!(ramp.adopt(&rampn, &r, &[s0.clone(), s0.clone()]).unwrap_err().contains("1 of the board"), "a member counts once");
+    assert!(ramp.adopt(&rampn, &r, &[s0.clone(), sg]).unwrap_err().contains("1 of the board"), "only members count");
+    let mut other = r.clone();
+    other.from = e + 5;
+    let forged = trade(&mut members[1], &resolution_bytes(&schema, &other)).unwrap();
+    assert!(ramp.adopt(&rampn, &r, &[s0.clone(), forged]).unwrap_err().contains("1 of the board"), "signed for other terms");
+    ramp.adopt(&rampn, &r, &[s0.clone(), s1.clone()]).unwrap();
+    assert!(ramp.adopt(&rampn, &r, &[s0.clone(), s1.clone()]).unwrap_err().contains("no newer"));
+    for bad in [|t: &mut CardTerms| t.label = "Other dollars".into(), |t: &mut CardTerms| t.budget += 1, |t: &mut CardTerms| t.reserve_bps = 10_001] {
+        let mut t = r.terms.clone();
+        bad(&mut t);
+        let r2 = Resolution { number: 2, from: e + 1, terms: t };
+        let b = resolution_bytes(&schema, &r2);
+        let sigs = [trade(&mut members[0], &b).unwrap(), trade(&mut members[2], &b).unwrap()];
+        assert!(ramp.adopt(&rampn, &r2, &sigs).is_err());
     }
-    for n in [&mut rampn, &mut vic] {
-        refill(&mut town, n);
-    }
-    let before = common::held(&vic, &schema);
-    assert_eq!(top_up(&mut ramp, &mut rampn, &mut psp, &mut town, &mut vic, "vic's card", 1_000) - before, 980);
-    assert_eq!(ramp.topup_fee("vic's card", 0, rampn.epoch()), 0);
+    // Not before its epoch: a cash-out now pays the old 1%.
+    assert!(!round(&mut ramp, &mut rampn, &mut psp, &mut town).iter().any(|e| matches!(e, CardEvent::Adopted { .. })));
+    assert_eq!(ramp.info.fee_bps, 100);
+    // Across a restart, and then in force.
+    drop(ramp);
+    let mut ramp = CardRamp::load(&dir.join("card.state")).unwrap();
+    let mut all: Vec<&mut Node> = vec![&mut rampn, &mut cafe];
+    next_epoch(&mut town, &mut all);
+    assert!(round(&mut ramp, &mut rampn, &mut psp, &mut town).contains(&CardEvent::Adopted { number: 1 }));
+    assert_eq!((ramp.terms.fee_bps, ramp.info.fee_bps, ramp.terms.topup_bps, ramp.adopted), (200, 200, 100, 1));
+    // A top-up now pays 1%: 1,000 less the 2% reserve is 980, less 9.
+    let mut vic = join(&mut town, "vic", &dir, &[]);
+    let (claim, c) = vic.deposit_claim(&schema).unwrap();
+    psp.top_up(1_000, c.0);
+    ramp.claim(c, claim).unwrap();
+    round(&mut ramp, &mut rampn, &mut psp, &mut town);
+    meet(&mut vic, &mut rampn);
+    assert_eq!(common::held(&vic, &schema), 971);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -775,7 +822,8 @@ fn expired_credit_frees_the_reserve() {
     let later = rampn.epoch();
     assert_eq!(ramp.expired(&rampn, later).len(), 1);
     // 980 minted (1,000 less 20 kept back): 600 of it cashed out, and the
-    // other 380 (Vic's 370 and the treasury's 9 and 1) is dead.
+    // other 380 is dead: Vic's leftover and the treasury's fee on the
+    // cash-out.
     assert_eq!(ramp.free_reserve(&rampn, &psp, later).unwrap() - free, 980 - 600);
     let _ = std::fs::remove_dir_all(&dir);
 }

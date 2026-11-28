@@ -223,10 +223,10 @@ pub struct CardTerms {
     /// Epochs a cardholder who names a payment has to dispute it, before
     /// the chargeback is settled without.
     pub dispute_window: u32,
-    /// The town's share of a top-up, in basis points, beyond what's free.
+    /// The town's share of a top-up, in basis points: none by default, so
+    /// loading credit is free, and nothing tells anyone to load or spend
+    /// less.
     pub topup_bps: u16,
-    /// What a card may top up free over the trailing epochs, of credit.
-    pub free_topup: u64,
     /// Paid once, from a card's first top-up, to the treasury: joining.
     pub enrollment_fee: u64,
     /// Epochs between patronage refunds, or none if 0: what the reserve
@@ -243,13 +243,35 @@ pub struct CardTerms {
 impl CardTerms {
     /// A 1% fee, a 2% reserve, 2,000 an epoch for a new business, seven
     /// epochs of record, a new account held one epoch, coverage of 1%, two
-    /// epochs for a cardholder to dispute a payment it names, top-ups at
-    /// the same 1% with nothing free and no enrollment fee, and overages
-    /// refunded every seven epochs above a reserve of 5% of the credit
-    /// outstanding or seven epochs of what it paid out.
+    /// epochs for a cardholder to dispute a payment it names, free top-ups
+    /// and no enrollment fee, and overages refunded every seven epochs above
+    /// a reserve of 5% of the credit outstanding or seven epochs of what it
+    /// paid out.
     pub fn new(label: &str, budget: u64) -> CardTerms {
-        CardTerms { label: label.into(), budget, fee_bps: 100, reserve_bps: 200, allowance: 2_000, trailing: 7, new_account_hold: 1, coverage_bps: 100, dispute_window: 2, topup_bps: 100, free_topup: 0, enrollment_fee: 0, refund_period: 7, reserve_target_bps: 500, hold_epochs: 7 }
+        CardTerms { label: label.into(), budget, fee_bps: 100, reserve_bps: 200, allowance: 2_000, trailing: 7, new_account_hold: 1, coverage_bps: 100, dispute_window: 2, topup_bps: 0, enrollment_fee: 0, refund_period: 7, reserve_target_bps: 500, hold_epochs: 7 }
     }
+}
+
+/// A budget policy the town's board adopted: the ramp's terms from epoch
+/// `from` on. Numbered, so an older one can't be adopted after a newer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Resolution {
+    pub number: u32,
+    pub from: u32,
+    pub terms: CardTerms,
+}
+
+/// What each board member signs with its trade key to adopt a resolution.
+pub fn resolution_bytes(schema: &Hash, r: &Resolution) -> Vec<u8> {
+    encode(&("pave/ramp/card/resolution/v1", schema, r))
+}
+
+/// The town's board, as the members elected it: their trade keys (as
+/// contractor ids), and how many must sign a resolution.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Board {
+    pub members: Vec<Hash>,
+    pub quorum: usize,
 }
 
 /// What a business signs with its trade key to register a payout account.
@@ -424,6 +446,8 @@ pub enum CardEvent {
     Unbonded { business: Hash, amount: u64 },
     /// A business's share of what the reserve held beyond its target.
     Patronage { business: Hash, amount: u64 },
+    /// A board resolution's terms in force from this round.
+    Adopted { number: u32 },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -443,6 +467,12 @@ struct SavedCard {
     losses: Vec<(u32, u64)>,
     #[serde(default)]
     last_refund: u32,
+    #[serde(default)]
+    board: Option<Board>,
+    #[serde(default)]
+    pending: Vec<Resolution>,
+    #[serde(default)]
+    adopted: u32,
 }
 
 pub struct CardRamp {
@@ -462,6 +492,12 @@ pub struct CardRamp {
     /// never credit, relief.
     pub losses: Vec<(u32, u64)>,
     last_refund: u32,
+    /// The town's board, which sets the ramp's terms by resolution.
+    pub board: Option<Board>,
+    /// Resolutions adopted and waiting for their epoch.
+    pub pending: Vec<Resolution>,
+    /// The number of the last resolution in force.
+    pub adopted: u32,
     path: PathBuf,
     vault: std::sync::Mutex<Box<dyn Keystore>>,
 }
@@ -475,7 +511,7 @@ impl CardRamp {
         ramp_node.set_retires(true)?;
         let schema = town.issue_ramp_budget(&terms.label, terms.budget, holder.clone())?;
         let info = RampInfo { label: terms.label.clone(), schema, key: holder, fee_bps: terms.fee_bps, treasury, chain: "card".into(), pool: "the ramp's merchant account".into(), min_conf: 0 };
-        let r = CardRamp { info, terms, claims: BTreeMap::new(), businesses: BTreeMap::new(), cashouts: vec![], cases: vec![], reversals: vec![], shares: vec![], transfers: BTreeSet::new(), cards: BTreeMap::new(), losses: vec![], last_refund: 0, path: path.into(), vault: std::sync::Mutex::new(Box::new(keystore(path)?)) };
+        let r = CardRamp { info, terms, claims: BTreeMap::new(), businesses: BTreeMap::new(), cashouts: vec![], cases: vec![], reversals: vec![], shares: vec![], transfers: BTreeSet::new(), cards: BTreeMap::new(), losses: vec![], last_refund: 0, board: None, pending: vec![], adopted: 0, path: path.into(), vault: std::sync::Mutex::new(Box::new(keystore(path)?)) };
         r.save()?;
         Ok(r)
     }
@@ -496,6 +532,9 @@ impl CardRamp {
             cards: s.cards.into_iter().collect(),
             losses: s.losses,
             last_refund: s.last_refund,
+            board: s.board,
+            pending: s.pending,
+            adopted: s.adopted,
             path: path.into(),
             vault: std::sync::Mutex::new(Box::new(vault)),
         })
@@ -515,8 +554,66 @@ impl CardRamp {
             cards: self.cards.iter().map(|(c, v)| (c.clone(), v.clone())).collect(),
             losses: self.losses.clone(),
             last_refund: self.last_refund,
+            board: self.board.clone(),
+            pending: self.pending.clone(),
+            adopted: self.adopted,
         };
         write_sealed(&mut **self.vault.lock().unwrap(), &self.path, &encode(&s))
+    }
+
+    /// The town seats the board that sets this ramp's terms, once.
+    pub fn seat_board(&mut self, board: Board) -> Result<(), String> {
+        if self.board.is_some() {
+            return Err("a board is already seated".into());
+        }
+        if board.quorum == 0 || board.quorum > board.members.len() {
+            return Err("the quorum must be between 1 and the number of members".into());
+        }
+        self.board = Some(board);
+        self.save()
+    }
+
+    /// Adopt a budget policy the board resolved: newer than any adopted or
+    /// waiting, for this ramp's credit and budget, with rates within 100%,
+    /// and signed by a quorum of distinct members. It's in force from its
+    /// epoch.
+    pub fn adopt(&mut self, node: &Node, r: &Resolution, sigs: &[Trade]) -> Result<(), String> {
+        let board = self.board.as_ref().ok_or("no board is seated to set this ramp's terms")?;
+        let last = self.pending.iter().map(|p| p.number).max().unwrap_or(self.adopted).max(self.adopted);
+        if r.number <= last {
+            return Err(format!("resolution {} is no newer than {last}", r.number));
+        }
+        if r.terms.label != self.terms.label || r.terms.budget != self.terms.budget {
+            return Err("a resolution can't change the ramp's credit or the town's budget for it".into());
+        }
+        let t = &r.terms;
+        if [t.fee_bps, t.reserve_bps, t.coverage_bps, t.topup_bps, t.reserve_target_bps].iter().any(|b| *b > 10_000) {
+            return Err("a rate over 100%".into());
+        }
+        let bytes = resolution_bytes(&self.info.schema, r);
+        let signed: BTreeSet<Hash> = sigs.iter().filter(|t| node.view.scheme().verify(&t.key, &bytes, None, &t.sig)).map(|t| contractor(&t.key)).filter(|id| board.members.contains(id)).collect();
+        if signed.len() < board.quorum {
+            return Err(format!("{} of the board signed; {} needed", signed.len(), board.quorum));
+        }
+        self.pending.push(r.clone());
+        self.save()
+    }
+
+    /// Put in force every resolution whose epoch has come, in order.
+    fn in_force(&mut self, epoch: u32) -> Result<Vec<CardEvent>, String> {
+        let mut ev = vec![];
+        self.pending.sort_by_key(|r| r.number);
+        while let Some(k) = self.pending.iter().position(|r| r.from <= epoch) {
+            let r = self.pending.remove(k);
+            self.info.fee_bps = r.terms.fee_bps;
+            self.terms = r.terms;
+            self.adopted = r.number;
+            ev.push(CardEvent::Adopted { number: r.number });
+        }
+        if !ev.is_empty() {
+            self.save()?;
+        }
+        Ok(ev)
     }
 
     /// The share of a top-up kept back as reserve.
@@ -535,15 +632,11 @@ impl CardRamp {
         self.save()
     }
 
-    /// The town's fee on a top-up of `credit` from `card` at `epoch`: the
-    /// enrollment fee if it's the card's first, and the top-up rate on what
-    /// goes beyond the card's free allowance over the trailing epochs.
-    pub fn topup_fee(&self, card: &str, credit: u64, epoch: u32) -> u64 {
-        let past = self.cards.get(card);
-        let enroll = if past.is_none_or(|v| v.is_empty()) { self.terms.enrollment_fee } else { 0 };
-        let used = past.map_or(0, |v| Business::trailing(v, epoch, self.terms.trailing.max(1)));
-        let charged = credit.saturating_sub(self.terms.free_topup.saturating_sub(used));
-        (enroll + charged * self.terms.topup_bps as u64 / 10_000).min(credit)
+    /// The town's fee on a top-up of `credit` from `card`: the enrollment
+    /// fee if it's the card's first, and the top-up rate.
+    pub fn topup_fee(&self, card: &str, credit: u64) -> u64 {
+        let enroll = if self.cards.get(card).is_none_or(|v| v.is_empty()) { self.terms.enrollment_fee } else { 0 };
+        (enroll + credit * self.terms.topup_bps as u64 / 10_000).min(credit)
     }
 
     /// Credit every captured top-up with a claim, once each, less the
@@ -558,7 +651,7 @@ impl CardRamp {
             if !credited.insert(deposit_receipt(&dep)) {
                 continue;
             }
-            let fee = self.topup_fee(&c.card, dep.amount, epoch);
+            let fee = self.topup_fee(&c.card, dep.amount);
             out.push(node.credit_deposit_with_fee(&self.info, &dep, &claim, fee)?);
             self.cards.entry(c.card.clone()).or_default().push((epoch, dep.amount));
         }
@@ -1061,10 +1154,12 @@ impl CardRamp {
         Ok(ev)
     }
 
-    /// One round: credit top-ups, take bonds, follow chargebacks, pay out,
-    /// and refund what the reserve holds beyond its target when that's due.
+    /// One round: put in force what the board resolved, credit top-ups,
+    /// take bonds, follow chargebacks, pay out, and refund what the reserve
+    /// holds beyond its target when that's due.
     pub fn tick(&mut self, node: &mut Node, rails: &mut impl Rails, disputes: &BTreeMap<Hash, Dispute>, epoch: u32) -> Result<Vec<CardEvent>, String> {
-        let mut ev: Vec<CardEvent> = self.scan(node, &*rails, epoch)?.iter().map(|r| CardEvent::Credited(r.id())).collect();
+        let mut ev = self.in_force(epoch)?;
+        ev.extend(self.scan(node, &*rails, epoch)?.iter().map(|r| CardEvent::Credited(r.id())));
         ev.extend(self.bonds(rails)?);
         ev.extend(self.follow(node, rails, disputes, epoch)?);
         ev.extend(self.release(rails, epoch)?);

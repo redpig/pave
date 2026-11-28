@@ -57,17 +57,19 @@ That's 44 bytes in an `OP_RETURN` on Bitcoin, or a storage write on Ethereum. Th
 
 ## Paying for the town
 
-A ramp charges a **fee at the edges**: a part of each deposit or withdrawal, minted or paid to the town's operations key. That pays for boards, clerks and dispute panels, and transfers inside the town stay free, which matters for small local payments. The rate is public on the board and set by vote. Several ramps can serve one town; each is its own clerk with its own pool and schema, so none of them becomes the platform.
+A ramp charges a **fee at the edges**: a part of each deposit or withdrawal, minted or paid to the town's operations key. That pays for boards, clerks and dispute panels, and transfers inside the town stay free, which matters for small local payments. The rate is public on the board. Several ramps can serve one town; each is its own clerk with its own pool and schema, so none of them becomes the platform.
 
-The fees are separate terms, each public and set by vote:
+**The board sets budget policy.** The members elect a board ([elections.md](elections.md)), and the board adopts the ramp's terms by resolution, as a co-op's board authorizes its budget: the fees, the reserve and its target, the hold, and the refund period, together. A resolution is numbered and takes effect from a stated epoch. The ramp puts it in force only if a quorum of distinct board members signed it with their trade keys, it's newer than any before it, and it leaves alone the ramp's credit and the town's budget for it. Members can see every resolution, so the board answers to them for it.
+
+The fees are separate terms in that policy:
 - **an enrollment fee,** flat, once: on a card ramp, from a card's first top-up;
-- **a top-up fee,** which can be nothing up to a cap per card over the trailing epochs, so visitors and residents load credit free;
+- **a top-up fee,** none by default. Loading credit is free, with no cap, and nothing tells a visitor to load or spend less. Stolen cards are the provider's screening and the chargeback path's to catch, not a cap's;
 - **a cash-out fee,** paid by the businesses that take credit back out, as merchants pay to accept cards today.
 
 **Overages go back.** The fees are set a little above what's needed, so costs that rise don't catch the town short. What isn't needed is returned:
-- **The ramp's reserve** keeps a target: a share of the live credit, or what it paid out over the last few epochs, whichever is more. The hold, and how long it's reckoned over, are voted on.
-- **Each refund period,** whatever the reserve has free beyond that target goes back to the businesses, each by the cash-out fees it paid in the period, and at most those fees: a patronage refund, as co-ops pay one, returning what they overpaid. Anything beyond (expired visitors' credit, say) stays in the reserve for the town to vote on, such as lower fees.
-- **The treasury** follows the same rule as town policy: it holds its operating budget for the epochs the town votes, and returns the rest the same way.
+- **The ramp's reserve** keeps a target: a share of the live credit, or what it paid out over the last few epochs, whichever is more. The board's policy sets the hold, and how long it's reckoned over.
+- **Each refund period,** whatever the reserve has free beyond that target goes back to the businesses, each by the cash-out fees it paid in the period, and at most those fees: a patronage refund, as co-ops pay one, returning what they overpaid. Anything beyond (expired visitors' credit, say) stays in the reserve for the board to decide on, such as lower fees.
+- **The treasury** follows the same rule as town policy: it holds the operating budget the board sets, and returns the rest the same way.
 
 **Expired credit** goes back to the reserve. Credit past its hard expiry can never be spent, so what wasn't cashed out isn't owed. Its backing is the reserve's, and it flows out through the same refund. A wallet should show when its balance expires, and let it be given away first.
 
@@ -150,7 +152,7 @@ The trust model is weaker than Bitcoin's. Co-signers can't co-sign a bank accoun
     - forged registrations, cash-outs and contests;
     - a restart.
 
-    Bonds from the right and wrong accounts, coverage and allowances, withholding at cash-out, a share refunded or forgiven, the enrollment fee and free top-ups, expired credit freeing the reserve, patronage refunds, and tracing through merges and splits have their own tests.
+    Bonds from the right and wrong accounts, coverage and allowances, withholding at cash-out, a share refunded or forgiven, the enrollment fee and free top-ups, the board's resolutions, expired credit freeing the reserve, patronage refunds, and tracing through merges and splits have their own tests.
   - **Certified merchants and the respend limit** ([`board/src/merchant.rs`](../board/src/merchant.rs), and the respend check in `pave-protocol`'s acceptance check). [`board/tests/merchant.rs`](../board/tests/merchant.rs) covers:
     - certification and its ration, and another licence refused;
     - a payer's wallet seeing the licence;
@@ -179,6 +181,7 @@ Not yet built:
 - **For the card ramp:**
   - **A real provider.** Only `SimPsp` exists.
   - **The treasury's refund.** Only the ramp's reserve refunds today; the treasury's budget and its return are town policy, not yet code.
+  - **The board from the election.** The town seats the board's trade keys and quorum by hand, as it gives a ramp its co-signers; re-seating it after an election isn't built, nor are resolutions for the Bitcoin ramp.
   - **The swapper for merchant takings.** It should reissue large takings as limited pieces at a rate set by the merchant's record, and carry any chargeback claim onto the new coins. Today it simply retires what it takes.
   - **Scaling a merchant's limits by its bond.** The registrar sets them by hand.
   - **Swaps.** A swap mints a fresh coin, which would wash a reversal's claim off it. The ramp credit's offline-transfer limit (five hops) and soft expiry (four epochs) force a swap long before a chargeback's months-long window ends, so the ramp must swap its own credit and carry each claim onto the new coin.
