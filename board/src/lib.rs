@@ -49,4 +49,5 @@ pub mod report;
 pub mod request;
 pub mod slots;
 pub mod swap;
+pub mod transit;
 pub mod vault;

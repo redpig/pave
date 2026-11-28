@@ -319,7 +319,7 @@ impl Node {
     /// and any deposit credited twice.
     /// The schema a budget state issues, back through the mints that spent
     /// it and left change.
-    fn budget_schema(&self, budget: &Hash) -> Option<Hash> {
+    pub(crate) fn budget_schema(&self, budget: &Hash) -> Option<Hash> {
         let mut at = *budget;
         loop {
             match &self.view.creator(&at)?.op {
