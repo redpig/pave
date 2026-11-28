@@ -65,6 +65,32 @@ def main():
     print("to take cards, because the provider charges on every top-up: cheaper rails (a bank")
     print("transfer) or a small top-up fee close the gap. Where visitors leave credit behind, the")
     print("fee can be far lower, and what's over goes back to the businesses that paid it.")
+    circulation(fee)
+
+
+# The town's cost per payment (boards, gossip, disputes), and the mean payment.
+PER_PAYMENT = 0.01
+MEAN_PAYMENT = 15.0
+
+
+def circulation(fee):
+    """A town of residents as its credit circulates faster: each unit pays
+    the cash-out fee once, when it leaves, but the town's costs grow with
+    the number of payments. The break-even cash-out fee, and the flat fee
+    per payment that would cover the rest at the given cash-out fee."""
+    v_in, visitors, mean, new_cards, enroll, b_vis, b_res, cb_vis, cb_res = TOWNS["resident town"]
+    v_out, costs, income = year(*TOWNS["resident town"])
+    print(f"\nA town of residents, with each payment costing the town {PER_PAYMENT:.2f}; the mean payment {MEAN_PAYMENT:.0f}.")
+    print(f"{'hands each unit passes':24} {'payments a year':>16} {'break-even fee':>15} {'per payment at ' + format(fee, '.1%'):>22}")
+    for velocity in (1, 3, 10, 30):
+        payments = v_in * velocity / MEAN_PAYMENT
+        all_costs = costs + payments * PER_PAYMENT
+        breakeven = max(0.0, (all_costs - income) / v_out)
+        short = max(0.0, all_costs - income - fee * v_out)
+        print(f"{velocity:<24} {payments:>16,.0f} {breakeven:>15.2%} {short / payments:>22.4f}")
+    print("A cash-out fee is paid once per unit that comes in; the town's costs are paid per")
+    print("payment. Credit that circulates, in town or across federated towns, needs either a")
+    print("higher cash-out fee or a small fee per payment.")
 
 
 if __name__ == "__main__":
