@@ -5,25 +5,27 @@
 //!
 //! - **Rails.** [`Rails`] is what the ramp needs of the provider, in the
 //!   shape of Briolette's `L1Client` for a bank: captured top-ups carrying
-//!   the depositor's commitment, the issuer's chargebacks, answering them,
-//!   payouts, and the balance that backs the credit. [`SimPsp`] is one in
-//!   memory.
+//!   the depositor's commitment, bank transfers in, the issuers'
+//!   chargebacks, answering them, payouts, and the balance that backs the
+//!   credit. [`SimPsp`] is one in memory.
 //! - **Top-ups** are credited when captured. A share of each (the reserve)
 //!   isn't minted, so the ramp's balance holds more than its credit.
-//! - **Cash-outs.** A business registers a payout account under its trade
+//! - **Businesses.** A business registers a payout account under its trade
 //!   key, the stable pseudonym it's known by, and proves each cash-out with
-//!   it. What it may be paid each epoch grows with its record: twice its
-//!   average over the trailing epochs, or the terms' allowance for a new
-//!   business. More waits. A new or changed account waits too.
-//! - **Chargebacks follow the money.** A coin a business cashes out carries
-//!   its history back to the mint, so the ramp can trace how much of it came
-//!   from a disputed payment ([`Node::traced`]). The cardholder names the
-//!   payment it disputes and files an ordinary pave dispute on it. If the
-//!   panel rules it was for something not provided, the payment's branch is
-//!   reversed: whoever cashes out value from it is withheld that share, and
-//!   a business already paid out owes it from later payouts. What isn't
-//!   ruled a scam is friendly fraud: the reserve covers it first, and only
-//!   what the reserve can't is reversed pro rata across the top-up's value.
+//!   it. What it may be paid each epoch grows with its record (twice its
+//!   average over the trailing epochs) or with a bond it posts, from that
+//!   same account by bank transfer. A new or changed account waits.
+//! - **Chargebacks follow the money, deterministically.** A lost chargeback
+//!   is traced through the top-up's value ([`Node::traced`]) to the
+//!   businesses it reached. Each business's share is paid by its earned
+//!   coverage (a share of its trailing volume, which the reserve pays),
+//!   then by its bond, and the rest is withheld from what it's due or owed
+//!   from later payouts. No one has to file anything.
+//! - **Counterclaims.** While a chargeback is open a business can hand the
+//!   ramp evidence, which it passes to the provider. If it's lost anyway,
+//!   that business can dispute whether the reserve should pay its share. A
+//!   cardholder can dispute the other way: a payment it names, ruled a
+//!   scam, is the business's to pay, whatever its coverage.
 
 use crate::{keystore, read_sealed, write_sealed};
 use pave_board::board::{contractor, Trade};
@@ -35,7 +37,7 @@ use pave_board::vault::Keystore;
 use pave_kernel::hash::{encode, hash_of, Hash};
 use pave_kernel::{Op, Record, Scheme};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// A card payment the provider captured: a top-up, with the depositor's
@@ -43,6 +45,16 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capture {
     pub id: String,
+    pub amount: u64,
+    pub reference: [u8; 32],
+}
+
+/// A bank transfer into the ramp's account: not reversible, and from a
+/// named account.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Transfer {
+    pub id: String,
+    pub from: String,
     pub amount: u64,
     pub reference: [u8; 32],
 }
@@ -69,13 +81,15 @@ pub struct Chargeback {
 /// What a card ramp needs of a payment service provider.
 pub trait Rails {
     fn captures(&self) -> Result<Vec<Capture>, String>;
+    /// Bank transfers in.
+    fn transfers(&self) -> Result<Vec<Transfer>, String>;
     /// The issuers' chargebacks against the ramp's captures. The provider
     /// takes the amount from the ramp's balance when one opens, and gives
     /// it back if the ramp wins.
     fn chargebacks(&self) -> Result<Vec<Chargeback>, String>;
     /// Answer a chargeback with evidence.
     fn respond(&mut self, chargeback: &str, evidence: &[u8]) -> Result<(), String>;
-    /// Pay a business's bank account.
+    /// Pay a bank account.
     fn payout(&mut self, account: &str, amount: u64, reference: &str) -> Result<String, String>;
     /// What the ramp's merchant account holds: under zero after a
     /// chargeback it couldn't cover.
@@ -83,10 +97,11 @@ pub trait Rails {
 }
 
 /// A payment service provider in memory, for tests: cardholders top up,
-/// issuers charge back, the network decides.
+/// businesses send bank transfers, issuers charge back, the network decides.
 #[derive(Default)]
 pub struct SimPsp {
     captures: Vec<Capture>,
+    transfers: Vec<Transfer>,
     chargebacks: Vec<Chargeback>,
     pub responses: Vec<(String, Vec<u8>)>,
     pub payouts: Vec<(String, u64, String)>,
@@ -108,6 +123,14 @@ impl SimPsp {
     pub fn top_up(&mut self, amount: u64, reference: [u8; 32]) -> String {
         let id = self.id("pay");
         self.captures.push(Capture { id: id.clone(), amount, reference });
+        self.balance += amount as i64;
+        id
+    }
+
+    /// A bank transfer of `amount` in from `from`, with `reference`.
+    pub fn bank_transfer(&mut self, from: &str, amount: u64, reference: [u8; 32]) -> String {
+        let id = self.id("tr");
+        self.transfers.push(Transfer { id: id.clone(), from: from.into(), amount, reference });
         self.balance += amount as i64;
         id
     }
@@ -141,6 +164,10 @@ impl Rails for SimPsp {
         Ok(self.captures.clone())
     }
 
+    fn transfers(&self) -> Result<Vec<Transfer>, String> {
+        Ok(self.transfers.clone())
+    }
+
     fn chargebacks(&self) -> Result<Vec<Chargeback>, String> {
         Ok(self.chargebacks.clone())
     }
@@ -169,23 +196,30 @@ pub struct CardTerms {
     pub budget: u64,
     /// The town's share of each top-up and cash-out, in basis points.
     pub fee_bps: u16,
-    /// The share of each top-up kept back, unminted, as the reserve that
-    /// covers chargebacks no business is ruled liable for.
+    /// The share of each top-up kept back, unminted, as the reserve.
     pub reserve_bps: u16,
-    /// What a business with no record may be paid per epoch.
+    /// What a business with no record or bond may be paid per epoch.
     pub allowance: u64,
-    /// The epochs a business's allowance grows with: it may be paid twice
-    /// its average per epoch over them, or `allowance` if that's more.
+    /// The epochs a business's record counts over: its allowance, its
+    /// coverage, and how long a bond stays after its last chargeback.
     pub trailing: u32,
     /// Epochs a new or changed payout account waits before it's paid.
     pub new_account_hold: u32,
+    /// The coverage a business earns: this share, in basis points, of what
+    /// it cashed out over the trailing epochs, which the reserve pays of
+    /// its chargebacks.
+    pub coverage_bps: u16,
+    /// Epochs a cardholder who names a payment has to dispute it, before
+    /// the chargeback is settled without.
+    pub dispute_window: u32,
 }
 
 impl CardTerms {
-    /// A 1% fee, a 2% reserve, 2,000 an epoch for a new business, growing
-    /// with seven epochs of its record, and a new account held one epoch.
+    /// A 1% fee, a 2% reserve, 2,000 an epoch for a new business, seven
+    /// epochs of record, a new account held one epoch, coverage of 1%, and
+    /// two epochs for a cardholder to dispute a payment it names.
     pub fn new(label: &str, budget: u64) -> CardTerms {
-        CardTerms { label: label.into(), budget, fee_bps: 100, reserve_bps: 200, allowance: 2_000, trailing: 7, new_account_hold: 1 }
+        CardTerms { label: label.into(), budget, fee_bps: 100, reserve_bps: 200, allowance: 2_000, trailing: 7, new_account_hold: 1, coverage_bps: 100, dispute_window: 2 }
     }
 }
 
@@ -199,15 +233,37 @@ pub fn cashout_bytes(schema: &Hash, amount: u64, epoch: u32) -> Vec<u8> {
     encode(&("pave/ramp/card/cashout/v1", schema, amount, epoch))
 }
 
+/// What a business signs with its trade key to contest a chargeback.
+pub fn contest_bytes(schema: &Hash, chargeback: &str, evidence: &[u8]) -> Vec<u8> {
+    encode(&("pave/ramp/card/contest/v1", schema, chargeback, evidence))
+}
+
+/// What a business signs with its trade key to have its bond back.
+pub fn unbond_bytes(schema: &Hash, epoch: u32) -> Vec<u8> {
+    encode(&("pave/ramp/card/unbond/v1", schema, epoch))
+}
+
+/// The reference a business's bond transfer carries.
+pub fn bond_reference(schema: &Hash, business: &Hash) -> [u8; 32] {
+    hash_of("pave/ramp/card/bond/v1", &(schema, business)).0
+}
+
 /// The subject of a cardholder's dispute about `payment` (a payment's
 /// output state) made from a top-up it charged back.
 pub fn chargeback_subject(chargeback: &str, payment: &Hash) -> Hash {
     hash_of("pave/ramp/card/chargeback/v1", &(chargeback, payment))
 }
 
-/// The question a chargeback's dispute asks. Yes: the payment's branch is
-/// reversed.
+/// The subject of a business's dispute about its share of a chargeback.
+pub fn share_subject(chargeback: &str, business: &Hash) -> Hash {
+    hash_of("pave/ramp/card/share/v1", &(chargeback, business))
+}
+
+/// What a cardholder's dispute asks. Yes: the business pays.
 pub const QUESTION: &str = "Was this payment for something not provided?";
+
+/// What a business's dispute asks. Yes: the reserve pays its share.
+pub const SHARE_QUESTION: &str = "Should the reserve pay this business's share of the chargeback?";
 
 /// Sign `bytes` with this wallet's trade key.
 pub fn trade(node: &mut Node, bytes: &[u8]) -> Result<Trade, String> {
@@ -216,16 +272,32 @@ pub fn trade(node: &mut Node, bytes: &[u8]) -> Result<Trade, String> {
     Ok(Trade { key, sig })
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Business {
     pub account: String,
     /// The epoch the account was registered or last changed.
     pub since: u32,
     /// Each payout: the epoch and amount.
     pub paid: Vec<(u32, u64)>,
-    /// Owed from payouts that turned out to carry reversed value, netted
-    /// from later ones.
+    /// What it cashed out, after the fee, by epoch: its volume.
+    pub volume: Vec<(u32, u64)>,
+    /// What the reserve paid of its chargebacks, by epoch.
+    pub covered: Vec<(u32, u64)>,
+    /// Its bond, held for it.
+    pub bond: u64,
+    /// The last epoch a chargeback was charged to it.
+    pub charged: Option<u32>,
+    /// Owed from payouts that turned out to carry charged-back value,
+    /// netted from later ones.
     pub owed: u64,
+    /// Due back to it, after a ruling that the reserve pays its share.
+    pub refund: u64,
+}
+
+impl Business {
+    fn trailing(v: &[(u32, u64)], epoch: u32, t: u32) -> u64 {
+        v.iter().filter(|(e, _)| *e <= epoch && *e + t > epoch).map(|(_, a)| a).sum()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -240,9 +312,9 @@ pub struct Cashout {
     pub net: u64,
     /// Still to pay out.
     pub due: u64,
-    /// Kept back for reversals, or netted for what the business owed.
+    /// Kept back for chargebacks, or netted for what the business owed.
     pub withheld: u64,
-    /// What reversals have claimed of it, paid or not.
+    /// What chargebacks have claimed of it, however paid.
     pub claimed: u64,
 }
 
@@ -254,9 +326,29 @@ pub struct Reversal {
     pub source: Hash,
     pub amount: u64,
     pub left: u64,
-    /// Ruled a scam (the payment's branch), or friendly fraud the reserve
-    /// couldn't cover (the whole top-up, pro rata).
+    /// A payment ruled a scam: the business pays, whatever its coverage.
     pub scam: bool,
+}
+
+/// How a business's share of a chargeback was paid.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Share {
+    pub chargeback: String,
+    pub business: Hash,
+    /// By the reserve, under its coverage.
+    pub covered: u64,
+    pub bonded: u64,
+    pub withheld: u64,
+    pub owed: u64,
+    /// A dispute about it has settled.
+    pub resolved: bool,
+}
+
+impl Share {
+    /// What the business paid, one way or another.
+    pub fn paid(&self) -> u64 {
+        self.bonded + self.withheld + self.owed
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -264,8 +356,11 @@ pub struct Case {
     pub chargeback: String,
     pub capture: String,
     pub amount: u64,
-    /// The payment the cardholder disputes: its output state.
-    pub named: Option<Hash>,
+    /// The payment the cardholder disputes (its output state), and the
+    /// epoch it was named.
+    pub named: Option<(Hash, u32)>,
+    /// Businesses that contested it while it was open.
+    pub contested: Vec<Hash>,
     pub done: bool,
 }
 
@@ -275,13 +370,25 @@ pub enum CardEvent {
     Credited(Hash),
     /// A chargeback answered with the ramp's records.
     Answered(String),
+    /// A business's evidence passed on to the provider.
+    Contested { chargeback: String, business: Hash },
     Reversed { chargeback: String, source: Hash, amount: u64, scam: bool },
-    /// What the reserve covered of a chargeback.
+    /// What the reserve paid of a business's share, under its coverage.
+    Covered { business: Hash, amount: u64 },
+    /// What the reserve paid of a chargeback that was never credit: the
+    /// share of the top-up kept back.
     FromReserve { chargeback: String, amount: u64 },
+    FromBond { business: Hash, amount: u64 },
     Withheld { business: Hash, amount: u64 },
     Owed { business: Hash, amount: u64 },
+    /// Given back after a ruling that the reserve pays.
+    Refunded { business: Hash, amount: u64 },
     PaidOut { business: Hash, amount: u64 },
     Waiting { business: Hash, amount: u64 },
+    Bonded { business: Hash, amount: u64 },
+    /// A transfer that isn't a bond from a business's own account, sent back.
+    Returned { account: String, amount: u64 },
+    Unbonded { business: Hash, amount: u64 },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -293,6 +400,8 @@ struct SavedCard {
     cashouts: Vec<Cashout>,
     cases: Vec<Case>,
     reversals: Vec<Reversal>,
+    shares: Vec<Share>,
+    transfers: Vec<String>,
 }
 
 pub struct CardRamp {
@@ -303,6 +412,9 @@ pub struct CardRamp {
     pub cashouts: Vec<Cashout>,
     pub cases: Vec<Case>,
     pub reversals: Vec<Reversal>,
+    pub shares: Vec<Share>,
+    /// Bank transfers already seen.
+    transfers: BTreeSet<String>,
     path: PathBuf,
     vault: std::sync::Mutex<Box<dyn Keystore>>,
 }
@@ -314,7 +426,7 @@ impl CardRamp {
         let holder = ramp_node.receive()?;
         let schema = town.issue_ramp_budget(&terms.label, terms.budget, holder.clone())?;
         let info = RampInfo { label: terms.label.clone(), schema, key: holder, fee_bps: terms.fee_bps, treasury, chain: "card".into(), pool: "the ramp's merchant account".into(), min_conf: 0 };
-        let r = CardRamp { info, terms, claims: BTreeMap::new(), businesses: BTreeMap::new(), cashouts: vec![], cases: vec![], reversals: vec![], path: path.into(), vault: std::sync::Mutex::new(Box::new(keystore(path)?)) };
+        let r = CardRamp { info, terms, claims: BTreeMap::new(), businesses: BTreeMap::new(), cashouts: vec![], cases: vec![], reversals: vec![], shares: vec![], transfers: BTreeSet::new(), path: path.into(), vault: std::sync::Mutex::new(Box::new(keystore(path)?)) };
         r.save()?;
         Ok(r)
     }
@@ -322,7 +434,19 @@ impl CardRamp {
     pub fn load(path: &Path) -> Result<CardRamp, String> {
         let vault = keystore(path)?;
         let s: SavedCard = ciborium::from_reader(read_sealed(&vault, path)?.as_slice()).map_err(|e| e.to_string())?;
-        Ok(CardRamp { info: s.info, terms: s.terms, claims: s.claims.into_iter().collect(), businesses: s.businesses.into_iter().collect(), cashouts: s.cashouts, cases: s.cases, reversals: s.reversals, path: path.into(), vault: std::sync::Mutex::new(Box::new(vault)) })
+        Ok(CardRamp {
+            info: s.info,
+            terms: s.terms,
+            claims: s.claims.into_iter().collect(),
+            businesses: s.businesses.into_iter().collect(),
+            cashouts: s.cashouts,
+            cases: s.cases,
+            reversals: s.reversals,
+            shares: s.shares,
+            transfers: s.transfers.into_iter().collect(),
+            path: path.into(),
+            vault: std::sync::Mutex::new(Box::new(vault)),
+        })
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -334,6 +458,8 @@ impl CardRamp {
             cashouts: self.cashouts.clone(),
             cases: self.cases.clone(),
             reversals: self.reversals.clone(),
+            shares: self.shares.clone(),
+            transfers: self.transfers.iter().cloned().collect(),
         };
         write_sealed(&mut **self.vault.lock().unwrap(), &self.path, &encode(&s))
     }
@@ -357,7 +483,7 @@ impl CardRamp {
     /// Credit every captured top-up with a claim, once each, less the
     /// reserve. What's credited is read from the ramp's own records.
     pub fn scan(&mut self, node: &mut Node, rails: &impl Rails) -> Result<Vec<Record>, String> {
-        let mut credited: std::collections::BTreeSet<Hash> = node.ramp_credits(&self.info.schema).into_keys().collect();
+        let mut credited: BTreeSet<Hash> = node.ramp_credits(&self.info.schema).into_keys().collect();
         let mut out = vec![];
         for c in rails.captures()? {
             let Some(claim) = self.claims.get(&Hash(c.reference)) else { continue };
@@ -376,14 +502,18 @@ impl CardRamp {
         Ok(node.ramp_credit(&self.info.schema, &deposit_receipt(&self.deposit(&c))))
     }
 
+    fn signed(node: &Node, t: &Trade, bytes: &[u8]) -> Result<Hash, String> {
+        if !node.view.scheme().verify(&t.key, bytes, None, &t.sig) {
+            return Err("not signed by that trade key".into());
+        }
+        Ok(contractor(&t.key))
+    }
+
     /// A business registers its payout account, signed with its trade key.
     /// A new or changed account waits `new_account_hold` epochs.
     pub fn register(&mut self, node: &Node, t: &Trade, account: &str, epoch: u32) -> Result<Hash, String> {
-        if !node.view.scheme().verify(&t.key, &register_bytes(&self.info.schema, account), None, &t.sig) {
-            return Err("not signed by that trade key".into());
-        }
-        let id = contractor(&t.key);
-        let b = self.businesses.entry(id).or_insert(Business { account: account.into(), since: epoch, paid: vec![], owed: 0 });
+        let id = Self::signed(node, t, &register_bytes(&self.info.schema, account))?;
+        let b = self.businesses.entry(id).or_insert(Business { account: account.into(), since: epoch, ..Default::default() });
         if b.account != account {
             b.account = account.into();
             b.since = epoch;
@@ -392,13 +522,55 @@ impl CardRamp {
         Ok(id)
     }
 
+    /// Take bank transfers in: a bond is one whose reference names a
+    /// business and that comes from that business's own payout account.
+    /// Any other is sent back where it came from, so a bond can't be paid
+    /// from someone else's account.
+    pub fn bonds(&mut self, rails: &mut impl Rails) -> Result<Vec<CardEvent>, String> {
+        let mut ev = vec![];
+        for t in rails.transfers()? {
+            if !self.transfers.insert(t.id.clone()) {
+                continue;
+            }
+            let schema = self.info.schema;
+            match self.businesses.iter_mut().find(|(id, b)| bond_reference(&schema, id) == t.reference && b.account == t.from) {
+                Some((id, b)) => {
+                    b.bond += t.amount;
+                    ev.push(CardEvent::Bonded { business: *id, amount: t.amount });
+                }
+                None => {
+                    rails.payout(&t.from, t.amount, &format!("returned {}", t.id))?;
+                    ev.push(CardEvent::Returned { account: t.from, amount: t.amount });
+                }
+            }
+        }
+        self.save()?;
+        Ok(ev)
+    }
+
+    /// A business asks for its bond back, signed with its trade key: once
+    /// it owes nothing, no share of its is in dispute, and no chargeback
+    /// has been charged to it for `trailing` epochs.
+    pub fn unbond(&mut self, node: &Node, rails: &mut impl Rails, t: &Trade, epoch: u32) -> Result<u64, String> {
+        let id = Self::signed(node, t, &unbond_bytes(&self.info.schema, epoch))?;
+        let open = self.shares.iter().any(|s| s.business == id && !s.resolved && self.cases.iter().any(|c| c.chargeback == s.chargeback && c.contested.contains(&id)));
+        let b = self.businesses.get_mut(&id).ok_or("no such business")?;
+        if b.owed > 0 || open || b.charged.is_some_and(|e| epoch < e + self.terms.trailing) {
+            return Err("the bond stays while chargebacks could still reach it".into());
+        }
+        let amount = std::mem::take(&mut b.bond);
+        if amount > 0 {
+            let account = b.account.clone();
+            rails.payout(&account, amount, "pave bond returned")?;
+        }
+        self.save()?;
+        Ok(amount)
+    }
+
     /// A business asks to cash out `amount`, signed with its trade key: an
     /// invoice in the ramp's credit to pay.
     pub fn request_cashout(&mut self, node: &mut Node, t: &Trade, amount: u64, epoch: u32) -> Result<Invoice, String> {
-        if !node.view.scheme().verify(&t.key, &cashout_bytes(&self.info.schema, amount, epoch), None, &t.sig) {
-            return Err("not signed by that trade key".into());
-        }
-        let business = contractor(&t.key);
+        let business = Self::signed(node, t, &cashout_bytes(&self.info.schema, amount, epoch))?;
         let account = self.businesses.get(&business).ok_or("no payout account registered for this business")?.account.clone();
         let (invoice, _) = node.withdraw_invoice(&self.info, &account, amount)?;
         self.cashouts.push(Cashout { business, amount, invoice: invoice.clone(), state: None, net: 0, due: 0, withheld: 0, claimed: 0 });
@@ -406,23 +578,91 @@ impl CardRamp {
         Ok(invoice)
     }
 
-    /// What reversals claim of a coin, up to `cap`, taken from what they
-    /// have left.
-    fn claim_from(&mut self, node: &Node, state: &Hash, cap: u64) -> u64 {
-        let mut total = 0;
-        for r in self.reversals.iter_mut().filter(|r| r.left > 0) {
-            let (exposed, _) = node.traced(state, &BTreeMap::from([(r.source, r.amount)]));
-            let take = exposed.min(r.left).min(cap - total);
-            r.left -= take;
-            total += take;
+    /// The coverage a business has left at `epoch`: its share of what it
+    /// cashed out over the trailing epochs, less what the reserve has paid
+    /// for it in them.
+    pub fn coverage(&self, business: &Hash, epoch: u32) -> u64 {
+        let Some(b) = self.businesses.get(business) else { return 0 };
+        let t = self.terms.trailing.max(1);
+        (Business::trailing(&b.volume, epoch, t) * self.terms.coverage_bps as u64 / 10_000).saturating_sub(Business::trailing(&b.covered, epoch, t))
+    }
+
+    /// Charge a business `amount` of a chargeback, on cash-out `i`. Unless
+    /// it's a scam, its coverage pays first, as far as the reserve can;
+    /// then its bond; then what the cash-out still has due is withheld;
+    /// the rest it owes.
+    #[allow(clippy::too_many_arguments)]
+    fn charge(&mut self, i: usize, amount: u64, chargeback: &str, scam: bool, epoch: u32, reserve: &mut i64, ev: &mut Vec<CardEvent>) {
+        let business = self.cashouts[i].business;
+        let covered = if scam { 0 } else { amount.min(self.coverage(&business, epoch)).min((*reserve).max(0) as u64) };
+        *reserve -= covered as i64;
+        let b = self.businesses.get_mut(&business).unwrap();
+        let bonded = (amount - covered).min(b.bond);
+        b.bond -= bonded;
+        b.charged = Some(epoch);
+        if covered > 0 {
+            b.covered.push((epoch, covered));
+            ev.push(CardEvent::Covered { business, amount: covered });
         }
-        total
+        if bonded > 0 {
+            ev.push(CardEvent::FromBond { business, amount: bonded });
+        }
+        let rest = amount - covered - bonded;
+        let c = &mut self.cashouts[i];
+        let withheld = rest.min(c.due);
+        c.due -= withheld;
+        c.withheld += withheld;
+        if withheld > 0 {
+            ev.push(CardEvent::Withheld { business, amount: withheld });
+        }
+        let owed = rest - withheld;
+        if owed > 0 {
+            b.owed += owed;
+            ev.push(CardEvent::Owed { business, amount: owed });
+        }
+        let share = match self.shares.iter().position(|s| s.chargeback == chargeback && s.business == business) {
+            Some(k) => k,
+            None => {
+                self.shares.push(Share { chargeback: chargeback.into(), business, covered: 0, bonded: 0, withheld: 0, owed: 0, resolved: false });
+                self.shares.len() - 1
+            }
+        };
+        let s = &mut self.shares[share];
+        s.covered += covered;
+        s.bonded += bonded;
+        s.withheld += withheld;
+        s.owed += owed;
+    }
+
+    /// Collect what open reversals claim of cash-out `i`'s coin, within
+    /// what it carries.
+    fn collect(&mut self, node: &Node, i: usize, epoch: u32, reserve: &mut i64, ev: &mut Vec<CardEvent>) {
+        let Some(state) = self.cashouts[i].state else { return };
+        for r in 0..self.reversals.len() {
+            let (source, amount, left) = (self.reversals[r].source, self.reversals[r].amount, self.reversals[r].left);
+            let c = &self.cashouts[i];
+            let take = node.traced(&state, &BTreeMap::from([(source, amount)])).0.min(left).min(c.net - c.claimed);
+            if take == 0 {
+                continue;
+            }
+            self.reversals[r].left -= take;
+            self.cashouts[i].claimed += take;
+            let (cb, scam) = (self.reversals[r].chargeback.clone(), self.reversals[r].scam);
+            self.charge(i, take, &cb, scam, epoch, reserve, ev);
+        }
+    }
+
+    /// What the reserve has free to pay with: the account, less what the
+    /// ramp owes.
+    pub fn free_reserve(&self, node: &Node, rails: &impl Rails) -> Result<i64, String> {
+        Ok(rails.balance()? - self.obligations(node))
     }
 
     /// Take a business's payment for a cash-out: retire the credit (the
-    /// town's fee to the treasury), and keep back what reversals claim of
-    /// the coin. The rest is paid out as the business's allowance allows.
-    pub fn take_cashout(&mut self, node: &mut Node, rec: &Record) -> Result<Ack, String> {
+    /// town's fee to the treasury), and charge it whatever chargebacks
+    /// claim of the coin. The rest is paid out as the business's allowance
+    /// allows.
+    pub fn take_cashout(&mut self, node: &mut Node, rails: &impl Rails, rec: &Record, epoch: u32) -> Result<(Ack, Vec<CardEvent>), String> {
         let to = match &rec.op {
             Op::Transfer { to, .. } => to.clone(),
             Op::Split { parts, .. } => parts.first().ok_or("an empty split")?.1.clone(),
@@ -432,18 +672,23 @@ impl CardRamp {
         let ack = node.take_payment(rec)?;
         let state = rec.output(0);
         let rest = node.settle_withdrawal(&self.info, &state)?;
-        let withheld = self.claim_from(node, &state, rest);
+        let mut reserve = self.free_reserve(node, rails)?;
         let c = &mut self.cashouts[i];
         c.state = Some(state);
         c.net = rest;
-        c.withheld = withheld;
-        c.claimed = withheld;
-        c.due = rest - withheld;
+        c.due = rest;
+        let business = c.business;
+        self.businesses.get_mut(&business).unwrap().volume.push((epoch, rest));
+        let mut ev = vec![];
+        self.collect(node, i, epoch, &mut reserve, &mut ev);
         self.save()?;
-        Ok(ack)
+        Ok((ack, ev))
     }
 
-    /// What a business may still be paid in `epoch`.
+    /// What a business may still be paid in `epoch`: the terms' allowance,
+    /// twice its average over the trailing epochs, or its bond, whichever
+    /// is most, less what it's been paid this epoch. Nothing while a new
+    /// account waits.
     pub fn allowance(&self, business: &Hash, epoch: u32) -> u64 {
         let Some(b) = self.businesses.get(business) else { return 0 };
         if epoch < b.since + self.terms.new_account_hold {
@@ -452,13 +697,20 @@ impl CardRamp {
         let t = self.terms.trailing.max(1);
         let recent: u64 = b.paid.iter().filter(|(e, _)| *e < epoch && *e + t >= epoch).map(|(_, v)| v).sum();
         let now: u64 = b.paid.iter().filter(|(e, _)| *e == epoch).map(|(_, v)| v).sum();
-        (2 * recent / t as u64).max(self.terms.allowance).saturating_sub(now)
+        (2 * recent / t as u64).max(self.terms.allowance).max(b.bond).saturating_sub(now)
     }
 
-    /// Pay out what's due, oldest first, within each business's allowance,
-    /// after netting what it owes.
+    /// Pay out refunds, then what's due, oldest first, within each
+    /// business's allowance, after netting what it owes.
     pub fn release(&mut self, rails: &mut impl Rails, epoch: u32) -> Result<Vec<CardEvent>, String> {
         let mut ev = vec![];
+        for (id, b) in self.businesses.iter_mut() {
+            let r = std::mem::take(&mut b.refund);
+            if r > 0 {
+                rails.payout(&b.account, r, "pave refund")?;
+                ev.push(CardEvent::PaidOut { business: *id, amount: r });
+            }
+        }
         for i in 0..self.cashouts.len() {
             let business = self.cashouts[i].business;
             if self.cashouts[i].due == 0 {
@@ -490,14 +742,34 @@ impl CardRamp {
 
     /// The cardholder names the payment it disputes, from a top-up it
     /// charged back. It must have been paid from that top-up's credit.
-    pub fn name_payment(&mut self, node: &Node, rails: &impl Rails, chargeback: &str, payment: &Hash) -> Result<(), String> {
+    pub fn name_payment(&mut self, node: &Node, rails: &impl Rails, chargeback: &str, payment: &Hash, epoch: u32) -> Result<(), String> {
         let cb = rails.chargebacks()?.into_iter().find(|c| c.id == chargeback).ok_or("no such chargeback")?;
         let root = self.credited(node, rails, &cb.payment)?.ok_or("that top-up wasn't credited")?;
         if node.traced(payment, &BTreeMap::from([(root, u64::MAX)])).0 == 0 {
             return Err("that payment wasn't made from the charged-back top-up".into());
         }
         let case = self.case(&cb);
-        self.cases[case].named = Some(*payment);
+        self.cases[case].named = Some((*payment, epoch));
+        self.save()
+    }
+
+    /// A business contests an open chargeback, signed with its trade key:
+    /// its evidence goes to the provider. If the chargeback is lost anyway,
+    /// it may dispute its share.
+    pub fn contest(&mut self, node: &Node, rails: &mut impl Rails, t: &Trade, chargeback: &str, evidence: &[u8]) -> Result<(), String> {
+        let business = Self::signed(node, t, &contest_bytes(&self.info.schema, chargeback, evidence))?;
+        if !self.businesses.contains_key(&business) {
+            return Err("not a registered business".into());
+        }
+        let cb = rails.chargebacks()?.into_iter().find(|c| c.id == chargeback).ok_or("no such chargeback")?;
+        if cb.decision != Decision::Open {
+            return Err("the chargeback is already decided".into());
+        }
+        rails.respond(chargeback, evidence)?;
+        let i = self.case(&cb);
+        if !self.cases[i].contested.contains(&business) {
+            self.cases[i].contested.push(business);
+        }
         self.save()
     }
 
@@ -505,52 +777,47 @@ impl CardRamp {
         match self.cases.iter().position(|c| c.chargeback == cb.id) {
             Some(i) => i,
             None => {
-                self.cases.push(Case { chargeback: cb.id.clone(), capture: cb.payment.clone(), amount: cb.amount, named: None, done: false });
+                self.cases.push(Case { chargeback: cb.id.clone(), capture: cb.payment.clone(), amount: cb.amount, named: None, contested: vec![], done: false });
                 self.cases.len() - 1
             }
         }
     }
 
-    /// Reverse up to `amount` of what descends from `source`, collecting
-    /// first from cash-outs already taken: what's still due is withheld,
-    /// what's been paid is owed by the business.
-    fn reverse(&mut self, node: &Node, chargeback: &str, source: Hash, amount: u64, scam: bool, ev: &mut Vec<CardEvent>) {
-        let mut r = Reversal { chargeback: chargeback.into(), source, amount, left: amount, scam };
-        for c in self.cashouts.iter_mut() {
-            let Some(s) = c.state else { continue };
-            let take = node.traced(&s, &BTreeMap::from([(source, amount)])).0.min(r.left).min(c.net - c.claimed);
+    /// Reverse up to `amount` of what descends from `source`, charging it
+    /// first to cash-outs already taken. What's left is collected from
+    /// cash-outs to come.
+    #[allow(clippy::too_many_arguments)]
+    fn reverse(&mut self, node: &Node, chargeback: &str, source: Hash, amount: u64, scam: bool, epoch: u32, reserve: &mut i64, ev: &mut Vec<CardEvent>) {
+        ev.push(CardEvent::Reversed { chargeback: chargeback.into(), source, amount, scam });
+        self.reversals.push(Reversal { chargeback: chargeback.into(), source, amount, left: amount, scam });
+        let r = self.reversals.len() - 1;
+        for i in 0..self.cashouts.len() {
+            let Some(s) = self.cashouts[i].state else { continue };
+            let c = &self.cashouts[i];
+            let take = node.traced(&s, &BTreeMap::from([(source, amount)])).0.min(self.reversals[r].left).min(c.net - c.claimed);
             if take == 0 {
                 continue;
             }
-            r.left -= take;
-            c.claimed += take;
-            let from_due = take.min(c.due);
-            c.due -= from_due;
-            c.withheld += from_due;
-            if from_due > 0 {
-                ev.push(CardEvent::Withheld { business: c.business, amount: from_due });
-            }
-            if take > from_due {
-                self.businesses.get_mut(&c.business).unwrap().owed += take - from_due;
-                ev.push(CardEvent::Owed { business: c.business, amount: take - from_due });
-            }
+            self.reversals[r].left -= take;
+            self.cashouts[i].claimed += take;
+            self.charge(i, take, chargeback, scam, epoch, reserve, ev);
         }
-        ev.push(CardEvent::Reversed { chargeback: chargeback.into(), source, amount, scam });
-        self.reversals.push(r);
     }
 
-    /// What the ramp owes: credit outstanding that no reversal claims, and
-    /// cash-outs due. What businesses owe isn't counted against it until
-    /// it's netted: a shop that took a scam's money and left may never pay.
+    /// What the ramp owes: credit outstanding that no reversal claims,
+    /// cash-outs due, refunds, and bonds it holds. What businesses owe
+    /// isn't counted against it until it's netted: a shop that took a
+    /// scam's money and left may never pay.
     pub fn obligations(&self, node: &Node) -> i64 {
         let outstanding = node.ramp_ledger(&self.info.schema).outstanding() as i64;
         let claimed: u64 = self.reversals.iter().map(|r| r.left).sum();
         let due: u64 = self.cashouts.iter().map(|c| c.due).sum();
-        outstanding - claimed as i64 + due as i64
+        let held: u64 = self.businesses.values().map(|b| b.bond + b.refund).sum();
+        outstanding - claimed as i64 + due as i64 + held as i64
     }
 
-    /// Whether a named payment's dispute has settled, and how: `None` while
-    /// it's being decided, `Some(None)` if there's none or it decided
+    /// Whether disputes on `subject` have settled, and how: `None` while
+    /// one is being decided, `Some(None)` if there's none or it decided
     /// nothing.
     fn ruling(disputes: &BTreeMap<Hash, Dispute>, subject: &Hash, now: u32) -> Option<Option<Answer>> {
         if open_dispute(disputes, subject) {
@@ -563,11 +830,14 @@ impl CardRamp {
         Some(final_outcome(disputes, subject))
     }
 
-    /// Follow chargebacks: answer each with the ramp's records, and once
-    /// one is lost and any dispute about its named payment has settled,
-    /// reverse what's owed.
+    /// Follow chargebacks. Answer each with the ramp's records. Once one is
+    /// lost (and any dispute the cardholder filed about a payment has
+    /// settled), reverse it: a payment ruled a scam is its business's to
+    /// pay; the rest is traced through the top-up to whoever it reached.
+    /// Then settle disputes businesses filed about their shares.
     pub fn follow(&mut self, node: &Node, rails: &mut impl Rails, disputes: &BTreeMap<Hash, Dispute>, epoch: u32) -> Result<Vec<CardEvent>, String> {
         let mut ev = vec![];
+        let mut reserve = self.free_reserve(node, rails)?;
         for cb in rails.chargebacks()? {
             let fresh = !self.cases.iter().any(|c| c.chargeback == cb.id);
             let i = self.case(&cb);
@@ -583,38 +853,91 @@ impl CardRamp {
                 self.cases[i].done = true;
                 continue;
             }
-            // Lost: the cardholder has the money back.
-            let mut scam = 0;
-            if let Some(p) = self.cases[i].named {
-                match Self::ruling(disputes, &chargeback_subject(&cb.id, &p), epoch) {
+            // Lost: the cardholder has the money back. A payment it named
+            // waits for its dispute, for a while.
+            let mut ruled_scam = None;
+            if let Some((p, at)) = self.cases[i].named {
+                let subject = chargeback_subject(&cb.id, &p);
+                if !disputes.values().any(|d| d.subject == subject) && epoch < at + self.terms.dispute_window {
+                    continue;
+                }
+                match Self::ruling(disputes, &subject, epoch) {
                     None => continue,
-                    Some(Some(Answer::Yes)) => {
-                        scam = cb.amount.min(node.traced(&p, &BTreeMap::new()).1);
-                        self.reverse(node, &cb.id, p, scam, true, &mut ev);
-                    }
+                    Some(Some(Answer::Yes)) => ruled_scam = Some(p),
                     Some(_) => {}
                 }
             }
-            // The rest is friendly fraud: the reserve first, then pro rata.
-            let friendly = cb.amount - scam;
-            let short = (self.obligations(node) - rails.balance()?).max(0) as u64;
-            let spread = short.min(friendly);
-            if friendly > spread {
-                ev.push(CardEvent::FromReserve { chargeback: cb.id.clone(), amount: friendly - spread });
+            // The provider already took it from the account: what the
+            // reserve has free is reckoned as if it hadn't, and then pays
+            // what isn't collected.
+            reserve += cb.amount as i64;
+            let mut scam = 0;
+            if let Some(p) = ruled_scam {
+                scam = cb.amount.min(node.traced(&p, &BTreeMap::new()).1);
+                self.reverse(node, &cb.id, p, scam, true, epoch, &mut reserve, &mut ev);
             }
+            // The rest is traced from the top-up's minted coin (the
+            // depositor's credit and the town's fee), as far as it holds:
+            // the share kept back as reserve was never credit, and the
+            // reserve pays it.
+            let root = self.credited(node, rails, &cb.payment)?.ok_or("a chargeback on a top-up that wasn't credited")?;
+            let minted = node.view.creator(&root).and_then(|r| match &r.op {
+                Op::Split { state, .. } => Some(*state),
+                _ => None,
+            });
+            let minted = minted.ok_or("a credit that isn't a split of a mint")?;
+            let spread = (cb.amount - scam).min(node.traced(&minted, &BTreeMap::new()).1);
             if spread > 0 {
-                let root = self.credited(node, rails, &cb.payment)?.ok_or("a chargeback on a top-up that wasn't credited")?;
-                self.reverse(node, &cb.id, root, spread, false, &mut ev);
+                self.reverse(node, &cb.id, minted, spread, false, epoch, &mut reserve, &mut ev);
             }
+            if cb.amount - scam > spread {
+                ev.push(CardEvent::FromReserve { chargeback: cb.id.clone(), amount: cb.amount - scam - spread });
+            }
+            // What's still in circulation is collected when it's cashed
+            // out; until then the reserve fronts it, and what was never
+            // credit.
+            let uncollected: u64 = self.reversals.iter().filter(|r| r.chargeback == cb.id).map(|r| r.left).sum::<u64>() + (cb.amount - scam - spread);
+            reserve -= uncollected as i64;
             self.cases[i].done = true;
+        }
+        // A business that contested may dispute its share: ruled for it,
+        // the reserve takes it on, as far as the reserve has free.
+        for k in 0..self.shares.len() {
+            let s = self.shares[k].clone();
+            if s.resolved || !self.cases.iter().any(|c| c.chargeback == s.chargeback && c.contested.contains(&s.business)) {
+                continue;
+            }
+            let subject = share_subject(&s.chargeback, &s.business);
+            if !disputes.values().any(|d| d.subject == subject) {
+                continue;
+            }
+            match Self::ruling(disputes, &subject, epoch) {
+                None => continue,
+                Some(Some(Answer::Yes)) => {
+                    // What it owes is forgiven; what it paid comes back as
+                    // far as the reserve is free to pay it.
+                    let b = self.businesses.get_mut(&s.business).unwrap();
+                    let cancel = s.owed.min(b.owed);
+                    b.owed -= cancel;
+                    let cash = (s.paid() - cancel).min(reserve.max(0) as u64);
+                    reserve -= cash as i64;
+                    let bond = cash.min(s.bonded);
+                    b.bond += bond;
+                    b.refund += cash - bond;
+                    ev.push(CardEvent::Refunded { business: s.business, amount: cancel + cash });
+                }
+                Some(_) => {}
+            }
+            self.shares[k].resolved = true;
         }
         self.save()?;
         Ok(ev)
     }
 
-    /// One round: credit top-ups, follow chargebacks, pay out.
+    /// One round: credit top-ups, take bonds, follow chargebacks, pay out.
     pub fn tick(&mut self, node: &mut Node, rails: &mut impl Rails, disputes: &BTreeMap<Hash, Dispute>, epoch: u32) -> Result<Vec<CardEvent>, String> {
         let mut ev: Vec<CardEvent> = self.scan(node, &*rails)?.iter().map(|r| CardEvent::Credited(r.id())).collect();
+        ev.extend(self.bonds(rails)?);
         ev.extend(self.follow(node, rails, disputes, epoch)?);
         ev.extend(self.release(rails, epoch)?);
         Ok(ev)
