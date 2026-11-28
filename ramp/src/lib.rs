@@ -13,6 +13,8 @@
 //!   challenge period, for a withdrawal whose payment commits to that
 //!   address and amount, in the ramp's credit, with no double spend of the
 //!   coin in its view.
+//! - [`Sweep`]: if the ramp is gone, the co-signers alone move the pool
+//!   through its recovery leaf, once its outputs are past the timelock.
 
 pub mod bitcoind;
 pub mod chain;
@@ -102,7 +104,9 @@ pub struct Ramp {
 
 impl Ramp {
     /// Set up a ramp: its keys and pool, and the town's budget for its
-    /// credit, issued to `ramp_node`'s key.
+    /// credit, issued to `ramp_node`'s key. `recovery` is the pool's
+    /// recovery timelock in blocks ([`pool::RECOVERY`] unless a test wants
+    /// a short one).
     #[allow(clippy::too_many_arguments)]
     pub fn open(
         town: &mut Node,
@@ -115,13 +119,14 @@ impl Ramp {
         treasury: pave_kernel::Credential,
         min_conf: u32,
         challenge: u64,
+        recovery: u16,
     ) -> Result<Ramp, String> {
         let secp = Secp256k1::new();
         let (key, fee_key) = (
             Keypair::new(&secp, &mut bitcoin::secp256k1::rand::thread_rng()),
             Keypair::new(&secp, &mut bitcoin::secp256k1::rand::thread_rng()),
         );
-        let pool = Pool::new(key.x_only_public_key().0, cosigners, threshold, 4320)?;
+        let pool = Pool::new(key.x_only_public_key().0, cosigners, threshold, recovery)?;
         let holder = ramp_node.receive()?;
         let schema = town.issue_ramp_budget(label, budget, holder.clone())?;
         let info = RampInfo {
@@ -452,5 +457,62 @@ impl Cosigner {
         Ok((0..r.tx.input.len())
             .map(|i| pool::sign(&self.key, &pool.sighash(&r.tx, &r.prevouts, i)))
             .collect())
+    }
+
+    /// Sign a sweep of the pool through the recovery leaf, if every input
+    /// is the pool's and every output pays `to`: where the town agreed the
+    /// pool goes, such as a new ramp's pool.
+    pub fn review_sweep(&self, pool: &Pool, s: &Sweep, to: &ScriptBuf) -> Result<Vec<schnorr::Signature>, String> {
+        if s.prevouts.iter().any(|o| o.script_pubkey != pool.script_pubkey()) {
+            return Err("the sweep spends outside the pool".into());
+        }
+        if s.tx.output.is_empty() || s.tx.output.iter().any(|o| &o.script_pubkey != to) {
+            return Err("the sweep pays somewhere other than where the town agreed".into());
+        }
+        Ok((0..s.tx.input.len())
+            .map(|i| pool::sign(&self.key, &pool.recovery_sighash(&s.tx, &s.prevouts, i)))
+            .collect())
+    }
+}
+
+/// The co-signers moving the pool without the ramp, through its recovery
+/// leaf: pool outputs in, one output to `to` less the miners' fee. Each
+/// input's sequence is the timelock, which the leaf's `CHECKSEQUENCEVERIFY`
+/// checks, and which the chain holds until the output is that deep.
+#[derive(Clone, Debug)]
+pub struct Sweep {
+    pub tx: Transaction,
+    pub prevouts: Vec<TxOut>,
+}
+
+impl Sweep {
+    /// Sweep these pool outputs to `to`, leaving `fee` to the miners.
+    pub fn new(pool: &Pool, utxos: Vec<(OutPoint, TxOut)>, to: ScriptBuf, fee: u64) -> Result<Sweep, String> {
+        let have: u64 = utxos.iter().map(|(_, o)| o.value.to_sat()).sum();
+        if utxos.is_empty() || have < fee + DUST {
+            return Err("too little in the pool to sweep".into());
+        }
+        let input = utxos.iter().map(|(op, _)| TxIn { previous_output: *op, script_sig: ScriptBuf::new(), sequence: pool.recovery_sequence(), witness: Witness::new() }).collect();
+        let tx = Transaction { version: Version::TWO, lock_time: LockTime::ZERO, input, output: vec![TxOut { value: Amount::from_sat(have - fee), script_pubkey: to }] };
+        Ok(Sweep { tx, prevouts: utxos.into_iter().map(|(_, o)| o).collect() })
+    }
+
+    /// Sweep every pool output that is past the recovery timelock.
+    pub fn ready(pool: &Pool, chain: &impl L1, to: ScriptBuf, fee: u64) -> Result<Sweep, String> {
+        let utxos = chain.unspent_deep(&pool.script_pubkey(), pool.recovery as u32)?;
+        if utxos.is_empty() {
+            return Err("no pool output is past the recovery timelock".into());
+        }
+        Sweep::new(pool, utxos, to, fee)
+    }
+
+    /// Put the co-signers' signatures on (`cosigned[c][j]`: co-signer `c`'s
+    /// on input `j`, if it signed) and broadcast.
+    pub fn complete(mut self, pool: &Pool, chain: &mut impl L1, cosigned: &[Vec<Option<schnorr::Signature>>]) -> Result<Txid, String> {
+        for (j, input) in self.tx.input.iter_mut().enumerate() {
+            let theirs: Vec<Option<schnorr::Signature>> = (0..pool.cosigners.len()).map(|c| cosigned.get(c).and_then(|s| s.get(j).copied()).flatten()).collect();
+            input.witness = pool.recovery_witness(&theirs);
+        }
+        chain.broadcast(self.tx)
     }
 }

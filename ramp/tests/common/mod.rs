@@ -4,6 +4,8 @@
 //! ledger and the pool balance agree; a deposit credited twice, a
 //! withdrawal paid in the wrong credit, a double-spent withdrawal, a payout
 //! altered after co-signing and one with too few co-signers are all caught.
+//! Then the ramp is gone, and the co-signers alone sweep the pool through
+//! its recovery leaf: not before the timelock, and not with too few.
 //! `tests/ramp.rs` runs it in memory, `tests/bitcoind.rs` on a bitcoind.
 
 #![allow(dead_code)]
@@ -15,8 +17,8 @@ use pave_board::pay::{Invoice, PayVerdict, Prefix};
 use pave_kernel::hash::Hash;
 use pave_kernel::Op;
 use pave_ramp::chain::Faucet;
-use pave_ramp::pool::deposit_data;
-use pave_ramp::{anchor_hash, Cosigner, Ramp};
+use pave_ramp::pool::{deposit_data, Pool, RECOVERY};
+use pave_ramp::{anchor_hash, Cosigner, Ramp, Sweep};
 
 fn join(town: &mut Node, name: &str, dir: &std::path::Path, credits: &[u64]) -> Node {
     let (pending, req) = PendingJoin::generate();
@@ -95,7 +97,8 @@ pub fn scenario<C: Faucet>(name: &str, chain: &mut C) {
 
     // The town opens a ramp: its own credit, a pool the ramp and two of the
     // three auditors spend, a 1% fee to the treasury, three confirmations,
-    // and six blocks to challenge a withdrawal.
+    // six blocks to challenge a withdrawal, and a recovery timelock of ten
+    // blocks, short for the test.
     let mut ramp = Ramp::open(
         &mut town,
         &mut rampn,
@@ -107,6 +110,7 @@ pub fn scenario<C: Faucet>(name: &str, chain: &mut C) {
         treasury.clone(),
         3,
         6,
+        10,
     )
     .unwrap();
     meet(&mut rampn, &mut town);
@@ -468,5 +472,57 @@ pub fn scenario<C: Faucet>(name: &str, chain: &mut C) {
         chain.balance(&ramp.pool.script_pubkey()).unwrap() - 5_000 + 10_000,
         "outstanding exceeds the pool by the second credit"
     );
+
+    // The ramp is gone. Once the pool's outputs are ten blocks deep, two of
+    // the three co-signers alone move them to a new ramp's pool, as the
+    // town agreed: not sooner, not one of them alone, and nowhere else.
+    let pool = ramp.pool.clone();
+    let next = Pool::new(
+        Keypair::new(&Secp256k1::new(), &mut bitcoin::secp256k1::rand::thread_rng()).x_only_public_key().0,
+        cosigners.iter().map(|c| c.public()).collect(),
+        2,
+        RECOVERY,
+    )
+    .unwrap();
+    chain.watch(&next).unwrap();
+    let to = next.script_pubkey();
+    let sign = |s: &Sweep, by: &[usize]| -> Vec<Vec<Option<bitcoin::secp256k1::schnorr::Signature>>> {
+        (0..cosigners.len())
+            .map(|c| if by.contains(&c) { cosigners[c].review_sweep(&pool, s, &to).unwrap().into_iter().map(Some).collect() } else { vec![] })
+            .collect()
+    };
+    let all = chain.unspent(&pool.script_pubkey()).unwrap();
+    let ready = Sweep::ready(&pool, &*chain, to.clone(), 1_000).unwrap();
+    assert_eq!(ready.prevouts.len(), all.len() - 1, "Bea's last deposit is only three blocks deep");
+    let early = Sweep::new(&pool, all.clone(), to.clone(), 1_000).unwrap();
+    let e = early.clone().complete(&pool, &mut *chain, &sign(&early, &[0, 1])).unwrap_err();
+    // Ours, or bitcoind's BIP 68 check.
+    assert!(e.contains("younger than its relative lock") || e.contains("non-BIP68-final"), "{e}");
+    chain.mine(7).unwrap();
+    let sweep = Sweep::ready(&pool, &*chain, to.clone(), 1_000).unwrap();
+    assert_eq!(sweep.prevouts.len(), all.len(), "all ten blocks deep now");
+    let e = sweep.clone().complete(&pool, &mut *chain, &sign(&sweep, &[2])).unwrap_err();
+    assert!(e.contains("2 needed") || e.contains("false/empty top stack"), "{e}");
+    // A sequence under the timelock gets past BIP 68 on outputs this deep;
+    // the leaf's CHECKSEQUENCEVERIFY refuses it.
+    let mut short = sweep.clone();
+    for i in short.tx.input.iter_mut() {
+        i.sequence = bitcoin::Sequence::from_height(pool.recovery - 1);
+    }
+    let e = short.clone().complete(&pool, &mut *chain, &sign(&short, &[0, 1])).unwrap_err();
+    assert!(e.contains("under the recovery timelock") || e.contains("Locktime requirement not satisfied"), "{e}");
+    // The co-signers check where it goes and what it spends.
+    let mut elsewhere = sweep.clone();
+    elsewhere.tx.output[0].script_pubkey = address().1;
+    assert!(cosigners[0].review_sweep(&pool, &elsewhere, &to).unwrap_err().contains("other than where the town agreed"));
+    let mut outside = sweep.clone();
+    outside.prevouts[0].script_pubkey = address().1;
+    assert!(cosigners[0].review_sweep(&pool, &outside, &to).unwrap_err().contains("outside the pool"));
+    let swept: u64 = sweep.prevouts.iter().map(|o| o.value.to_sat()).sum();
+    let sigs = sign(&sweep, &[0, 2]);
+    sweep.complete(&pool, &mut *chain, &sigs).unwrap();
+    chain.mine(1).unwrap();
+    assert_eq!(chain.balance(&pool.script_pubkey()).unwrap(), 0, "the old pool is empty");
+    assert_eq!(chain.balance(&to).unwrap(), swept - 1_000, "the new pool holds it, less the miners' fee");
     let _ = std::fs::remove_dir_all(&dir);
 }

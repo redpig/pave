@@ -2,12 +2,14 @@
 //! ([`Faucet`]), and a chain with regtest's rules in memory ([`SimChain`]):
 //! blocks, confirmations and unspent outputs. Outside wallets pay into it;
 //! the ramp and its co-signers spend the pool from it. Spends of the pool
-//! are checked by [`Pool::verify_spend`], key-path spends by their
-//! signature. A bitcoind on regtest implements the same traits
+//! are checked by [`Pool::verify`], by whichever leaf they name, key-path
+//! spends by their signature, and every input's relative lock time by BIP
+//! 68. A bitcoind on regtest implements the same traits
 //! ([`crate::bitcoind`]).
 
 use crate::pool::{op_return, op_return_data, verify_key_spend, Pool, ANCHOR_PREFIX, DEPOSIT_PREFIX};
 use bitcoin::absolute::LockTime;
+use bitcoin::relative;
 use bitcoin::transaction::Version;
 use bitcoin::{Amount, OutPoint, ScriptBuf, Transaction, TxOut, Txid};
 use std::collections::BTreeMap;
@@ -27,7 +29,11 @@ pub trait L1 {
     /// Deposits to `pool` carrying a pave commitment.
     fn deposits(&self, pool: &ScriptBuf) -> Result<Vec<ChainDeposit>, String>;
     /// Confirmed unspent outputs to `spk`, with their values.
-    fn unspent(&self, spk: &ScriptBuf) -> Result<Vec<(OutPoint, TxOut)>, String>;
+    fn unspent(&self, spk: &ScriptBuf) -> Result<Vec<(OutPoint, TxOut)>, String> {
+        self.unspent_deep(spk, 1)
+    }
+    /// Unspent outputs to `spk` with at least `confirmations`.
+    fn unspent_deep(&self, spk: &ScriptBuf, confirmations: u32) -> Result<Vec<(OutPoint, TxOut)>, String>;
     fn balance(&self, spk: &ScriptBuf) -> Result<u64, String> {
         Ok(self.unspent(spk)?.iter().map(|(_, o)| o.value.to_sat()).sum())
     }
@@ -177,28 +183,43 @@ impl L1 for SimChain {
         Ok(self.txs.iter().flat_map(|(tx, at)| deposits_in(tx, pool, self.confirmations(*at))).collect())
     }
 
-    fn unspent(&self, spk: &ScriptBuf) -> Result<Vec<(OutPoint, TxOut)>, String> {
+    fn unspent_deep(&self, spk: &ScriptBuf, confirmations: u32) -> Result<Vec<(OutPoint, TxOut)>, String> {
         Ok(self
             .outputs
             .iter()
-            .filter(|(_, (o, at, spent))| &o.script_pubkey == spk && at.is_some() && !spent)
+            .filter(|(_, (o, at, spent))| &o.script_pubkey == spk && at.is_some() && self.confirmations(*at) >= confirmations.max(1) && !spent)
             .map(|(p, (o, _, _))| (*p, o.clone()))
             .collect())
     }
 
     fn broadcast(&mut self, tx: Transaction) -> Result<Txid, String> {
-        let prevouts: Vec<TxOut> = tx
+        let (prevouts, heights): (Vec<TxOut>, Vec<u64>) = tx
             .input
             .iter()
             .map(|i| match self.outputs.get(&i.previous_output) {
-                Some((o, Some(_), false)) => Ok(o.clone()),
+                Some((o, Some(h), false)) => Ok((o.clone(), *h)),
                 Some((_, _, true)) => Err("an input is already spent".to_string()),
                 _ => Err("an input isn't a confirmed output".to_string()),
             })
-            .collect::<Result<_, _>>()?;
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .unzip();
+        // BIP 68: from version 2, an input whose sequence carries a relative
+        // lock can't go in a block until its output is that many blocks deep.
+        if tx.version.0 as u32 >= 2 {
+            for (i, at) in tx.input.iter().zip(&heights) {
+                match i.sequence.to_relative_lock_time() {
+                    Some(relative::LockTime::Blocks(n)) if at + n.value() as u64 > self.height + 1 => {
+                        return Err("an input is younger than its relative lock time".into())
+                    }
+                    Some(relative::LockTime::Time(_)) => return Err("relative lock times in seconds aren't modelled".into()),
+                    _ => {}
+                }
+            }
+        }
         for (i, p) in prevouts.iter().enumerate() {
             match self.pools.iter().find(|pool| pool.script_pubkey() == p.script_pubkey) {
-                Some(pool) => pool.verify_spend(&tx, &prevouts, i)?,
+                Some(pool) => pool.verify(&tx, &prevouts, i)?,
                 None => verify_key_spend(&tx, &prevouts, i)?,
             }
         }

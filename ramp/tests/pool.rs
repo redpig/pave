@@ -1,5 +1,5 @@
 //! The pool's spending rules and the chain's: what a co-signed spend needs,
-//! and what the chain refuses.
+//! what a recovery spend needs and when, and what the chain refuses.
 
 use bitcoin::absolute::LockTime;
 use bitcoin::key::{Keypair, Secp256k1};
@@ -10,6 +10,7 @@ use pave_ramp::chain::{SimChain, L1};
 use pave_ramp::pool::{
     anchor_data, deposit_data, key_spend, key_spk, op_return, op_return_data, sign, Pool,
 };
+use pave_ramp::Sweep;
 
 fn keys(n: usize) -> Vec<Keypair> {
     let secp = Secp256k1::new();
@@ -359,4 +360,134 @@ fn deposits_and_anchors() {
     assert_eq!(op_return_data(&ScriptBuf::from_bytes(vec![0x6a])), None);
     assert_eq!(&deposit_data(&c)[..4], b"PAV\x02");
     assert_eq!(&anchor_data(1, &c)[..12], b"PAV\x01\0\0\0\0\0\0\0\x01");
+}
+
+/// Sign every input of `tx` for the recovery leaf: co-signer `i` with `by[i]` if given.
+fn recovered(s: &Setup, tx: &Transaction, by: &[Option<&Keypair>]) -> Transaction {
+    let mut out = tx.clone();
+    for i in 0..tx.input.len() {
+        let m = s.pool.recovery_sighash(tx, &s.prevouts, i);
+        let theirs: Vec<_> = by.iter().map(|k| k.map(|k| sign(k, &m))).collect();
+        out.input[i].witness = s.pool.recovery_witness(&theirs);
+    }
+    out
+}
+
+#[test]
+fn recovery_after_the_timelock() {
+    let mut s = setup();
+    let (c0, c1, c2) = (&s.cos[0], &s.cos[1], &s.cos[2]);
+    let x: Vec<_> = s.cos.iter().map(|k| k.x_only_public_key().0).collect();
+    assert!(Pool::new(x[0], x.clone(), 2, 0).is_err(), "no timelock is no recovery leaf");
+    assert_ne!(
+        s.pool.script_pubkey(),
+        Pool::new(s.ramp.x_only_public_key().0, x, 2, 145).unwrap().script_pubkey(),
+        "the timelock is in the output"
+    );
+    let mut tx = s.tx.clone();
+    for i in tx.input.iter_mut() {
+        i.sequence = s.pool.recovery_sequence();
+    }
+    let err = |tx: &Transaction| s.pool.verify_recovery(tx, &s.prevouts, 0).unwrap_err();
+
+    // The script's side: who signed, and that the sequence can satisfy the CSV.
+    for by in [[Some(c0), Some(c1), None], [None, Some(c1), Some(c2)], [Some(c0), Some(c1), Some(c2)]] {
+        let t = recovered(&s, &tx, &by);
+        for i in 0..t.input.len() {
+            s.pool.verify_recovery(&t, &s.prevouts, i).unwrap();
+            s.pool.verify(&t, &s.prevouts, i).unwrap();
+        }
+    }
+    assert_eq!(err(&recovered(&s, &tx, &[None, Some(c1), None])), "1 co-signers signed; 2 needed");
+    assert_eq!(
+        err(&recovered(&s, &tx, &[Some(&s.ramp), Some(c1), None])),
+        "a co-signer's signature doesn't verify",
+        "the ramp's key isn't in the recovery leaf"
+    );
+    let with_seq = |seq: Sequence| {
+        let mut t = tx.clone();
+        t.input[0].sequence = seq;
+        recovered(&s, &t, &[Some(c0), Some(c1), None])
+    };
+    for seq in [Sequence::from_height(143), Sequence::MAX, Sequence::ENABLE_RBF_NO_LOCKTIME, Sequence::from_512_second_intervals(144), Sequence::from_consensus(1 << 31 | 144)] {
+        assert_eq!(err(&with_seq(seq)), "the input's sequence is under the recovery timelock", "{seq:?}");
+    }
+    s.pool.verify_recovery(&with_seq(Sequence::from_height(145)), &s.prevouts, 0).unwrap();
+    s.pool.verify_recovery(&with_seq(Sequence::from_consensus(1 << 16 | 144)), &s.prevouts, 0).unwrap();
+    let mut v1 = tx.clone();
+    v1.version = Version::ONE;
+    assert_eq!(err(&recovered(&s, &v1, &[Some(c0), Some(c1), None])), "the recovery leaf needs a version 2 transaction");
+    // A co-signed spend's signatures don't carry over, nor does its shape.
+    let cosigned = signed(&s, &s.ramp, &[Some(c0), Some(c1), None]);
+    assert_eq!(err(&cosigned), "not a recovery spend of the pool");
+    let good = recovered(&s, &tx, &[Some(c0), Some(c1), None]);
+    let w: Vec<Vec<u8>> = good.input[0].witness.iter().map(|e| e.to_vec()).collect();
+    let with = |w: Vec<Vec<u8>>| {
+        let mut t = good.clone();
+        t.input[0].witness = Witness::from_slice(&w);
+        t
+    };
+    let mut v = w.clone();
+    v[3] = s.pool.cosigned_leaf().to_bytes();
+    assert_eq!(err(&with(v)), "not the pool's recovery leaf");
+    let other = setup();
+    let mut v = w.clone();
+    v[4] = other.pool.recovery_witness(&[]).last().unwrap().to_vec();
+    assert_eq!(err(&with(v)), "the control block doesn't commit to the pool");
+    let mut t = good.clone();
+    t.output[0].value = Amount::from_sat(98_000);
+    assert_eq!(err(&t), "a co-signer's signature doesn't verify", "altered after signing");
+    let (one, short) = (recovered(&s, &tx, &[Some(c0), None, None]), with_seq(Sequence::from_height(1)));
+
+    // The chain's side (BIP 68): not until each output is 144 blocks deep.
+    // Both confirmed at height 1; the next block is at least the 144th.
+    assert_eq!(s.chain.broadcast(good.clone()).unwrap_err(), "an input is younger than its relative lock time");
+    s.chain.mine(142);
+    assert_eq!(s.chain.unspent_deep(&s.pool.script_pubkey(), 144).unwrap().len(), 0);
+    assert_eq!(s.chain.broadcast(good.clone()).unwrap_err(), "an input is younger than its relative lock time", "one block short");
+    assert!(s.chain.broadcast(one.clone()).is_err());
+    s.chain.mine(1);
+    assert_eq!(s.chain.unspent_deep(&s.pool.script_pubkey(), 144).unwrap().len(), 2);
+    assert_eq!(s.chain.unspent_deep(&s.pool.script_pubkey(), 145).unwrap().len(), 0);
+    assert_eq!(s.chain.broadcast(one).unwrap_err(), "1 co-signers signed; 2 needed");
+    assert_eq!(
+        s.chain.broadcast(short).unwrap_err(),
+        "the input's sequence is under the recovery timelock",
+        "past BIP 68 with a short sequence, but not the leaf's CSV"
+    );
+    s.chain.broadcast(good).unwrap();
+
+    // A sweep leaves at least dust after the miners' fee.
+    let to = key_spk(&keys(1)[0]);
+    let utxos = || s.prevouts.iter().enumerate().map(|(i, o)| (s.tx.input[i].previous_output, o.clone())).collect::<Vec<_>>();
+    assert!(Sweep::new(&s.pool, vec![], to.clone(), 0).is_err());
+    assert!(Sweep::new(&s.pool, utxos(), to.clone(), 100_000 - 329).is_err());
+    let sw = Sweep::new(&s.pool, utxos(), to.clone(), 100_000 - 330).unwrap();
+    assert_eq!(sw.tx.output, vec![TxOut { value: Amount::from_sat(330), script_pubkey: to }]);
+    assert!(sw.tx.input.iter().all(|i| i.sequence == Sequence::from_height(144)));
+}
+
+#[test]
+fn relative_lock_times_on_the_chain() {
+    // BIP 68 holds any input, not only the pool's: a key-path spend locked for 5 blocks.
+    let mut s = setup();
+    let k = keys(1).remove(0);
+    s.chain.pay(key_spk(&k), 5_000, None);
+    s.chain.mine(1);
+    let (op, prev) = s.chain.unspent(&key_spk(&k)).unwrap().remove(0);
+    let spend = |seq: Sequence, version: Version| {
+        let mut tx = Transaction {
+            version,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn { previous_output: op, script_sig: ScriptBuf::new(), sequence: seq, witness: Witness::new() }],
+            output: vec![TxOut { value: Amount::from_sat(4_000), script_pubkey: key_spk(&k) }],
+        };
+        tx.input[0].witness = key_spend(&k, &tx, std::slice::from_ref(&prev), 0);
+        tx
+    };
+    assert_eq!(s.chain.broadcast(spend(Sequence::from_height(5), Version::TWO)).unwrap_err(), "an input is younger than its relative lock time");
+    assert_eq!(s.chain.broadcast(spend(Sequence::from_512_second_intervals(1), Version::TWO)).unwrap_err(), "relative lock times in seconds aren't modelled");
+    s.chain.mine(3);
+    assert_eq!(s.chain.broadcast(spend(Sequence::from_height(5), Version::TWO)).unwrap_err(), "an input is younger than its relative lock time");
+    s.chain.broadcast(spend(Sequence::from_height(5), Version::ONE)).unwrap();
 }

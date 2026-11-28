@@ -188,8 +188,8 @@ impl L1 for RpcChain {
         Ok(out)
     }
 
-    fn unspent(&self, spk: &ScriptBuf) -> Result<Vec<(OutPoint, TxOut)>, String> {
-        let list = self.watch.call("listunspent", json!([1, 9_999_999, [Self::address(spk)?], true]))?;
+    fn unspent_deep(&self, spk: &ScriptBuf, confirmations: u32) -> Result<Vec<(OutPoint, TxOut)>, String> {
+        let list = self.watch.call("listunspent", json!([confirmations.max(1), 9_999_999, [Self::address(spk)?], true]))?;
         let mut out = vec![];
         for u in list.as_array().into_iter().flatten() {
             let txid: Txid = u["txid"].as_str().ok_or("no txid")?.parse().map_err(|e| format!("{e}"))?;

@@ -6,8 +6,10 @@
 //! - **Co-signed:** the ramp's key and `k` of the town's `n` co-signers
 //!   (`<ramp> CHECKSIGVERIFY <c1> CHECKSIG <c2> CHECKSIGADD … <k> NUMEQUAL`).
 //!   Every withdrawal goes this way, so the ramp can't pay out alone.
-//! - **Recovery:** after `recovery` blocks unmoved, `k` of the co-signers
-//!   alone, in case the ramp is gone.
+//! - **Recovery:** `k` of the co-signers alone, once an output has been
+//!   in the pool `recovery` blocks (`<recovery> CSV DROP <c1> CHECKSIG …`),
+//!   in case the ramp is gone. The timelock is relative, so it runs from
+//!   when each output confirmed: change a payout puts back starts again.
 //!
 //! Deposits carry `PAV\x02` and a 32-byte commitment in an `OP_RETURN`;
 //! epoch anchors carry `PAV\x01`, the epoch and a 32-byte hash, 44 bytes in
@@ -22,7 +24,7 @@ use bitcoin::script::{Builder, PushBytesBuf};
 use bitcoin::secp256k1::{schnorr, Message};
 use bitcoin::sighash::{Prevouts, SighashCache, TapSighashType};
 use bitcoin::taproot::{ControlBlock, LeafVersion, TaprootBuilder, TaprootSpendInfo};
-use bitcoin::{Address, KnownHrp, ScriptBuf, TapLeafHash, Transaction, TxOut, Witness};
+use bitcoin::{Address, KnownHrp, ScriptBuf, Sequence, TapLeafHash, Transaction, TxOut, Witness};
 use std::str::FromStr;
 
 /// BIP 341's unspendable internal key.
@@ -31,13 +33,18 @@ const NUMS: &str = "50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace80
 pub const DEPOSIT_PREFIX: &[u8; 4] = b"PAV\x02";
 pub const ANCHOR_PREFIX: &[u8; 4] = b"PAV\x01";
 
+/// The recovery timelock a ramp's pool has unless it's given another:
+/// 4,320 blocks, about thirty days.
+pub const RECOVERY: u16 = 4320;
+
 /// Who can spend the pool.
 #[derive(Clone, Debug)]
 pub struct Pool {
     pub ramp: XOnlyPublicKey,
     pub cosigners: Vec<XOnlyPublicKey>,
     pub threshold: usize,
-    /// Blocks after which the co-signers alone can move a pool output.
+    /// Blocks an output must have been in the pool before the co-signers
+    /// alone can move it.
     pub recovery: u16,
     info: TaprootSpendInfo,
     cosigned: ScriptBuf,
@@ -63,6 +70,9 @@ impl Pool {
     ) -> Result<Pool, String> {
         if threshold == 0 || threshold > cosigners.len() {
             return Err("the threshold must be between 1 and the number of co-signers".into());
+        }
+        if recovery == 0 {
+            return Err("a recovery timelock of no blocks would let the co-signers spend without the ramp at once".into());
         }
         let secp = Secp256k1::verification_only();
         let cosigned = multisig(
@@ -124,16 +134,23 @@ impl Pool {
 
     /// What each signer signs for input `i` of `tx` spending the co-signed leaf.
     pub fn sighash(&self, tx: &Transaction, prevouts: &[TxOut], i: usize) -> Message {
-        let leaf = TapLeafHash::from_script(&self.cosigned, LeafVersion::TapScript);
-        let h = SighashCache::new(tx)
-            .taproot_script_spend_signature_hash(
-                i,
-                &Prevouts::All(prevouts),
-                leaf,
-                TapSighashType::Default,
-            )
-            .expect("prevouts cover the inputs");
-        Message::from_digest(h.to_byte_array())
+        leaf_sighash(&self.cosigned, tx, prevouts, i)
+    }
+
+    /// What each co-signer signs for input `i` of `tx` spending the recovery leaf.
+    pub fn recovery_sighash(&self, tx: &Transaction, prevouts: &[TxOut], i: usize) -> Message {
+        leaf_sighash(&self.recover, tx, prevouts, i)
+    }
+
+    /// The co-signers' signatures, by index, as the leaves take them: the
+    /// first co-signer's on top of the stack, so they go on in reverse.
+    fn push_cosigners(&self, w: &mut Witness, cosigners: &[Option<schnorr::Signature>]) {
+        for i in (0..self.cosigners.len()).rev() {
+            match cosigners.get(i).copied().flatten() {
+                Some(s) => w.push(s.as_ref()),
+                None => w.push([]),
+            }
+        }
     }
 
     /// Put the ramp's signature and the co-signers' (by co-signer index,
@@ -144,18 +161,97 @@ impl Pool {
         cosigners: &[Option<schnorr::Signature>],
     ) -> Witness {
         // The script takes the ramp's signature first from the top of the
-        // stack, then each co-signer's in order: so they go on in reverse.
+        // stack, then each co-signer's in order.
         let mut w = Witness::new();
-        for i in (0..self.cosigners.len()).rev() {
-            match cosigners.get(i).copied().flatten() {
-                Some(s) => w.push(s.as_ref()),
-                None => w.push([]),
-            }
-        }
+        self.push_cosigners(&mut w, cosigners);
         w.push(ramp.as_ref());
         w.push(self.cosigned.as_bytes());
         w.push(self.control(&self.cosigned).serialize());
         w
+    }
+
+    /// The recovery leaf's witness for one input: the co-signers' signatures
+    /// (by index, missing ones left empty), without the ramp's.
+    pub fn recovery_witness(&self, cosigners: &[Option<schnorr::Signature>]) -> Witness {
+        let mut w = Witness::new();
+        self.push_cosigners(&mut w, cosigners);
+        w.push(self.recover.as_bytes());
+        w.push(self.control(&self.recover).serialize());
+        w
+    }
+
+    /// Check a spend of input `i` by whichever of the pool's leaves its
+    /// witness names.
+    pub fn verify(&self, tx: &Transaction, prevouts: &[TxOut], i: usize) -> Result<(), String> {
+        let w: Vec<&[u8]> = tx.input[i].witness.iter().collect();
+        if w.len() >= 2 && w[w.len() - 2] == self.recover.as_bytes() {
+            self.verify_recovery(tx, prevouts, i)
+        } else {
+            self.verify_spend(tx, prevouts, i)
+        }
+    }
+
+    /// The control block (last) commits `leaf` to the pool's output key.
+    fn check_control(&self, control: &[u8], leaf: &ScriptBuf) -> Result<(), String> {
+        let cb = ControlBlock::decode(control).map_err(|e| e.to_string())?;
+        if !cb.verify_taproot_commitment(&Secp256k1::verification_only(), self.info.output_key().to_x_only_public_key(), leaf) {
+            return Err("the control block doesn't commit to the pool".into());
+        }
+        Ok(())
+    }
+
+    /// Count the co-signers who signed `msg`, from their witness elements
+    /// (the last co-signer's first), and require the threshold.
+    fn check_cosigners(&self, els: &[&[u8]], msg: &Message) -> Result<(), String> {
+        let secp = Secp256k1::verification_only();
+        let mut count = 0;
+        for (j, key) in self.cosigners.iter().enumerate() {
+            let el = els[els.len() - 1 - j];
+            if el.is_empty() {
+                continue;
+            }
+            let s = schnorr::Signature::from_slice(el).map_err(|_| "a co-signer's signature is malformed")?;
+            secp.verify_schnorr(&s, msg, key)
+                .map_err(|_| "a co-signer's signature doesn't verify")?;
+            count += 1;
+        }
+        if count < self.threshold {
+            return Err(format!(
+                "{count} co-signers signed; {} needed",
+                self.threshold
+            ));
+        }
+        Ok(())
+    }
+
+    /// Check a recovery spend of input `i`: the leaf is the pool's recovery
+    /// leaf, the transaction can satisfy its `CHECKSEQUENCEVERIFY` (BIP 112:
+    /// version 2 or later, and the input's sequence a block-based relative
+    /// lock of at least the timelock), and at least `threshold` co-signers
+    /// signed. That the output really is that old is the chain's rule (BIP
+    /// 68) on the sequence, not the script's.
+    pub fn verify_recovery(&self, tx: &Transaction, prevouts: &[TxOut], i: usize) -> Result<(), String> {
+        let w: Vec<&[u8]> = tx.input[i].witness.iter().collect();
+        if w.len() != self.cosigners.len() + 2 {
+            return Err("not a recovery spend of the pool".into());
+        }
+        if w[w.len() - 2] != self.recover.as_bytes() {
+            return Err("not the pool's recovery leaf".into());
+        }
+        self.check_control(w[w.len() - 1], &self.recover)?;
+        if (tx.version.0 as u32) < 2 {
+            return Err("the recovery leaf needs a version 2 transaction".into());
+        }
+        let seq = tx.input[i].sequence;
+        if !seq.is_height_locked() || (seq.to_consensus_u32() & 0xffff) < self.recovery as u32 {
+            return Err("the input's sequence is under the recovery timelock".into());
+        }
+        self.check_cosigners(&w[..self.cosigners.len()], &self.recovery_sighash(tx, prevouts, i))
+    }
+
+    /// The sequence a recovery spend's inputs carry: the timelock, in blocks.
+    pub fn recovery_sequence(&self) -> Sequence {
+        Sequence::from_height(self.recovery)
     }
 
     /// Check a co-signed spend of input `i`: the leaf is the pool's, the
@@ -177,38 +273,27 @@ impl Pool {
         if script != self.cosigned.as_bytes() {
             return Err("not the pool's co-signed leaf".into());
         }
-        let cb = ControlBlock::decode(control).map_err(|e| e.to_string())?;
-        if !cb.verify_taproot_commitment(
-            &secp,
-            self.info.output_key().to_x_only_public_key(),
-            &self.cosigned,
-        ) {
-            return Err("the control block doesn't commit to the pool".into());
-        }
+        self.check_control(control, &self.cosigned)?;
         let msg = self.sighash(tx, prevouts, i);
-        let sig = |b: &[u8]| schnorr::Signature::from_slice(b).ok();
-        let ramp = sig(w[w.len() - 3]).ok_or("the ramp didn't sign")?;
+        let ramp = schnorr::Signature::from_slice(w[w.len() - 3]).map_err(|_| "the ramp didn't sign")?;
         secp.verify_schnorr(&ramp, &msg, &self.ramp)
             .map_err(|_| "the ramp's signature doesn't verify")?;
-        let mut count = 0;
-        for (j, key) in self.cosigners.iter().enumerate() {
-            let el = w[w.len() - 4 - j];
-            if el.is_empty() {
-                continue;
-            }
-            let s = sig(el).ok_or("a co-signer's signature is malformed")?;
-            secp.verify_schnorr(&s, &msg, key)
-                .map_err(|_| "a co-signer's signature doesn't verify")?;
-            count += 1;
-        }
-        if count < self.threshold {
-            return Err(format!(
-                "{count} co-signers signed; {} needed",
-                self.threshold
-            ));
-        }
-        Ok(())
+        self.check_cosigners(&w[..self.cosigners.len()], &msg)
     }
+}
+
+/// What a signer signs for input `i` of `tx` spending `leaf`.
+fn leaf_sighash(leaf: &ScriptBuf, tx: &Transaction, prevouts: &[TxOut], i: usize) -> Message {
+    let leaf = TapLeafHash::from_script(leaf, LeafVersion::TapScript);
+    let h = SighashCache::new(tx)
+        .taproot_script_spend_signature_hash(
+            i,
+            &Prevouts::All(prevouts),
+            leaf,
+            TapSighashType::Default,
+        )
+        .expect("prevouts cover the inputs");
+    Message::from_digest(h.to_byte_array())
 }
 
 /// Sign `msg` with `key`.
