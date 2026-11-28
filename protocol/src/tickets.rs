@@ -21,6 +21,12 @@ pub struct Ticket {
     pub group: u32,
     /// Optional most this ticket may receive in one transfer.
     pub max_spend: Option<u64>,
+    /// Optional most a coin may be worth when it's passed on under this
+    /// ticket: a certified merchant's respend limit. Checked across a
+    /// coin's provenance, so splitting can't get round it. (Left out of the
+    /// ticket's encoding when unset, so tickets without it sign as before.)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub respend: Option<u64>,
     /// Optional: the holder's pseudonym for one purpose, which the clerk
     /// checked when it issued the ticket. The same person gets the same tag
     /// for the same purpose and unrelated tags for others, so readers can

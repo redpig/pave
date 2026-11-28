@@ -306,7 +306,7 @@ impl Node {
         let op = self.operator.as_ref().unwrap();
         let s = self.view.scheme().clone();
         let tag = Tag { purpose: d.purpose(req.period), nym: nym.clone(), class: format!("day {}", req.period) };
-        let tickets: Vec<SignedTicket> = creds.iter().map(|c| SignedTicket::issue(&s, &op.clerk, &d.clerk, Ticket { credential: c.clone(), sequence: d.id, epoch, group, max_spend: None, tag: Some(tag.clone()) })).collect();
+        let tickets: Vec<SignedTicket> = creds.iter().map(|c| SignedTicket::issue(&s, &op.clerk, &d.clerk, Ticket { credential: c.clone(), sequence: d.id, epoch, group, max_spend: None, respend: None, tag: Some(tag.clone()) })).collect();
         for t in &tickets {
             self.know.add_ticket(&s, t.clone());
         }
@@ -360,7 +360,7 @@ impl Node {
         let op = self.operator.as_ref().unwrap();
         let s = self.view.scheme().clone();
         let tag = Tag { purpose: d.badge_purpose(), nym: courier.as_bytes().to_vec(), class: "badge".into() };
-        let t = SignedTicket::issue(&s, &op.clerk, &d.clerk, Ticket { credential: key.clone(), sequence: d.id, epoch, group, max_spend: None, tag: Some(tag) });
+        let t = SignedTicket::issue(&s, &op.clerk, &d.clerk, Ticket { credential: key.clone(), sequence: d.id, epoch, group, max_spend: None, respend: None, tag: Some(tag) });
         self.know.add_ticket(&s, t.clone());
         self.book_mut(id)?.badges.insert(courier.into(), (key.clone(), group));
         self.save()?;

@@ -305,6 +305,8 @@ impl Ramp {
         let (key, fee_key) = (random_key(), random_key());
         let pool = Pool::new(key.x_only_public_key().0, cosigners, threshold, terms.recovery)?;
         let holder = ramp_node.receive()?;
+        // It retires what withdrawals pay it, so respend limits don't bind it.
+        ramp_node.set_retires(true)?;
         let schema = town.issue_ramp_budget(&terms.label, terms.budget, holder.clone())?;
         let info = RampInfo {
             label: terms.label.clone(),

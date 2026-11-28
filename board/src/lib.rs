@@ -37,6 +37,7 @@ pub mod food;
 pub mod link;
 pub mod evidence;
 pub mod media;
+pub mod merchant;
 pub mod nac;
 pub mod net;
 pub mod node;

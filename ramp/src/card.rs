@@ -424,6 +424,8 @@ impl CardRamp {
     /// `ramp_node`'s key, and its state sealed at `path`.
     pub fn open(town: &mut Node, ramp_node: &mut Node, terms: CardTerms, treasury: pave_kernel::Credential, path: &Path) -> Result<CardRamp, String> {
         let holder = ramp_node.receive()?;
+        // It retires what businesses cash out, so respend limits don't bind it.
+        ramp_node.set_retires(true)?;
         let schema = town.issue_ramp_budget(&terms.label, terms.budget, holder.clone())?;
         let info = RampInfo { label: terms.label.clone(), schema, key: holder, fee_bps: terms.fee_bps, treasury, chain: "card".into(), pool: "the ramp's merchant account".into(), min_conf: 0 };
         let r = CardRamp { info, terms, claims: BTreeMap::new(), businesses: BTreeMap::new(), cashouts: vec![], cases: vec![], reversals: vec![], shares: vec![], transfers: BTreeSet::new(), path: path.into(), vault: std::sync::Mutex::new(Box::new(keystore(path)?)) };

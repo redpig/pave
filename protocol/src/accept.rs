@@ -15,7 +15,7 @@
 use crate::epochs::{head, EpochData};
 use crate::gossip::Hint;
 use crate::tickets::SignedTicket;
-use pave_kernel::{Credential, Hash, Scheme, View};
+use pave_kernel::{Credential, Hash, Op, Scheme, View};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -117,6 +117,10 @@ pub struct Policy {
     /// How many of an issuer's epochs before a revocation a ticket in the
     /// revoked group still taints a coin's history.
     pub revocation_window: u32,
+    /// This recipient retires what it takes (a ramp cashing out, the
+    /// town's swapper), so it may take coins over a respend limit: they go
+    /// no further.
+    pub retires: bool,
 }
 
 /// The default revocation window, in the issuer's epochs.
@@ -125,7 +129,7 @@ pub const REVOCATION_WINDOW: u32 = 2;
 impl Policy {
     /// The default wallet policy: honor everything, don't wait on hints.
     pub fn wallet(trusted_clerks: BTreeMap<Credential, Hash>) -> Self {
-        Policy { trusted_clerks, honor_expiry: true, honor_transfer_limit: true, refuse_known_cheats: true, wait_on_hints: false, require_standing: true, honor_ticket_caps: true, revocation_window: REVOCATION_WINDOW }
+        Policy { trusted_clerks, honor_expiry: true, honor_transfer_limit: true, refuse_known_cheats: true, wait_on_hints: false, require_standing: true, honor_ticket_caps: true, revocation_window: REVOCATION_WINDOW, retires: false }
     }
 }
 
@@ -151,6 +155,24 @@ pub enum Refusal {
     NoStanding(Credential),
     /// More than the sender's or holder's ticket allows in one coin.
     OverMaxSpend { credential: Credential, amount: u64, max: u64 },
+    /// Passed on, now or earlier in its provenance, under a ticket whose
+    /// respend limit is less than what was spent.
+    OverRespend { credential: Credential, worth: u64, limit: u64 },
+}
+
+/// What a state was worth when created, from the records that made it.
+pub fn worth<S: Scheme>(view: &View<S>, state: &Hash) -> Option<u64> {
+    if let Some(c) = view.coin(state) {
+        return Some(c.amount);
+    }
+    let rec = view.creator(state)?;
+    match &rec.op {
+        Op::Mint { amount, .. } => (rec.output(0) == *state).then_some(*amount),
+        Op::Transfer { state: from, .. } => worth(view, from),
+        Op::Split { parts, .. } => (0..parts.len()).find(|&i| rec.output(i as u32) == *state).map(|i| parts[i].0),
+        Op::Merge { states, .. } => states.iter().map(|s| worth(view, s)).sum(),
+        _ => None,
+    }
 }
 
 /// Every state in a coin's provenance, from its current state back to mint.
@@ -206,6 +228,28 @@ pub fn check<S: Scheme>(
                 if coin.amount > max {
                     return Err(Refusal::OverMaxSpend { credential: cred.clone(), amount: coin.amount, max });
                 }
+            }
+        }
+    }
+
+    // Respend limits. The sender passes the coin on now: it may be worth no
+    // more than the sender's ticket's limit. (A limit binds passing on, not
+    // receiving: a merchant takes payments of any size.) And nothing in the
+    // coin's provenance was signed under a limited ticket spending more
+    // than the limit, so a merchant can't split large takings into pieces,
+    // to itself, and pass those on. A recipient that retires what it takes
+    // is exempt.
+    if !policy.retires {
+        let limit = |c: &Credential| know.tickets.get(c).and_then(|t| t.ticket.respend);
+        if let Some(n) = limit(sender).filter(|n| coin.amount > *n) {
+            return Err(Refusal::OverRespend { credential: sender.clone(), worth: coin.amount, limit: n });
+        }
+        for s in ancestry(view, state) {
+            let Some(rec) = view.creator(&s) else { continue };
+            let Some(n) = limit(&rec.signer) else { continue };
+            let spent: u64 = rec.op.consumes().iter().map(|c| worth(view, c).unwrap_or(u64::MAX)).fold(0, u64::saturating_add);
+            if spent > n {
+                return Err(Refusal::OverRespend { credential: rec.signer.clone(), worth: spent, limit: n });
             }
         }
     }

@@ -88,6 +88,12 @@ pub struct Operator {
     /// Ticket request pseudonyms this epoch, to see which are linked.
     #[serde(default)]
     pub refills: crate::slots::Seen,
+    /// Certified merchants, by the pseudonym their requests show.
+    #[serde(default)]
+    pub merchants: BTreeMap<Vec<u8>, crate::merchant::Certificate>,
+    /// Merchant tickets issued, by (pseudonym, epoch).
+    #[serde(default)]
+    pub merchant_issued: BTreeMap<(Vec<u8>, u32), u32>,
     /// Dispatches this operator runs. See [`crate::dispatch`].
     #[serde(default)]
     pub dispatches: BTreeMap<Hash, crate::dispatch::Book>,
@@ -232,6 +238,10 @@ pub struct Saved {
     pub evidence_out: Vec<crate::evidence::Sealed>,
     #[serde(default)]
     pub held_evidence: Vec<crate::evidence::Sealed>,
+    #[serde(default)]
+    pub merchant_pool: Vec<Credential>,
+    #[serde(default)]
+    pub retires: bool,
 }
 
 /// A summary of what a wallet has: id prefixes of its records, evidence
@@ -320,6 +330,11 @@ pub struct Node {
     pub evidence_out: Vec<crate::evidence::Sealed>,
     /// Host: evidence held for panels, by subject.
     pub held_evidence: BTreeMap<Hash, Vec<crate::evidence::Sealed>>,
+    /// Merchant tickets to receive under, as a certified merchant.
+    pub merchant_pool: Vec<Credential>,
+    /// This wallet retires what it takes (a ramp), so respend limits don't
+    /// bind what it accepts.
+    pub retires: bool,
     /// The network access gate: connections per (epoch, pseudonym), barred
     /// pseudonyms, and the limit. Not saved.
     pub nac_seen: BTreeMap<(u32, Vec<u8>), u32>,
@@ -422,6 +437,8 @@ impl Node {
             groups: BTreeMap::new(),
             revoked: BTreeMap::new(),
             refills: Default::default(),
+            merchants: BTreeMap::new(),
+            merchant_issued: BTreeMap::new(),
             tokens: Default::default(),
             elections: BTreeMap::new(),
             dispatches: BTreeMap::new(),
@@ -469,6 +486,8 @@ impl Node {
             originals: BTreeMap::new(),
             drop_photos: BTreeMap::new(),
             evidence_out: vec![],
+            merchant_pool: vec![],
+            retires: false,
             held_evidence: BTreeMap::new(),
             nac_seen: BTreeMap::new(),
             nac_barred: BTreeSet::new(),
@@ -506,6 +525,11 @@ impl Node {
 
     /// As [`Node::issue_tickets`], each ticket carrying `tag`.
     pub fn issue_tickets_tagged(&mut self, creds: &[Credential], class: &str, tag: Option<Tag>) -> Result<(u32, Vec<SignedTicket>), String> {
+        self.issue_tickets_with(creds, class, tag, None)
+    }
+
+    /// As [`Node::issue_tickets_tagged`], each ticket carrying a respend limit.
+    pub fn issue_tickets_with(&mut self, creds: &[Credential], class: &str, tag: Option<Tag>, respend: Option<u64>) -> Result<(u32, Vec<SignedTicket>), String> {
         let group = self.new_group(class)?;
         let max_spend = self.town.classes.get(class).ok_or("unknown class")?.max_spend;
         let op = self.operator.as_ref().ok_or("only the town operator issues tickets")?;
@@ -513,7 +537,7 @@ impl Node {
         let s = self.view.scheme().clone();
         let out: Vec<SignedTicket> = creds
             .iter()
-            .map(|c| SignedTicket::issue(&s, &op.clerk, &self.town.clerk, Ticket { credential: c.clone(), sequence: self.town.sequence, epoch, group, max_spend, tag: tag.clone() }))
+            .map(|c| SignedTicket::issue(&s, &op.clerk, &self.town.clerk, Ticket { credential: c.clone(), sequence: self.town.sequence, epoch, group, max_spend, respend, tag: tag.clone() }))
             .collect();
         for t in &out {
             self.know.add_ticket(&s, t.clone());
@@ -624,6 +648,8 @@ impl Node {
             originals: BTreeMap::new(),
             drop_photos: BTreeMap::new(),
             evidence_out: vec![],
+            merchant_pool: vec![],
+            retires: false,
             held_evidence: BTreeMap::new(),
             nac_seen: BTreeMap::new(),
             nac_barred: BTreeSet::new(),
@@ -693,6 +719,8 @@ impl Node {
             originals: saved.originals.into_iter().map(|(c, sub, s, b)| (c, (sub, s.into_vec(), b.into_vec()))).collect(),
             drop_photos: saved.drop_photos.into_iter().collect(),
             evidence_out: saved.evidence_out,
+            merchant_pool: saved.merchant_pool,
+            retires: saved.retires,
             held_evidence: saved.held_evidence.into_iter().fold(BTreeMap::new(), |mut m, e| {
                 m.entry(e.subject).or_insert_with(Vec::new).push(e);
                 m
@@ -758,6 +786,8 @@ impl Node {
             originals: self.originals.iter().map(|(c, (sub, s, b))| (*c, *sub, serde_bytes::ByteBuf::from(s.clone()), serde_bytes::ByteBuf::from(b.clone()))).collect(),
             drop_photos: self.drop_photos.iter().map(|(p, c)| (*p, *c)).collect(),
             evidence_out: self.evidence_out.clone(),
+            merchant_pool: self.merchant_pool.clone(),
+            retires: self.retires,
             held_evidence: self.held_evidence.values().flatten().cloned().collect(),
         };
         let bytes = pave_kernel::hash::encode(&saved);
@@ -888,7 +918,8 @@ impl Node {
     }
 
     pub fn policy(&self) -> Policy {
-        Policy::wallet([(self.town.clerk.clone(), self.town.sequence)].into_iter().collect())
+        // The town swaps and a ramp cashes out: what they take goes no further.
+        Policy { retires: self.retires || self.operator.is_some(), ..Policy::wallet([(self.town.clerk.clone(), self.town.sequence)].into_iter().collect()) }
     }
 
     pub fn carries(&self) -> BTreeSet<Hash> {
