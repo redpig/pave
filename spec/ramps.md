@@ -151,7 +151,7 @@ Not yet built:
 - **A ramp daemon.** The rounds run from tests; nothing runs them against a node on a timer yet.
 - **For the card ramp:**
   - **A real provider.** Only `SimPsp` exists.
-  - **Certified merchants and the hold**, as above.
+  - **Certified merchants and the respend limit**, as above.
   - **Swaps.** A swap mints a fresh coin, which would wash a reversal's claim off it. The ramp credit's offline-transfer limit (five hops) and soft expiry (four epochs) force a swap long before a chargeback's months-long window ends, so the ramp must swap its own credit and carry each claim onto the new coin.
   - **Refusing reversed coins.** Today a reversal is collected only when a business cashes out. Wallets don't yet refuse a coin a reversal claims.
   - **A ruling against the cardholder.** Friendly fraud doesn't yet put the visitor's pseudonym on the list that stops their later requests.
