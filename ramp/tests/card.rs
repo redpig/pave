@@ -1212,6 +1212,10 @@ fn paid_on_by_an_uncertified_shop() {
     // can't show standing for new tickets. Vic, the victim, isn't held.
     let holds: Vec<_> = ev.iter().filter_map(|e| match e { CardEvent::Hold { record } => Some(record.clone()), _ => None }).collect();
     assert_eq!(holds.len(), 2, "{ev:?}");
+    // A record whose signature isn't its signer's can't get anyone held.
+    let mut forged = holds[0].clone();
+    forged.signer = vic.receive().unwrap();
+    assert!(town.hold(&forged).unwrap_err().contains("isn't signed"));
     for r in &holds {
         town.hold(r).unwrap();
     }
