@@ -893,11 +893,9 @@ impl CardRamp {
             if cb.amount - scam > spread {
                 ev.push(CardEvent::FromReserve { chargeback: cb.id.clone(), amount: cb.amount - scam - spread });
             }
-            // What's still in circulation is collected when it's cashed
-            // out; until then the reserve fronts it, and what was never
-            // credit.
-            let uncollected: u64 = self.reversals.iter().filter(|r| r.chargeback == cb.id).map(|r| r.left).sum::<u64>() + (cb.amount - scam - spread);
-            reserve -= uncollected as i64;
+            // The reserve pays what was never credit. What's still in
+            // circulation it doesn't: that's withheld when it's cashed out.
+            reserve -= (cb.amount - scam - spread) as i64;
             self.cases[i].done = true;
         }
         // A business that contested may dispute its share: ruled for it,

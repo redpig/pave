@@ -85,19 +85,38 @@ fn charged(ev: &[CardEvent], who: Hash) -> (u64, u64, u64, u64) {
 /// everyone hearing the epochs and fetching tickets.
 #[allow(clippy::too_many_arguments)]
 fn ruled(town: &mut Node, filer: &mut Node, subject: Hash, question: &str, against: Option<Hash>, answer: Answer, arbs: &mut [Node], others: &mut [&mut Node]) {
-    let mut f = Filing::new(subject, question, true, 1, 0);
-    if let Some(a) = against {
-        f = f.against(a);
-    }
-    let d = filer.open_dispute(f).unwrap();
+    ruled_with(town, filer, subject, question, against, None, answer, arbs, others)
+}
+
+/// As [`ruled`], with a second filing by another wallet, ruled the same way.
+#[allow(clippy::too_many_arguments)]
+fn ruled_with(town: &mut Node, filer: &mut Node, subject: Hash, question: &str, against: Option<Hash>, second: Option<(&mut Node, Hash)>, answer: Answer, arbs: &mut [Node], others: &mut [&mut Node]) {
+    let filing = |subject: Hash| {
+        let mut f = Filing::new(subject, question, true, 1, 0);
+        if let Some(a) = against {
+            f = f.against(a);
+        }
+        f
+    };
+    let mut ds = vec![filer.open_dispute(filing(subject)).unwrap()];
     filer.sync_with(town);
+    let mut second = second;
+    if let Some((n, sub)) = second.as_mut() {
+        ds.push(n.open_dispute(filing(*sub)).unwrap());
+        n.sync_with(town);
+    }
     for a in arbs.iter_mut() {
         a.sync_with(town);
-        a.offer_to_arbitrate(d).unwrap();
+        for d in &ds {
+            a.offer_to_arbitrate(*d).unwrap();
+        }
         a.sync_with(town);
     }
-    let epochs = |town: &mut Node, filer: &mut Node, arbs: &mut [Node], others: &mut [&mut Node], n: usize| {
+    let epochs = |town: &mut Node, filer: &mut Node, second: &mut Option<(&mut Node, Hash)>, arbs: &mut [Node], others: &mut [&mut Node], n: usize| {
         let mut all: Vec<&mut Node> = vec![&mut *filer];
+        if let Some((s, _)) = second.as_mut() {
+            all.push(&mut **s);
+        }
         all.extend(arbs.iter_mut());
         all.extend(others.iter_mut().map(|n| &mut **n));
         for _ in 0..n {
@@ -108,12 +127,14 @@ fn ruled(town: &mut Node, filer: &mut Node, subject: Hash, question: &str, again
         }
         sync(town, &mut all);
     };
-    epochs(town, filer, arbs, others, 2);
-    let drawn = filer.disputes().0[&d].panel.clone().unwrap()[0].1;
-    let i = (0..arbs.len()).find(|i| arbs[*i].contractor() == Some(drawn)).unwrap();
-    arbs[i].arbitrate(d, answer).unwrap();
-    arbs[i].sync_with(town);
-    epochs(town, filer, arbs, others, 3);
+    epochs(town, filer, &mut second, arbs, others, 2);
+    for d in &ds {
+        let drawn = filer.disputes().0[d].panel.clone().unwrap()[0].1;
+        let i = (0..arbs.len()).find(|i| arbs[*i].contractor() == Some(drawn)).unwrap();
+        arbs[i].arbitrate(*d, answer.clone()).unwrap();
+        arbs[i].sync_with(town);
+    }
+    epochs(town, filer, &mut second, arbs, others, 3);
 }
 
 /// The minted coin a top-up credited: the depositor's share and the fee.
@@ -244,6 +265,7 @@ fn card_visitors() {
     // 134 went with the 800 to the café (the rest of a split's share goes
     // to its first part).
     assert_eq!(charged(&ev, cafe_id), (134, 0, 0, 0), "{ev:?}");
+    assert_eq!(ramp.coverage(&cafe_id, rampn.epoch()), (2_970 + 2_475 + 792) / 10 - 134, "coverage spent is gone");
 
     // Vic charges back 5,500: the 5,000 the shop took, and 500 more. Vic
     // names the shop's payment and disputes it; a panel rules it was for
@@ -286,9 +308,12 @@ fn card_visitors() {
     let receipt = b"Fay's dinner, table 4, paid 2,500".to_vec();
     let t = trade(&mut cafe, &contest_bytes(&schema, &cb_fay, &receipt)).unwrap();
     assert!(ramp.contest(&rampn, &mut psp, &t, &cb_fay, b"something else").unwrap_err().contains("not signed"));
+    let stranger = trade(&mut gus, &contest_bytes(&schema, &cb_fay, &receipt)).unwrap();
+    assert!(ramp.contest(&rampn, &mut psp, &stranger, &cb_fay, &receipt).unwrap_err().contains("not a registered business"));
     ramp.contest(&rampn, &mut psp, &t, &cb_fay, &receipt).unwrap();
     assert!(psp.responses.contains(&(cb_fay.clone(), receipt.clone())));
     psp.decide(&cb_fay, Decision::Lost);
+    assert!(ramp.contest(&rampn, &mut psp, &t, &cb_fay, &receipt).unwrap_err().contains("already decided"), "evidence is for while it's open");
     let ev = round(&mut ramp, &mut rampn, &mut psp, &mut town);
     // 2,700 was minted; the 300 kept back as reserve was never credit.
     let fay_mint = minted(&ramp, &rampn, &psp, &caps[1]);
@@ -299,16 +324,19 @@ fn card_visitors() {
     let paid_by_cafe = b + w + o;
     assert!(paid_by_cafe > 0, "beyond its coverage: {ev:?}");
     // The café disputes its share, and the panel rules the reserve pays.
+    // The shop disputes its share of Vic's chargeback too, without having
+    // contested it: that ruling moves nothing.
     {
-        let mut others: Vec<&mut Node> = vec![&mut rampn, &mut shop, &mut vic, &mut fay, &mut gus];
-        ruled(&mut town, &mut cafe, share_subject(&cb_fay, &cafe_id), SHARE_QUESTION, None, Answer::Yes, &mut arbs, &mut others);
+        let mut others: Vec<&mut Node> = vec![&mut rampn, &mut vic, &mut fay, &mut gus];
+        ruled_with(&mut town, &mut cafe, share_subject(&cb_fay, &cafe_id), SHARE_QUESTION, None, Some((&mut shop, share_subject(&cb_vic, &shop_id))), Answer::Yes, &mut arbs, &mut others);
     }
     let owed_before = ramp.businesses[&cafe_id].owed;
     let free = ramp.free_reserve(&rampn, &psp).unwrap().max(0) as u64;
     let ev = round(&mut ramp, &mut rampn, &mut psp, &mut town);
     let given = o.min(owed_before) + (paid_by_cafe - o.min(owed_before)).min(free);
     assert!(ev.contains(&CardEvent::Refunded { business: cafe_id, amount: given }), "as far as the reserve is free: {ev:?}");
-    assert!(!ev.iter().any(|e| matches!(e, CardEvent::Refunded { business, .. } if *business == shop_id)), "the shop didn't dispute");
+    assert_eq!(ramp.businesses[&cafe_id].owed, owed_before - o.min(owed_before), "what it owed for its share is forgiven");
+    assert!(!ev.iter().any(|e| matches!(e, CardEvent::Refunded { business, .. } if *business == shop_id)), "the shop didn't contest");
 
     // The shop, ruled a scam, takes one more payment and cashes it out: it
     // nets against what it owes.
@@ -344,6 +372,63 @@ fn card_visitors() {
 }
 
 #[test]
+fn a_share_ruled_for_the_business_comes_back() {
+    // A healthy reserve: half of each top-up. The café's share of a
+    // chargeback is withheld before it's paid out; the café contests,
+    // loses at the network, disputes its share and wins: the reserve
+    // takes it on and the café is paid.
+    let dir = std::env::temp_dir().join(format!("pave-ramp-refund-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut town = Node::init_town(&dir.join("town"), "test").unwrap();
+    let mut rampn = join(&mut town, "ramp", &dir, &[]);
+    let mut cafe = join(&mut town, "cafe", &dir, &[]);
+    let mut vic = join(&mut town, "vic", &dir, &[]);
+    let mut arbs: Vec<Node> = (0..2).map(|i| join(&mut town, &format!("arb{i}"), &dir, &[])).collect();
+    let treasury = rampn.receive().unwrap();
+    let mut terms = CardTerms::new("Pine dollars", 1_000_000);
+    terms.reserve_bps = 5_000;
+    let mut ramp = CardRamp::open(&mut town, &mut rampn, terms, treasury, &dir.join("card.state")).unwrap();
+    meet(&mut rampn, &mut town);
+    let schema = ramp.info.schema;
+    let mut psp = SimPsp::new();
+    let t = trade(&mut cafe, &register_bytes(&schema, "cafe-acct")).unwrap();
+    let cafe_id = ramp.register(&rampn, &t, "cafe-acct", rampn.epoch()).unwrap();
+    let (claim, c) = vic.deposit_claim(&schema).unwrap();
+    let cap = psp.top_up(2_000, c.0);
+    ramp.claim(c, claim).unwrap();
+    round(&mut ramp, &mut rampn, &mut psp, &mut town);
+    meet(&mut vic, &mut rampn);
+    meet(&mut vic, &mut cafe);
+    let inv = cafe.invoice_in(schema, 900, Hash([7; 32])).unwrap();
+    common::pay(&mut vic, &mut cafe, &inv);
+    meet(&mut cafe, &mut rampn);
+    cash_out(&mut ramp, &mut rampn, &psp, &mut cafe, 900);
+    // Vic disputes 900 of it: less than was credit, so the reserve is
+    // still free to take the café's share on.
+    let cb = psp.charge_back(&cap, 900);
+    round(&mut ramp, &mut rampn, &mut psp, &mut town);
+    let receipt = b"Vic's dinner".to_vec();
+    let t = trade(&mut cafe, &contest_bytes(&schema, &cb, &receipt)).unwrap();
+    ramp.contest(&rampn, &mut psp, &t, &cb, &receipt).unwrap();
+    psp.decide(&cb, Decision::Lost);
+    let ev = round(&mut ramp, &mut rampn, &mut psp, &mut town);
+    // Its coverage pays a little; the rest is withheld, before it was paid.
+    let (c, b, w, o) = charged(&ev, cafe_id);
+    assert_eq!((c, b, o), (8, 0, 0), "{ev:?}");
+    assert!(w > 0, "{ev:?}");
+    {
+        let mut others: Vec<&mut Node> = vec![&mut rampn, &mut vic];
+        ruled(&mut town, &mut cafe, share_subject(&cb, &cafe_id), SHARE_QUESTION, None, Answer::Yes, &mut arbs, &mut others);
+    }
+    let before = psp.paid("cafe-acct");
+    let ev = round(&mut ramp, &mut rampn, &mut psp, &mut town);
+    assert!(ev.contains(&CardEvent::Refunded { business: cafe_id, amount: w }), "{ev:?}");
+    assert!(psp.paid("cafe-acct") - before >= w, "the refund reaches its account");
+    assert_eq!(ramp.businesses[&cafe_id].refund, 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn bonds_come_from_the_payout_account() {
     let dir = std::env::temp_dir().join(format!("pave-ramp-bond-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -354,6 +439,9 @@ fn bonds_come_from_the_payout_account() {
     let treasury = rampn.receive().unwrap();
     let mut terms = CardTerms::new("Pine dollars", 1_000_000);
     terms.trailing = 3;
+    // Coverage of half what a business cashes out: more than the reserve
+    // has free here.
+    terms.coverage_bps = 5_000;
     let mut ramp = CardRamp::open(&mut town, &mut rampn, terms, treasury, &dir.join("card.state")).unwrap();
     meet(&mut rampn, &mut town);
     let schema = ramp.info.schema;
@@ -391,19 +479,21 @@ fn bonds_come_from_the_payout_account() {
     let ev = ramp.tick(&mut rampn, &mut psp, &ds, 1).unwrap();
     // 980 minted (1,000 less the 2% reserve), 971 to Gus and 9 fee; of
     // Gus's, 900 to the bakery: 891 after its fee, all charged. Its
-    // coverage is 1% of 891.
+    // coverage (half of 891) is more than the reserve has free, which is
+    // the 20 kept back from Gus's top-up: the reserve pays 20, the bond
+    // the rest.
     let (c, b, w, o) = charged(&ev, id);
-    assert_eq!((c, c + b + w + o), (8, 891), "{ev:?}");
-    assert_eq!((b, w, o), (883, 0, 0), "{ev:?}");
-    assert_eq!(ramp.businesses[&id].bond, 5_000 - 883);
+    assert_eq!((c, c + b + w + o), (20, 891), "{ev:?}");
+    assert_eq!((b, w, o), (871, 0, 0), "{ev:?}");
+    assert_eq!(ramp.businesses[&id].bond, 5_000 - 871);
     // The bond stays while chargebacks could still reach it, then comes
     // back to the account.
     let t = trade(&mut bakery, &unbond_bytes(&schema, 2)).unwrap();
     assert!(ramp.unbond(&rampn, &mut psp, &t, 2).unwrap_err().contains("stays"));
     let before = psp.paid("bakery-acct");
     let t = trade(&mut bakery, &unbond_bytes(&schema, 4)).unwrap();
-    assert_eq!(ramp.unbond(&rampn, &mut psp, &t, 4).unwrap(), 5_000 - 883);
-    assert_eq!(psp.paid("bakery-acct") - before, 5_000 - 883);
+    assert_eq!(ramp.unbond(&rampn, &mut psp, &t, 4).unwrap(), 5_000 - 871);
+    assert_eq!(psp.paid("bakery-acct") - before, 5_000 - 871);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
