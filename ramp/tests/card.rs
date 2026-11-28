@@ -382,11 +382,20 @@ fn card_visitors() {
 
 #[test]
 fn a_share_ruled_for_the_business_comes_back() {
+    share_dispute(Answer::Yes);
+}
+
+#[test]
+fn a_share_ruled_against_the_business_stays() {
+    share_dispute(Answer::No);
+}
+
+fn share_dispute(answer: Answer) {
     // A healthy reserve: half of each top-up. The café's share of a
     // chargeback is withheld before it's paid out; the café contests,
     // loses at the network, disputes its share and wins: the reserve
     // takes it on and the café is paid.
-    let dir = std::env::temp_dir().join(format!("pave-ramp-refund-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("pave-ramp-refund-{answer:?}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut town = Node::init_town(&dir.join("town"), "test").unwrap();
     let mut rampn = join(&mut town, "ramp", &dir, &[]);
@@ -427,12 +436,17 @@ fn a_share_ruled_for_the_business_comes_back() {
     assert!(w > 0, "{ev:?}");
     {
         let mut others: Vec<&mut Node> = vec![&mut rampn, &mut vic];
-        ruled(&mut town, &mut cafe, share_subject(&cb, &cafe_id), SHARE_QUESTION, None, Answer::Yes, &mut arbs, &mut others);
+        ruled(&mut town, &mut cafe, share_subject(&cb, &cafe_id), SHARE_QUESTION, None, answer.clone(), &mut arbs, &mut others);
     }
     let before = psp.paid("cafe-acct");
     let ev = round(&mut ramp, &mut rampn, &mut psp, &mut town);
-    assert!(ev.contains(&CardEvent::Refunded { business: cafe_id, amount: w }), "{ev:?}");
-    assert!(psp.paid("cafe-acct") - before >= w, "the refund reaches its account");
+    if answer == Answer::Yes {
+        assert!(ev.contains(&CardEvent::Refunded { business: cafe_id, amount: w }), "{ev:?}");
+        assert!(psp.paid("cafe-acct") - before >= w, "the refund reaches its account");
+    } else {
+        assert!(!ev.iter().any(|e| matches!(e, CardEvent::Refunded { .. })), "ruled against it, nothing comes back: {ev:?}");
+        assert_eq!(ramp.cashouts.last().unwrap().withheld, w);
+    }
     assert_eq!(ramp.businesses[&cafe_id].refund, 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -535,9 +549,10 @@ fn bonds_come_from_the_payout_account() {
     let inv = bakery.invoice_in(schema, 900, Hash([7; 32])).unwrap();
     common::pay(&mut gus, &mut bakery, &inv);
     meet(&mut bakery, &mut rampn);
+    // The chargeback lands before the bakery is paid out: what's due to it
+    // is something the ramp owes, so the reserve isn't free for it.
     cash_out(&mut ramp, &mut rampn, &psp, &mut bakery, 900);
     let cb = psp.charge_back(&cap, 980);
-    ramp.tick(&mut rampn, &mut psp, &ds, 1).unwrap();
     psp.decide(&cb, Decision::Lost);
     let ev = ramp.tick(&mut rampn, &mut psp, &ds, 1).unwrap();
     // 980 minted (1,000 less the 2% reserve), 971 to Gus and 9 fee; of

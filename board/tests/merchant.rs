@@ -67,7 +67,8 @@ fn certified_merchants() {
     let mut town = Node::init_town(&dir.join("town"), "test").unwrap();
     let mut cafe = join(&mut town, "cafe", &dir, &[]);
     let mut ana = join(&mut town, "ana", &dir, &[300]);
-    let mut bob = join(&mut town, "bob", &dir, &[800]);
+    let mut bob = join(&mut town, "bob", &dir, &[1_000]);
+    let mut cy = join(&mut town, "cy", &dir, &[600, 400]);
     let mut baker = join(&mut town, "baker", &dir, &[]);
     let mut ramp = join(&mut town, "ramp", &dir, &[]);
     ramp.set_retires(true).unwrap();
@@ -89,6 +90,10 @@ fn certified_merchants() {
     let one = town.answer_merchant(&cafe.merchant_request("LIC-123", 1).unwrap()).unwrap();
     cafe.take_merchant_tickets(one);
     assert!(town.answer_merchant(&cafe.merchant_request("LIC-999", 1).unwrap()).unwrap_err().contains("another licence"));
+    // A request from an earlier epoch is stale.
+    let old = cafe.merchant_request("LIC-123", 1).unwrap();
+    town.roll_epoch(Default::default(), Default::default()).unwrap();
+    assert!(town.answer_merchant(&old).unwrap_err().contains("stale"));
 
     // A payer's wallet sees whose invoice it is; an ordinary invoice
     // names no merchant.
@@ -97,6 +102,13 @@ fn certified_merchants() {
     let small = cafe.merchant_invoice(None, 300, memo).unwrap();
     assert_eq!(ana.merchant_of(&small).as_deref(), Some("LIC-123"));
     assert_eq!(ana.merchant_of(&baker.invoice_for(10, memo).unwrap()), None);
+    // A merchant tag on a ticket anyone but the town's clerk signed names no merchant.
+    let mut forged = baker.invoice_for(10, memo).unwrap();
+    let rogue = baker.receive().unwrap();
+    let mut t = forged.ticket.ticket.clone();
+    t.tag = small.ticket.ticket.tag.clone();
+    forged.ticket = pave_protocol::tickets::SignedTicket::issue(baker.view.scheme(), &baker.key, &rogue, t);
+    assert_eq!(ana.merchant_of(&forged), None);
     pay(&mut ana, &mut cafe, &small);
 
     // Small takings pass on: the café pays its baker 300, offline as
@@ -105,7 +117,8 @@ fn certified_merchants() {
     let inv = baker.invoice_for(300, memo).unwrap();
     pay(&mut cafe, &mut baker, &inv);
 
-    // Large takings don't: 800 under a ticket that may pass on 500.
+    // Large takings don't: 800 under a ticket that may pass on 500 (paid
+    // from Bob's 1,000, so split off it).
     let big = cafe.merchant_invoice(None, 800, memo).unwrap();
     meet(&mut bob, &mut cafe);
     pay(&mut bob, &mut cafe, &big);
@@ -121,6 +134,23 @@ fn certified_merchants() {
     cafe.view.apply(&split).unwrap();
     let inv = baker.invoice_for(400, memo).unwrap();
     refused(verdict(&mut cafe, &mut baker, &inv), "OverRespend");
+
+    // What a spent state was worth is reckoned from the records that made
+    // it: a split's part, a merge's inputs.
+    assert_eq!(pave_protocol::accept::worth(&cafe.view, &coin.state), Some(800));
+    let (a, b) = { let c = cy.my_coins(); (c[0].clone(), c[1].clone()) };
+    let one = cy.receive().unwrap();
+    let seal = |n: &mut Node, signer: &pave_kernel::Credential, op: Op| {
+        let r = pave_kernel::sign(n.view.scheme(), &n.key, signer, op);
+        n.view.apply(&r).unwrap();
+        r
+    };
+    let ta = seal(&mut cy, &a.holder, Op::Transfer { state: a.state, to: one.clone(), receipt: Hash([1; 32]) });
+    let tb = seal(&mut cy, &b.holder, Op::Transfer { state: b.state, to: one.clone(), receipt: Hash([2; 32]) });
+    let merged = seal(&mut cy, &one, Op::Merge { states: vec![ta.output(0), tb.output(0)], to: one.clone(), receipt: Hash([3; 32]) }).output(0);
+    let two = cy.receive().unwrap();
+    seal(&mut cy, &one, Op::Transfer { state: merged, to: two, receipt: Hash([4; 32]) });
+    assert_eq!(pave_protocol::accept::worth(&cy.view, &merged), Some(1_000));
 
     // A ramp retires what it takes: large takings, and the pieces, go to it.
     meet(&mut cafe, &mut ramp);

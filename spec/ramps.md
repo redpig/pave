@@ -86,12 +86,13 @@ A town whose visitors pay by card has a ramp over a payment service provider ins
 
 The trust model is weaker than Bitcoin's. Co-signers can't co-sign a bank account: the provider and the ramp hold the money, and the auditors check payouts against the provider's statements. That's detection, not prevention.
 
-Next for the card ramp:
-- **Certified merchants.** Selling as more than a gig worker would need a business licence bound to a stable pseudonym, a long-lived merchant ticket (A7 in [threats.md](../docs/threats.md)), and an endorsement that its payout account is a verified business account. A ruling then attaches to something accountable. A bond, if it posts one, scales its thresholds (allowance, respend limit, tickets) by multiples the town sets for its kind of business.
-- **A respend limit on what merchants receive.** A certified merchant's ticket would carry `respend: n`, unlike `max_spend` a limit on the sending side only. A coin held under it can be passed on only if it's worth at most `n`. Small takings flow on (a café paying the baker), offline too, while large ones wait for the network. A time hold would be simpler, but recipients judge time by the epochs they've heard, and epochs freeze in a partition, so held coins would never clear offline.
-  - **Checked across the provenance.** A cap on one payment is beaten by splitting: five 1,000 coins to the merchant's own credentials each look fine at the next hop. So recipients check, from the records every payment carries, that nothing signed under a limited ticket spent more than its limit. The breach stays visible however many hops later, as revoked groups taint earlier hops, so a large coin under a merchant ticket stays where it is.
-  - **Two ways out for large takings:** the ramp's cash-out, with its allowances and hold-backs, and the town's swapper. The swapper reissues them as limited pieces at a rate set by the merchant's record and carries any chargeback claim onto the new coins. That also closes the swap gap below.
-  - **Many small payments** are bounded by how many merchant tickets a shop holds. Those are tied to its stable pseudonym, so the clerk can ration them per epoch by record. In a partition, what a shop can move offline is at most its limit times the tickets it got beforehand.
+**Certified merchants.** Selling as more than a gig worker needs a business licence bound to a stable pseudonym ([`board/src/merchant.rs`](../board/src/merchant.rs); A7 in [threats.md](../docs/threats.md)). Certification is identity, not money: a business can start with no bond.
+- **The pseudonym.** A business asks with its access credential under one pseudonym for the town, so its requests link, as a merchant's should. The registrar checks the licence outside pave and certifies that pseudonym, with a respend limit and a ration of merchant tickets per epoch. The town sets both by kind of business, and by any bond posted at a ramp.
+- **Merchant tickets** are tagged with the licence, so a payer's wallet can show whose invoice it's paying. They also carry the respend limit.
+- **The respend limit binds passing on, not receiving:** a coin held under a merchant ticket can be passed on only if it's worth at most the limit. Small takings flow on, offline too (a café paying the baker), and large ones wait for the network. A time hold would be simpler, but recipients judge time by the epochs they've heard, and epochs freeze in a partition, so held coins would never clear offline.
+  - **Checked across the provenance.** A cap on one payment is beaten by splitting: five 1,000 coins sent to the merchant's own credentials each look fine at the next hop. So recipients check, from the records every payment carries, that nothing signed under a limited ticket spent more than its limit. The breach stays visible however many hops later, as revoked groups taint earlier hops.
+  - **Large takings** go to a ramp or the town's swapper. Both retire what they take, so the limit doesn't bind them.
+  - **Many small payments** are bounded by how many merchant tickets a shop holds, and those are rationed per epoch by its pseudonym. In a partition, what a shop can move offline is at most its limit times the tickets it got beforehand.
 
 ## What's built and what isn't
 
@@ -133,7 +134,13 @@ Next for the card ramp:
     - forged registrations, cash-outs and contests;
     - a restart.
 
-    Bonds from the right and wrong accounts, coverage and allowances, withholding at cash-out, and tracing through merges and splits have their own tests.
+    Bonds from the right and wrong accounts, coverage and allowances, withholding at cash-out, a share refunded or forgiven, and tracing through merges and splits have their own tests.
+  - **Certified merchants and the respend limit** ([`board/src/merchant.rs`](../board/src/merchant.rs), and the respend check in `pave-protocol`'s acceptance check). [`board/tests/merchant.rs`](../board/tests/merchant.rs) covers:
+    - certification and its ration, and another licence refused;
+    - a payer's wallet seeing the licence;
+    - small takings passed on with no epoch rolled;
+    - large takings refused, whole and split;
+    - a ramp taking them.
   - **Tests**:
     - [`ramp/tests/ramp.rs`](../ramp/tests/ramp.rs) runs sats in, credit around, and sats out end to end, then the audit, the anchor and each refusal. Along the way: a restart, a forged credit receipt, a second payout of one withdrawal, a refresh and its tampering, and three signatures where the leaf takes two. Last, the co-signers sweep the pool to a new ramp's pool after the timelock, but not before it, not with one co-signer and not with a short sequence.
     - A night of visitors runs with no one at a keyboard. Three visitors deposit, are credited, buy dinner and cash out in one payout, and one who double-spent is held. The ramp and a co-signer restart, the fee address is funded only once the ramp asks, and a dropped payout is sent again. No pool output reaches the recovery timelock.
@@ -155,7 +162,8 @@ Not yet built:
 - **A ramp daemon.** The rounds run from tests; nothing runs them against a node on a timer yet.
 - **For the card ramp:**
   - **A real provider.** Only `SimPsp` exists.
-  - **Certified merchants and the respend limit**, as above.
+  - **The swapper for merchant takings.** It should reissue large takings as limited pieces at a rate set by the merchant's record, and carry any chargeback claim onto the new coins. Today it simply retires what it takes.
+  - **Scaling a merchant's limits by its bond.** The registrar sets them by hand.
   - **Swaps.** A swap mints a fresh coin, which would wash a reversal's claim off it. The ramp credit's offline-transfer limit (five hops) and soft expiry (four epochs) force a swap long before a chargeback's months-long window ends, so the ramp must swap its own credit and carry each claim onto the new coin.
   - **Refusing reversed coins.** Today a reversal is collected only when a business cashes out. Wallets don't yet refuse a coin a reversal claims.
   - **A ruling against the cardholder.** Friendly fraud doesn't yet put the visitor's pseudonym on the list that stops their later requests.
