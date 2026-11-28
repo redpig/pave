@@ -6,7 +6,7 @@ use bitcoin::key::{Keypair, Secp256k1};
 use bitcoin::secp256k1::rand::thread_rng;
 use bitcoin::transaction::Version;
 use bitcoin::{Amount, KnownHrp, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
-use pave_ramp::chain::{SimChain, L1};
+use pave_ramp::chain::{SimChain, TxStatus, L1};
 use pave_ramp::pool::{
     anchor_data, deposit_data, key_spend, key_spk, op_return, op_return_data, sign, Pool,
 };
@@ -125,11 +125,24 @@ fn ramp_and_two_of_three() {
         }
     }
     let tx = signed(&s, &s.ramp, &[Some(c0), Some(c1)]);
-    s.chain.broadcast(tx.clone()).unwrap();
+    let id = s.chain.broadcast(tx.clone()).unwrap();
+    assert_eq!(s.chain.broadcast(tx).unwrap(), id, "sending it again is a no-op, as on bitcoind");
+    assert_eq!(s.chain.status(&id).unwrap(), TxStatus::Mempool);
+    // Another spend of the same outputs is refused. (Other signatures on
+    // the same transaction are the same txid: the witness isn't in it.)
+    let mut other = s.tx.clone();
+    other.output[0].value = Amount::from_sat(98_000);
+    for i in 0..other.input.len() {
+        let m = s.pool.sighash(&other, &s.prevouts, i);
+        other.input[i].witness = s.pool.witness(&sign(&s.ramp, &m), &[Some(sign(c1, &m)), None, Some(sign(c2, &m))]);
+    }
     assert_eq!(
-        s.chain.broadcast(tx).unwrap_err(),
+        s.chain.broadcast(other).unwrap_err(),
         "an input is already spent"
     );
+    s.chain.mine(2);
+    assert_eq!(s.chain.status(&id).unwrap(), TxStatus::Confirmed(2));
+    assert_eq!(s.chain.status(&bitcoin::hashes::Hash::all_zeros()).unwrap(), TxStatus::Gone, "never seen");
 }
 
 #[test]

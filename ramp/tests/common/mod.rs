@@ -18,7 +18,8 @@ use pave_kernel::hash::Hash;
 use pave_kernel::Op;
 use pave_ramp::chain::Faucet;
 use pave_ramp::pool::{deposit_data, Pool, RECOVERY};
-use pave_ramp::{anchor_hash, Cosigner, Ramp, Sweep};
+use pave_ramp::auto::{AutoCosigner, Event, Signer};
+use pave_ramp::{anchor_hash, Cosigner, Item, Ramp, Review, Sweep, Terms};
 
 fn join(town: &mut Node, name: &str, dir: &std::path::Path, credits: &[u64]) -> Node {
     let (pending, req) = PendingJoin::generate();
@@ -91,7 +92,7 @@ pub fn scenario<C: Faucet>(name: &str, chain: &mut C) {
     let mut auditors: Vec<Node> = (0..3)
         .map(|i| join(&mut town, &format!("aud{i}"), &dir, &[]))
         .collect();
-    let cosigners: Vec<Cosigner> = (0..3).map(|_| Cosigner::new()).collect();
+    let mut cosigners: Vec<Cosigner> = (0..3).map(|i| Cosigner::at(&dir.join(format!("cosigner{i}"))).unwrap()).collect();
     let mut treasurer = join(&mut town, "treasurer", &dir, &[]);
     let treasury = treasurer.receive().unwrap();
 
@@ -99,20 +100,12 @@ pub fn scenario<C: Faucet>(name: &str, chain: &mut C) {
     // three auditors spend, a 1% fee to the treasury, three confirmations,
     // six blocks to challenge a withdrawal, and a recovery timelock of ten
     // blocks, short for the test.
-    let mut ramp = Ramp::open(
-        &mut town,
-        &mut rampn,
-        "Pine sats, backed by ramp R",
-        10_000_000,
-        cosigners.iter().map(|c| c.public()).collect(),
-        2,
-        100,
-        treasury.clone(),
-        3,
-        6,
-        10,
-    )
-    .unwrap();
+    let state = dir.join("ramp.state");
+    let terms = Terms::new("Pine sats, backed by ramp R", 10_000_000).with_recovery(10);
+    let keys = || cosigners.iter().map(|c| c.public()).collect::<Vec<_>>();
+    let e = Ramp::open(&mut town, &mut rampn, terms.clone(), keys()[..2].to_vec(), 1, treasury.clone(), &state).err().unwrap();
+    assert!(e.contains("majority"), "one of two could sign one payout, the other another: {e}");
+    let mut ramp = Ramp::open(&mut town, &mut rampn, terms, keys(), 2, treasury.clone(), &state).unwrap();
     meet(&mut rampn, &mut town);
     let schema = ramp.info.schema;
     chain.watch(&ramp.pool).unwrap();
@@ -133,11 +126,11 @@ pub fn scenario<C: Faucet>(name: &str, chain: &mut C) {
     // A deposit nobody claims, and one to another address, credit nothing.
     chain.pay(
         ramp.pool.script_pubkey(),
-        5_000,
+        50_000,
         Some(&deposit_data(&[9; 32])),
     ).unwrap();
     chain.pay(address().1, 7_000, Some(&deposit_data(&c.0))).unwrap();
-    ramp.claim(c, claim);
+    ramp.claim(c, claim).unwrap();
     chain.mine(1).unwrap();
     assert!(
         ramp.scan(&mut rampn, &*chain).unwrap().is_empty(),
@@ -149,6 +142,14 @@ pub fn scenario<C: Faucet>(name: &str, chain: &mut C) {
         ramp.scan(&mut rampn, &*chain).unwrap().is_empty(),
         "credited once"
     );
+    // The ramp stops and starts again, from its sealed state and wallet: it
+    // still credits that deposit once, and its pool is the same.
+    let pool_before = ramp.pool.script_pubkey();
+    drop(ramp);
+    let mut ramp = Ramp::load(&state).unwrap();
+    let mut rampn = Node::load(&dir.join("ramp")).unwrap();
+    assert_eq!(ramp.pool.script_pubkey(), pool_before);
+    assert!(ramp.scan(&mut rampn, &*chain).unwrap().is_empty(), "credited once, across a restart");
     meet(&mut ana, &mut rampn);
     meet(&mut treasurer, &mut rampn);
     assert_eq!(held(&ana, &schema), 99_000, "less the 1% fee");
@@ -167,38 +168,33 @@ pub fn scenario<C: Faucet>(name: &str, chain: &mut C) {
     chain.watch_spk(&bea_spk).unwrap();
     meet(&mut bea, &mut rampn);
     let inv = ramp
-        .request_withdrawal(&mut rampn, &bea_addr.to_string(), 30_000)
+        .request_withdrawal(&mut rampn, &*chain, &bea_addr.to_string(), 30_000)
         .unwrap();
     let rec = pay_record(&mut bea, &mut rampn, &inv);
     let ack = ramp.take_payment(&mut rampn, &rec, chain.height().unwrap()).unwrap();
     bea.confirm(&rec, &ack).unwrap();
-    let review = ramp.payout(&*chain, 0).unwrap();
+    let review = ramp.payout_for(&*chain, &[0]).unwrap();
+    let fee = review.miner_fee;
+    assert!(fee > 0 && fee == ramp.fee_rate(&*chain).unwrap() * ramp.pool.max_vsize(&review.tx, &review.prevouts), "sized by the fee rate: {fee}");
     for a in auditors.iter_mut() {
         meet(a, &mut rampn);
     }
     // Too early: the challenge period is six blocks.
     let early = cosigners[0]
-        .review(
-            &auditors[0],
-            &ramp.info,
-            &ramp.pool,
-            &ramp,
-            &review,
-            chain.height().unwrap(),
-        )
+        .review(&auditors[0], &ramp.info, &ramp.terms, &ramp.pool, &review, &*chain)
         .unwrap_err();
-    assert!(early.contains("challenge period"), "{early}");
+    assert!(early.why.contains("challenge period") && early.item == Some(0) && !early.hold, "{early}");
     chain.mine(6).unwrap();
     let h = chain.height().unwrap();
     let sig0 = cosigners[0]
-        .review(&auditors[0], &ramp.info, &ramp.pool, &ramp, &review, h)
+        .review(&auditors[0], &ramp.info, &ramp.terms, &ramp.pool, &review, &*chain)
         .unwrap();
     let sig1 = cosigners[1]
-        .review(&auditors[1], &ramp.info, &ramp.pool, &ramp, &review, h)
+        .review(&auditors[1], &ramp.info, &ramp.terms, &ramp.pool, &review, &*chain)
         .unwrap();
     // The right memo on a payment of less: the treasurer pays 500 of its fee under Bea's memo.
     let tcoin = treasurer.my_coins_in(&schema)[0].clone();
-    let Op::Split { receipt, .. } = review.payment.op.clone() else {
+    let Op::Split { receipt, .. } = review.items[0].payment.op.clone() else {
         panic!()
     };
     let parts = vec![
@@ -217,29 +213,43 @@ pub fn scenario<C: Faucet>(name: &str, chain: &mut C) {
     );
     auditors[2].view.apply(&short).unwrap();
     // A review the ramp tampered with, each way, is refused.
-    let refuse = |r: &pave_ramp::Review| {
+    let mut refuse = |r: &Review| {
         cosigners[2]
-            .review(&auditors[2], &ramp.info, &ramp.pool, &ramp, r, h)
+            .review(&auditors[2], &ramp.info, &ramp.terms, &ramp.pool, r, &*chain)
             .unwrap_err()
+            .why
     };
     let (evil, evil_spk) = address();
+    let send = 30_000 - 300 - fee;
     let mut r = review.clone();
-    r.address = evil.to_string();
+    r.items[0].address = evil.to_string();
     r.tx.output[0].script_pubkey = evil_spk.clone();
     assert!(
         refuse(&r).contains("doesn't commit"),
         "another address than the payment commits to"
     );
     let mut r = review.clone();
-    r.amount = 40_000;
-    r.tx.output[0].value = bitcoin::Amount::from_sat(40_000 - 400 - 500);
+    r.items[0].amount = 40_000;
+    r.tx.output[0].value = bitcoin::Amount::from_sat(40_000 - 400 - fee);
     assert!(refuse(&r).contains("doesn't commit"), "another amount");
     let mut r = review.clone();
     r.tx.output[0].script_pubkey = evil_spk.clone();
     assert!(refuse(&r).contains("recipient its share"));
     let mut r = review.clone();
-    r.tx.output[0].value = bitcoin::Amount::from_sat(29_201);
+    r.tx.output[0].value = bitcoin::Amount::from_sat(send + 1);
     assert!(refuse(&r).contains("recipient its share"));
+    // More to the miners than the withdrawal pays them: less change to the pool.
+    let mut r = review.clone();
+    r.tx.output[1].value = bitcoin::Amount::from_sat(r.tx.output[1].value.to_sat() - 1);
+    assert!(refuse(&r).contains("other than the withdrawals' shares"));
+    let mut r = review.clone();
+    r.miner_fee = 30_000 - 300 - 400;
+    r.tx.output[0].value = bitcoin::Amount::from_sat(400);
+    assert!(refuse(&r).contains("over this co-signer's rate"), "{}", refuse(&r));
+    let mut r = review.clone();
+    r.items.push(r.items[0].clone());
+    r.tx.output.insert(1, r.tx.output[0].clone());
+    assert!(refuse(&r).contains("twice"));
     let mut r = review.clone();
     r.tx.output[1].script_pubkey = evil_spk.clone();
     assert!(
@@ -250,16 +260,16 @@ pub fn scenario<C: Faucet>(name: &str, chain: &mut C) {
     r.prevouts[0].script_pubkey = evil_spk.clone();
     assert!(refuse(&r).contains("outside the pool"));
     let mut r = review.clone();
-    r.paid_at = h;
+    r.items[0].paid_at = h;
     assert!(
         refuse(&r).contains("challenge period"),
         "the window runs from the payment"
     );
     let mut r = review.clone();
-    r.payment = short;
+    r.items[0].payment = short;
     assert!(refuse(&r).contains("isn't this amount"), "{}", refuse(&r));
     let mut r = review.clone();
-    r.payment.op = Op::Retire {
+    r.items[0].payment.op = Op::Retire {
         state: Hash([0; 32]),
     };
     assert!(refuse(&r).contains("not a payment"));
@@ -268,11 +278,11 @@ pub fn scenario<C: Faucet>(name: &str, chain: &mut C) {
         .complete(
             &mut rampn,
             &mut *chain,
-            0,
             review.clone(),
             &[sig0.iter().copied().map(Some).collect()],
         )
         .unwrap_err();
+    assert!(ramp.withdrawals[0].done.is_none() && ramp.sent.is_empty(), "a refused payout is struck off");
     // The chain's own words: ours, or bitcoind's script check.
     assert!(e.contains("2 needed") || e.contains("script-verify"), "{e}");
     let mut altered = review.clone();
@@ -282,20 +292,34 @@ pub fn scenario<C: Faucet>(name: &str, chain: &mut C) {
         sig1.iter().copied().map(Some).collect(),
     ];
     assert!(ramp
-        .complete(&mut rampn, &mut *chain, 0, altered, &both)
+        .complete(&mut rampn, &mut *chain, altered, &both)
         .unwrap_err()
         .contains("verif"));
     let last_review = review.clone();
     let txid = ramp
-        .complete(&mut rampn, &mut *chain, 0, review, &both)
+        .complete(&mut rampn, &mut *chain, review, &both)
         .unwrap();
     chain.mine(1).unwrap();
     assert_eq!(
         chain.received(&bea_spk).unwrap(),
-        30_000 - 300 - 500,
-        "less the 1% fee and the miners' 500"
+        send,
+        "less the 1% fee and the miners'"
     );
     assert_eq!(ramp.withdrawals[0].done, Some(txid));
+    // The ramp asks again from the unclaimed 50,000: a second payout of
+    // Bea's withdrawal that doesn't conflict with the first. The co-signers
+    // who signed the first refuse, even after a restart, so it can't reach
+    // two signatures.
+    let fifty = chain.unspent(&ramp.pool.script_pubkey()).unwrap().into_iter().find(|(_, o)| o.value.to_sat() == 50_000).unwrap();
+    let mut again = last_review.clone();
+    again.tx.input[0].previous_output = fifty.0;
+    again.prevouts = vec![fifty.1.clone()];
+    again.tx.output[1].value = bitcoin::Amount::from_sat(50_000 - 29_700);
+    let mut reloaded = Cosigner::at(&dir.join("cosigner0")).unwrap();
+    for c in [&mut reloaded, &mut cosigners[1]] {
+        let e = c.review(&auditors[0], &ramp.info, &ramp.terms, &ramp.pool, &again, &*chain).unwrap_err();
+        assert!(e.why.contains("doesn't conflict"), "{e}");
+    }
 
     // The audit: what's outstanding is what the pool holds.
     for a in auditors.iter_mut() {
@@ -303,14 +327,14 @@ pub fn scenario<C: Faucet>(name: &str, chain: &mut C) {
     }
     let ledger = auditors[2].ramp_ledger(&schema);
     assert_eq!((ledger.minted, ledger.retired), (100_000, 29_700));
-    let pool_sats = chain.balance(&ramp.pool.script_pubkey()).unwrap() - 5_000; // less the unclaimed deposit
+    let pool_sats = chain.balance(&ramp.pool.script_pubkey()).unwrap() - 50_000; // less the unclaimed deposit
     assert_eq!(ledger.outstanding(), pool_sats);
 
     // Paid in the town's own credit, not the ramp's: no payout.
     let (cy_addr, _) = address();
     meet(&mut cy, &mut rampn);
     let inv = ramp
-        .request_withdrawal(&mut rampn, &cy_addr.to_string(), 20_000)
+        .request_withdrawal(&mut rampn, &*chain, &cy_addr.to_string(), 20_000)
         .unwrap();
     assert_eq!(inv.credit, Some(schema));
     assert!(
@@ -327,43 +351,44 @@ pub fn scenario<C: Faucet>(name: &str, chain: &mut C) {
     meet(&mut auditors[0], &mut rampn);
     meet(&mut auditors[0], &mut cy);
     let w = ramp.withdrawals[1].clone();
-    let cash_review = pave_ramp::Review {
-        address: w.address.clone(),
-        amount: w.amount,
-        nonce: w.nonce,
-        payment: rec.clone(),
-        paid_at: 0,
+    let cash_review = Review {
+        items: vec![Item {
+            withdrawal: 1,
+            address: w.address.clone(),
+            amount: w.amount,
+            nonce: w.nonce,
+            payment: rec.clone(),
+            paid_at: 0,
+        }],
+        miner_fee: last_review.miner_fee,
         tx: last_review.tx.clone(),
         prevouts: last_review.prevouts.clone(),
     };
     let e = cosigners[0]
-        .review(
-            &auditors[0],
-            &ramp.info,
-            &ramp.pool,
-            &ramp,
-            &cash_review,
-            chain.height().unwrap(),
-        )
+        .review(&auditors[0], &ramp.info, &ramp.terms, &ramp.pool, &cash_review, &*chain)
         .unwrap_err();
-    assert!(e.contains("ramp's credit"), "{e}");
-    // Small withdrawals, and a pool that can't cover one.
-    // 836 less the 1% fee (8) and the miners' 500 leaves 328, under dust; 838 leaves 330.
+    assert!(e.why.contains("ramp's credit") && e.hold, "{e}");
+    // Small withdrawals: the smallest that leaves dust after the town's fee
+    // and the miners' at today's rate, and one sat less.
+    let alone = ramp.miner_fee_alone(&*chain, &address().1).unwrap();
+    let least = (330 + alone..).find(|a| a - a / 100 - alone >= 330).unwrap();
     assert!(ramp
-        .request_withdrawal(&mut rampn, &cy_addr.to_string(), 836)
+        .request_withdrawal(&mut rampn, &*chain, &cy_addr.to_string(), least - 1)
         .unwrap_err()
         .contains("too small"));
+    assert_eq!(ramp.quote(&*chain, &cy_addr.to_string(), least).unwrap(), 330);
     let n = ramp.withdrawals.len();
-    ramp.request_withdrawal(&mut rampn, &cy_addr.to_string(), 838)
+    ramp.request_withdrawal(&mut rampn, &*chain, &cy_addr.to_string(), least)
         .unwrap();
     assert_eq!(ramp.withdrawals.len(), n + 1);
-    assert!(ramp.payout(&*chain, n).unwrap_err().contains("not paid"));
+    assert!(ramp.payout_for(&*chain, &[n]).unwrap_err().contains("not paid"));
     assert!(ramp
-        .request_withdrawal(&mut rampn, "not an address", 6_000)
+        .request_withdrawal(&mut rampn, &*chain, "not an address", 6_000)
         .is_err());
     assert!(
         ramp.request_withdrawal(
             &mut rampn,
+            &*chain,
             &bitcoin::Address::p2tr(
                 &Secp256k1::new(),
                 Keypair::new(
@@ -388,7 +413,7 @@ pub fn scenario<C: Faucet>(name: &str, chain: &mut C) {
     meet(&mut ana, &mut rampn);
     let ana_w = ramp.withdrawals.len();
     let inv = ramp
-        .request_withdrawal(&mut rampn, &ana_addr.to_string(), 20_000)
+        .request_withdrawal(&mut rampn, &*chain, &ana_addr.to_string(), 20_000)
         .unwrap();
     let coin = ana.my_coins_in(&schema)[0].clone();
     let rec = pay_record(&mut ana, &mut rampn, &inv);
@@ -409,7 +434,7 @@ pub fn scenario<C: Faucet>(name: &str, chain: &mut C) {
     let _ = bea.view.apply(&twice);
     meet(&mut ana, &mut bea);
     chain.mine(6).unwrap();
-    let review = ramp.payout(&*chain, ana_w).unwrap();
+    let review = ramp.payout_for(&*chain, &[ana_w]).unwrap();
     // Two auditors meet Bea; the third only hears the evidence by gossip.
     for a in auditors.iter_mut() {
         meet(a, &mut rampn);
@@ -423,11 +448,11 @@ pub fn scenario<C: Faucet>(name: &str, chain: &mut C) {
         assert!(auditors[0].view.import_evidence(e));
     }
     assert!(auditors[0].view.conflicts().is_empty());
-    for (c, a) in cosigners.iter().zip(&auditors) {
+    for (c, a) in cosigners.iter_mut().zip(&auditors) {
         let e = c
-            .review(a, &ramp.info, &ramp.pool, &ramp, &review, chain.height().unwrap())
+            .review(a, &ramp.info, &ramp.terms, &ramp.pool, &review, &*chain)
             .unwrap_err();
-        assert!(e.contains("spent twice"), "{e}");
+        assert!(e.why.contains("spent twice") && e.hold && e.item == Some(0), "{e}");
     }
 
     // An epoch anchor: the town's tick head and the ramp's ledger, which an
@@ -469,7 +494,7 @@ pub fn scenario<C: Faucet>(name: &str, chain: &mut C) {
     assert_eq!(ledger.double_credits.len(), 1);
     assert_eq!(
         ledger.outstanding(),
-        chain.balance(&ramp.pool.script_pubkey()).unwrap() - 5_000 + 10_000,
+        chain.balance(&ramp.pool.script_pubkey()).unwrap() - 50_000 + 10_000,
         "outstanding exceeds the pool by the second credit"
     );
 
@@ -524,5 +549,166 @@ pub fn scenario<C: Faucet>(name: &str, chain: &mut C) {
     chain.mine(1).unwrap();
     assert_eq!(chain.balance(&pool.script_pubkey()).unwrap(), 0, "the old pool is empty");
     assert_eq!(chain.balance(&to).unwrap(), swept - 1_000, "the new pool holds it, less the miners' fee");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// One round of the ramp and its co-signers, after mining a block if `mine`.
+fn round<C: Faucet>(ramp: &mut Ramp, rampn: &mut Node, chain: &mut C, auto: &mut [AutoCosigner], mine: bool) -> Vec<Event> {
+    if mine {
+        chain.mine(1).unwrap();
+    }
+    let mut signers: Vec<&mut dyn Signer> = auto.iter_mut().map(|a| a as &mut dyn Signer).collect();
+    ramp.tick(rampn, chain, &mut signers).unwrap()
+}
+
+/// Visitors in for an evening and a night, with no one at the ramp's or the
+/// co-signers' keyboards: each round is a block. They deposit, are
+/// credited once the deposits are final, buy dinner, and cash out in the
+/// morning, all of them in one payout. One who double-spent is held while
+/// the others are paid. The ramp and a co-signer restart overnight; the
+/// operator forgets to fund the fee address until the ramp says so; a
+/// dropped payout is sent again; and no pool output ever gets as deep as
+/// the recovery timelock, so the co-signers never could move it alone.
+pub fn visitors<C: Faucet>(name: &str, chain: &mut C) {
+    let dir = std::env::temp_dir().join(format!("pave-ramp-day-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut town = Node::init_town(&dir.join("town"), "test").unwrap();
+    let mut rampn = join(&mut town, "ramp", &dir, &[]);
+    let mut cafe = join(&mut town, "cafe", &dir, &[]);
+    let mut treasurer = join(&mut town, "treasurer", &dir, &[]);
+    let treasury = treasurer.receive().unwrap();
+    let auditors: Vec<Node> = (0..3).map(|i| join(&mut town, &format!("aud{i}"), &dir, &[])).collect();
+    let cosigners: Vec<Cosigner> = (0..3).map(|i| Cosigner::at(&dir.join(format!("cosigner{i}"))).unwrap()).collect();
+    let state = dir.join("ramp.state");
+    let terms = Terms::new("Pine sats, backed by ramp R", 10_000_000).with_recovery(12);
+    let mut ramp = Ramp::open(&mut town, &mut rampn, terms, cosigners.iter().map(|c| c.public()).collect(), 2, treasury, &state).unwrap();
+    meet(&mut rampn, &mut town);
+    let schema = ramp.info.schema;
+    chain.watch(&ramp.pool).unwrap();
+    chain.watch_spk(&ramp.fee_spk()).unwrap();
+    let mut auto: Vec<AutoCosigner> = cosigners
+        .into_iter()
+        .zip(auditors)
+        .map(|(cosigner, node)| AutoCosigner { cosigner, node, info: ramp.info.clone(), terms: ramp.terms.clone(), pool: ramp.pool.clone() })
+        .collect();
+    let pool = ramp.pool.clone();
+    let deep = |chain: &C| chain.unspent_deep(&pool.script_pubkey(), pool.recovery as u32).unwrap();
+
+    // Evening: three visitors join and deposit from their own Bitcoin wallets.
+    let mut vs: Vec<Node> = ["vic", "val", "vex"].iter().map(|n| join(&mut town, n, &dir, &[])).collect();
+    for (v, sats) in vs.iter_mut().zip([60_000, 40_000, 30_000]) {
+        let (claim, c) = v.deposit_claim(&schema).unwrap();
+        chain.pay(pool.script_pubkey(), sats, Some(&deposit_data(&c.0))).unwrap();
+        ramp.claim(c, claim).unwrap();
+    }
+    let mut credited = 0;
+    for r in 1..=3 {
+        let ev = round(&mut ramp, &mut rampn, chain, &mut auto, true);
+        credited += ev.iter().filter(|e| matches!(e, Event::Credited(_))).count();
+        assert_eq!(credited, if r < 3 { 0 } else { 3 }, "credited at three confirmations: {ev:?}");
+    }
+    for v in vs.iter_mut() {
+        meet(v, &mut rampn);
+    }
+    assert_eq!(vs.iter().map(|v| held(v, &schema)).collect::<Vec<_>>(), vec![59_400, 39_600, 29_700]);
+
+    // Dinner: each pays the cafe 10,000.
+    for v in vs.iter_mut() {
+        meet(v, &mut cafe);
+        let inv = cafe.invoice_in(schema, 10_000, Hash([3; 32])).unwrap();
+        pay(v, &mut cafe, &inv);
+    }
+
+    // Overnight the ramp and a co-signer restart, from what they sealed.
+    drop(ramp);
+    drop(rampn);
+    let mut ramp = Ramp::load(&state).unwrap();
+    let mut rampn = Node::load(&dir.join("ramp")).unwrap();
+    let a0 = auto.remove(0);
+    drop(a0);
+    auto.insert(0, AutoCosigner { cosigner: Cosigner::at(&dir.join("cosigner0")).unwrap(), node: Node::load(&dir.join("aud0")).unwrap(), info: ramp.info.clone(), terms: ramp.terms.clone(), pool: pool.clone() });
+    // The pool's oldest outputs near the timelock; nobody funded the fee
+    // address, so the ramp says what it needs.
+    let mut stalled = None;
+    for _ in 0..8 {
+        let ev = round(&mut ramp, &mut rampn, chain, &mut auto, true);
+        assert!(!ev.iter().any(|e| matches!(e, Event::Credited(_))), "credited once, across a restart: {ev:?}");
+        if let Some(Event::Stalled(s)) = ev.iter().find(|e| matches!(e, Event::Stalled(_))) {
+            stalled = Some(s.clone());
+            break;
+        }
+    }
+    let stalled = stalled.expect("the ramp asks for the fee address to be funded");
+    assert!(stalled.contains("fund the fee address"), "{stalled}");
+    chain.pay(ramp.fee_spk(), 20_000, None).unwrap();
+    let mut refreshed = 0;
+    for _ in 0..2 {
+        let ev = round(&mut ramp, &mut rampn, chain, &mut auto, true);
+        refreshed += ev.iter().filter(|e| matches!(e, Event::Refreshed(_))).count();
+        assert!(deep(chain).is_empty(), "no pool output reaches the timelock");
+    }
+    assert_eq!(refreshed, 1);
+    round(&mut ramp, &mut rampn, chain, &mut auto, true);
+    assert_eq!(chain.unspent(&pool.script_pubkey()).unwrap().len(), 1, "folded into one output");
+
+    // Morning: each cashes out what's left, to its own address. Vex also
+    // pays its coin to the cafe, which two of the auditors hear about.
+    let mut addrs = vec![];
+    let mut amounts = vec![];
+    let vex_coin = vs[2].my_coins_in(&schema)[0].clone();
+    for v in vs.iter_mut() {
+        let (a, spk) = address();
+        chain.watch_spk(&spk).unwrap();
+        meet(v, &mut rampn);
+        let amount = held(v, &schema);
+        let inv = ramp.request_withdrawal(&mut rampn, &*chain, &a.to_string(), amount).unwrap();
+        let rec = pay_record(v, &mut rampn, &inv);
+        let ack = ramp.take_payment(&mut rampn, &rec, chain.height().unwrap()).unwrap();
+        v.confirm(&rec, &ack).unwrap();
+        addrs.push(spk);
+        amounts.push(amount);
+    }
+    let to_cafe = cafe.receive().unwrap();
+    let twice = pave_kernel::sign(vs[2].view.scheme(), &vs[2].key, &vex_coin.holder, Op::Transfer { state: vex_coin.state, to: to_cafe, receipt: Hash([4; 32]) });
+    let _ = cafe.view.apply(&twice);
+    meet(&mut vs[2], &mut cafe);
+    for a in auto.iter_mut().skip(1) {
+        meet(&mut a.node, &mut cafe);
+    }
+    // Nothing goes out during the challenge period; then one payout for
+    // the two who didn't cheat, and Vex's is held.
+    let mut paid = None;
+    for _ in 0..ramp.terms.challenge {
+        let ev = round(&mut ramp, &mut rampn, chain, &mut auto, true);
+        assert!(deep(chain).is_empty());
+        if let Some(Event::PaidOut { txid, withdrawals }) = ev.iter().find(|e| matches!(e, Event::PaidOut { .. })) {
+            assert!(ev.contains(&Event::Held { withdrawal: 2, why: "the coin this withdrawal paid with was spent twice".into() }), "{ev:?}");
+            paid = Some((*txid, withdrawals.clone()));
+        }
+    }
+    let (txid, withdrawals) = paid.expect("paid out once the challenge period passed");
+    assert_eq!(withdrawals, vec![0, 1], "both in one payout");
+    assert_eq!(chain.height().unwrap(), ramp.withdrawals[0].paid.as_ref().unwrap().1 + ramp.terms.challenge, "as soon as it passed");
+    // A node that drops its mempool: the ramp sends the payout again.
+    if chain.drop_mempool().unwrap() {
+        assert_eq!(round(&mut ramp, &mut rampn, chain, &mut auto, false), vec![Event::SentAgain(txid)]);
+    }
+    let ev = round(&mut ramp, &mut rampn, chain, &mut auto, true);
+    assert!(ev.contains(&Event::Confirmed(txid)), "{ev:?}");
+    let got: Vec<u64> = addrs.iter().map(|spk| chain.received(spk).unwrap()).collect();
+    let share: Vec<u64> = (0..2).map(|i| amounts[i] - amounts[i] / 100 - got[i]).collect();
+    assert!(share[0] == share[1] && share[0] > 0 && share[0] < 1_000, "an equal share of the miners' fee: {share:?}");
+    assert_eq!(got[2], 0, "Vex is held");
+    assert!(ramp.withdrawals[2].held.is_some() && ramp.withdrawals[2].done.is_none());
+
+    // The ramp keeps the pool refreshed for as long as it runs, and the
+    // audit agrees with the chain: what's outstanding, Vex's held payment
+    // included, is what the pool holds.
+    for _ in 0..2 * pool.recovery {
+        round(&mut ramp, &mut rampn, chain, &mut auto, true);
+        assert!(deep(chain).is_empty(), "no pool output reaches the timelock");
+    }
+    meet(&mut auto[2].node, &mut rampn);
+    assert_eq!(auto[2].node.ramp_ledger(&schema).outstanding(), chain.balance(&pool.script_pubkey()).unwrap());
     let _ = std::fs::remove_dir_all(&dir);
 }

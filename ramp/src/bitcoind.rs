@@ -13,7 +13,7 @@
 //! or `PAVE_BITCOIND_COOKIE` (the cookie file's path). `ramp/regtest.sh`
 //! starts a throwaway node and runs the ramp's tests against it.
 
-use crate::chain::{anchors_in, deposits_in, ChainDeposit, Faucet, L1};
+use crate::chain::{anchors_in, deposits_in, ChainDeposit, Faucet, TxStatus, L1};
 use crate::pool::Pool;
 use bitcoin::consensus::encode::{deserialize_hex, serialize_hex};
 use bitcoin::{Address, Amount, Network, OutPoint, ScriptBuf, Transaction, TxOut, Txid};
@@ -188,15 +188,31 @@ impl L1 for RpcChain {
         Ok(out)
     }
 
-    fn unspent_deep(&self, spk: &ScriptBuf, confirmations: u32) -> Result<Vec<(OutPoint, TxOut)>, String> {
-        let list = self.watch.call("listunspent", json!([confirmations.max(1), 9_999_999, [Self::address(spk)?], true]))?;
+    fn utxos(&self, spk: &ScriptBuf) -> Result<Vec<(OutPoint, TxOut, u32)>, String> {
+        let list = self.watch.call("listunspent", json!([1, 9_999_999, [Self::address(spk)?], true]))?;
         let mut out = vec![];
         for u in list.as_array().into_iter().flatten() {
             let txid: Txid = u["txid"].as_str().ok_or("no txid")?.parse().map_err(|e| format!("{e}"))?;
             let vout = u["vout"].as_u64().ok_or("no vout")? as u32;
-            out.push((OutPoint { txid, vout }, TxOut { value: Amount::from_sat(sats(&u["amount"])?), script_pubkey: spk.clone() }));
+            let conf = u["confirmations"].as_u64().ok_or("no confirmations")? as u32;
+            out.push((OutPoint { txid, vout }, TxOut { value: Amount::from_sat(sats(&u["amount"])?), script_pubkey: spk.clone() }, conf));
         }
         Ok(out)
+    }
+
+    fn status(&self, txid: &Txid) -> Result<TxStatus, String> {
+        if let Ok(t) = self.watch.call("gettransaction", json!([txid.to_string(), true])) {
+            if t["confirmations"].as_i64().unwrap_or(0) > 0 {
+                return Ok(TxStatus::Confirmed(t["confirmations"].as_i64().unwrap() as u32));
+            }
+        }
+        Ok(if self.node.call("getmempoolentry", json!([txid.to_string()])).is_ok() { TxStatus::Mempool } else { TxStatus::Gone })
+    }
+
+    fn fee_rate(&self) -> Result<Option<u64>, String> {
+        // BTC per 1,000 vbytes, when the node has seen enough to say.
+        let e = self.node.call("estimatesmartfee", json!([6]))?;
+        Ok(e["feerate"].as_f64().map(|f| (f * 100_000.0).ceil() as u64))
     }
 
     fn broadcast(&mut self, tx: Transaction) -> Result<Txid, String> {

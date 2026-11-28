@@ -249,6 +249,22 @@ impl Pool {
         self.check_cosigners(&w[..self.cosigners.len()], &self.recovery_sighash(tx, prevouts, i))
     }
 
+    /// The virtual size of `tx` once signed, at most: inputs from the pool
+    /// by the co-signed leaf with every co-signer signing, any others by a
+    /// key-path signature. What fees are sized by.
+    pub fn max_vsize(&self, tx: &Transaction, prevouts: &[TxOut]) -> u64 {
+        let sig = schnorr::Signature::from_slice(&[1; 64]).expect("64 bytes");
+        let mut t = tx.clone();
+        for (i, p) in prevouts.iter().enumerate() {
+            t.input[i].witness = if p.script_pubkey == self.script_pubkey() {
+                self.witness(&sig, &vec![Some(sig); self.cosigners.len()])
+            } else {
+                Witness::from_slice(&[sig.as_ref()])
+            };
+        }
+        t.vsize() as u64
+    }
+
     /// The sequence a recovery spend's inputs carry: the timelock, in blocks.
     pub fn recovery_sequence(&self) -> Sequence {
         Sequence::from_height(self.recovery)

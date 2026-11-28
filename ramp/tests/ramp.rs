@@ -6,3 +6,8 @@ mod common;
 fn sats_in_credit_around_sats_out() {
     common::scenario("sim", &mut pave_ramp::chain::SimChain::new());
 }
+
+#[test]
+fn visitors_for_a_night() {
+    common::visitors("sim", &mut pave_ramp::chain::SimChain::new());
+}

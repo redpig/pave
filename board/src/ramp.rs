@@ -317,8 +317,24 @@ impl Node {
 
     pub fn ramp_ledger(&self, schema: &Hash) -> Ledger {
         let t = self.view.totals(schema);
-        // A credit is a split straight off a mint of this schema.
-        let credits: BTreeMap<Hash, u32> = self
+        Ledger {
+            minted: t.minted,
+            retired: t.retired_value,
+            double_credits: self
+                .ramp_credits(schema)
+                .into_iter()
+                .filter(|(_, n)| *n > 1)
+                .map(|(r, _)| r)
+                .collect(),
+        }
+    }
+
+    /// Each deposit receipt this view shows credited in a ramp's credit,
+    /// and how many times: a credit is a split straight off a mint of the
+    /// schema, which only the ramp can make. The ramp reads which deposits
+    /// it has credited from here, so a restart can't credit one again.
+    pub fn ramp_credits(&self, schema: &Hash) -> BTreeMap<Hash, u32> {
+        self
             .view
             .records()
             .iter()
@@ -336,15 +352,6 @@ impl Node {
             .fold(BTreeMap::new(), |mut m, r| {
                 *m.entry(r).or_default() += 1;
                 m
-            });
-        Ledger {
-            minted: t.minted,
-            retired: t.retired_value,
-            double_credits: credits
-                .into_iter()
-                .filter(|(_, n)| *n > 1)
-                .map(|(r, _)| r)
-                .collect(),
-        }
+            })
     }
 }

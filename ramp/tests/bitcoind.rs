@@ -14,3 +14,11 @@ fn sats_in_credit_around_sats_out_on_regtest() {
     let mut chain = RpcChain::connect(rpc).unwrap();
     common::scenario("regtest", &mut chain);
 }
+
+#[test]
+#[ignore = "needs a bitcoind on regtest: ramp/regtest.sh"]
+fn visitors_for_a_night_on_regtest() {
+    let rpc = Rpc::from_env().unwrap().expect("set PAVE_BITCOIND_URL, or run ramp/regtest.sh");
+    let mut chain = RpcChain::connect(rpc).unwrap();
+    common::visitors("regtest", &mut chain);
+}

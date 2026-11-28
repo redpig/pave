@@ -10,6 +10,7 @@ description = "A pave ramp on Bitcoin: a Taproot pool co-signed by the town's au
 pave-board = { path = "../board" }
 pave-kernel = { path = "../kernel" }
 pave-protocol = { path = "../protocol" }
-bitcoin = { version = "0.32", features = ["rand-std"] }
+bitcoin = { version = "0.32", features = ["rand-std", "serde"] }
+ciborium = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

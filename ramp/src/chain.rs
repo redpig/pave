@@ -23,17 +23,36 @@ pub struct ChainDeposit {
     pub confirmations: u32,
 }
 
+/// Where a transaction the ramp sent stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TxStatus {
+    Confirmed(u32),
+    Mempool,
+    /// Neither: dropped from the mempool, or never seen.
+    Gone,
+}
+
 /// What a ramp needs of a chain, as Briolette's `L1Client` has it.
 pub trait L1 {
     fn height(&self) -> Result<u64, String>;
     /// Deposits to `pool` carrying a pave commitment.
     fn deposits(&self, pool: &ScriptBuf) -> Result<Vec<ChainDeposit>, String>;
+    /// Confirmed unspent outputs to `spk`, with how many confirmations each has.
+    fn utxos(&self, spk: &ScriptBuf) -> Result<Vec<(OutPoint, TxOut, u32)>, String>;
     /// Confirmed unspent outputs to `spk`, with their values.
     fn unspent(&self, spk: &ScriptBuf) -> Result<Vec<(OutPoint, TxOut)>, String> {
         self.unspent_deep(spk, 1)
     }
     /// Unspent outputs to `spk` with at least `confirmations`.
-    fn unspent_deep(&self, spk: &ScriptBuf, confirmations: u32) -> Result<Vec<(OutPoint, TxOut)>, String>;
+    fn unspent_deep(&self, spk: &ScriptBuf, confirmations: u32) -> Result<Vec<(OutPoint, TxOut)>, String> {
+        Ok(self.utxos(spk)?.into_iter().filter(|(_, _, c)| *c >= confirmations).map(|(p, o, _)| (p, o)).collect())
+    }
+    fn status(&self, txid: &Txid) -> Result<TxStatus, String>;
+    /// The chain's estimate of a fee rate that confirms soon, in sats per
+    /// vbyte, if it has one.
+    fn fee_rate(&self) -> Result<Option<u64>, String> {
+        Ok(None)
+    }
     fn balance(&self, spk: &ScriptBuf) -> Result<u64, String> {
         Ok(self.unspent(spk)?.iter().map(|(_, o)| o.value.to_sat()).sum())
     }
@@ -55,6 +74,11 @@ pub trait Faucet: L1 {
     fn mine(&mut self, n: u64) -> Result<(), String>;
     /// What a followed address has received, confirmed.
     fn received(&self, spk: &ScriptBuf) -> Result<u64, String>;
+    /// Drop the mempool, as a node that restarts without it does, if this
+    /// chain can. Whether it did.
+    fn drop_mempool(&mut self) -> Result<bool, String> {
+        Ok(false)
+    }
 }
 
 /// The deposit commitment a transaction carries, if any.
@@ -95,6 +119,8 @@ pub struct SimChain {
     txs: Vec<(Transaction, Option<u64>)>,
     pools: Vec<Pool>,
     nonce: u32,
+    /// What [`L1::fee_rate`] answers.
+    pub fee_rate: Option<u64>,
 }
 
 impl SimChain {
@@ -164,6 +190,21 @@ impl SimChain {
         at.map(|h| (self.height - h + 1) as u32).unwrap_or(0)
     }
 
+    /// Drop every unconfirmed transaction, freeing what it spent.
+    pub fn drop_mempool(&mut self) {
+        let gone: Vec<Transaction> = self.txs.iter().filter(|(_, at)| at.is_none()).map(|(t, _)| t.clone()).collect();
+        self.txs.retain(|(_, at)| at.is_some());
+        for tx in gone {
+            let id = tx.compute_txid();
+            self.outputs.retain(|p, _| p.txid != id);
+            for i in &tx.input {
+                if let Some(o) = self.outputs.get_mut(&i.previous_output) {
+                    o.2 = false;
+                }
+            }
+        }
+    }
+
     /// What an address has received, confirmed.
     pub fn received(&self, spk: &ScriptBuf) -> u64 {
         self.outputs
@@ -183,16 +224,33 @@ impl L1 for SimChain {
         Ok(self.txs.iter().flat_map(|(tx, at)| deposits_in(tx, pool, self.confirmations(*at))).collect())
     }
 
-    fn unspent_deep(&self, spk: &ScriptBuf, confirmations: u32) -> Result<Vec<(OutPoint, TxOut)>, String> {
+    fn utxos(&self, spk: &ScriptBuf) -> Result<Vec<(OutPoint, TxOut, u32)>, String> {
         Ok(self
             .outputs
             .iter()
-            .filter(|(_, (o, at, spent))| &o.script_pubkey == spk && at.is_some() && self.confirmations(*at) >= confirmations.max(1) && !spent)
-            .map(|(p, (o, _, _))| (*p, o.clone()))
+            .filter(|(_, (o, at, spent))| &o.script_pubkey == spk && at.is_some() && !spent)
+            .map(|(p, (o, at, _))| (*p, o.clone(), self.confirmations(*at)))
             .collect())
     }
 
+    fn status(&self, txid: &Txid) -> Result<TxStatus, String> {
+        Ok(match self.txs.iter().find(|(t, _)| t.compute_txid() == *txid) {
+            Some((_, Some(h))) => TxStatus::Confirmed((self.height - h + 1) as u32),
+            Some((_, None)) => TxStatus::Mempool,
+            None => TxStatus::Gone,
+        })
+    }
+
+    fn fee_rate(&self) -> Result<Option<u64>, String> {
+        Ok(self.fee_rate)
+    }
+
     fn broadcast(&mut self, tx: Transaction) -> Result<Txid, String> {
+        // Sending what's already known is a no-op, as on bitcoind.
+        let id = tx.compute_txid();
+        if self.txs.iter().any(|(t, _)| t.compute_txid() == id) {
+            return Ok(id);
+        }
         let (prevouts, heights): (Vec<TxOut>, Vec<u64>) = tx
             .input
             .iter()
@@ -259,5 +317,10 @@ impl Faucet for SimChain {
 
     fn received(&self, spk: &ScriptBuf) -> Result<u64, String> {
         Ok(SimChain::received(self, spk))
+    }
+
+    fn drop_mempool(&mut self) -> Result<bool, String> {
+        SimChain::drop_mempool(self);
+        Ok(true)
     }
 }

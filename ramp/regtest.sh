@@ -28,4 +28,5 @@ if [ -z "${PAVE_BITCOIND_URL:-}" ]; then
     export PAVE_BITCOIND_URL="http://127.0.0.1:$port" PAVE_BITCOIND_AUTH="pave:pave"
 fi
 
-CARGO_INCREMENTAL=0 cargo test -p pave-ramp --test bitcoind -- --ignored "$@"
+# One test at a time: they share the node, its faucet and its blocks.
+CARGO_INCREMENTAL=0 cargo test -p pave-ramp --test bitcoind -- --ignored --test-threads=1 "$@"
