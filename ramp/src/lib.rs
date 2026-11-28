@@ -22,9 +22,12 @@
 //!   through its recovery leaf, once its outputs are past the timelock.
 //! - [`auto`]: the ramp and its co-signers running on their own, a round
 //!   per block.
+//! - [`card`]: a ramp over card payments through a payment service
+//!   provider, where chargebacks follow the money to whoever holds it.
 
 pub mod auto;
 pub mod bitcoind;
+pub mod card;
 pub mod chain;
 pub mod pool;
 
@@ -239,14 +242,14 @@ fn random_key() -> Keypair {
 /// The keystore for state at `path`: `<path>.vault`, the whole name kept,
 /// so it can't be the same file as a wallet's beside it (a wallet at
 /// `ramp` keeps `ramp.vault`; this at `ramp.state` keeps `ramp.state.vault`).
-fn keystore(path: &Path) -> Result<SoftwareKeystore, String> {
+pub(crate) fn keystore(path: &Path) -> Result<SoftwareKeystore, String> {
     let mut p = path.as_os_str().to_owned();
     p.push(".state");
     SoftwareKeystore::for_state(Path::new(&p))
 }
 
 /// Seal `bytes` under `vault` and write them to `path`, as a wallet does.
-fn write_sealed(vault: &mut dyn Keystore, path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_sealed(vault: &mut dyn Keystore, path: &Path, bytes: &[u8]) -> Result<(), String> {
     let sealed = vault.seal(bytes)?;
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, sealed).map_err(|e| e.to_string())?;
@@ -254,7 +257,7 @@ fn write_sealed(vault: &mut dyn Keystore, path: &Path, bytes: &[u8]) -> Result<(
     vault.commit()
 }
 
-fn read_sealed(vault: &dyn Keystore, path: &Path) -> Result<Vec<u8>, String> {
+pub(crate) fn read_sealed(vault: &dyn Keystore, path: &Path) -> Result<Vec<u8>, String> {
     vault.open(&std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?)
 }
 

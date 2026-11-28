@@ -21,7 +21,7 @@ use pave_ramp::pool::{deposit_data, Pool, RECOVERY};
 use pave_ramp::auto::{AutoCosigner, Event, Signer};
 use pave_ramp::{anchor_hash, Cosigner, Item, Ramp, Review, Sweep, Terms};
 
-fn join(town: &mut Node, name: &str, dir: &std::path::Path, credits: &[u64]) -> Node {
+pub fn join(town: &mut Node, name: &str, dir: &std::path::Path, credits: &[u64]) -> Node {
     let (pending, req) = PendingJoin::generate();
     let e = town.enroll(&req, "hardware", credits).unwrap();
     let mut n = Node::finish_enrollment(pending, &e, name, &dir.join(name)).unwrap();
@@ -34,7 +34,7 @@ fn join(town: &mut Node, name: &str, dir: &std::path::Path, credits: &[u64]) -> 
     n
 }
 
-fn meet(a: &mut Node, b: &mut Node) {
+pub fn meet(a: &mut Node, b: &mut Node) {
     let (ba, bb) = (a.bundle_for(&b.have()), b.bundle_for(&a.have()));
     b.absorb_bundle(&ba);
     a.absorb_bundle(&bb);
@@ -46,7 +46,7 @@ fn meet(a: &mut Node, b: &mut Node) {
 }
 
 /// The payer's side of a payment, up to the signed record.
-fn pay_record(payer: &mut Node, payee: &mut Node, inv: &Invoice) -> pave_kernel::Record {
+pub fn pay_record(payer: &mut Node, payee: &mut Node, inv: &Invoice) -> pave_kernel::Record {
     payer.check_invoice(inv).unwrap();
     let offer = payer.offer(inv).unwrap();
     let lacks: Vec<Prefix> = payee.lacks(&offer);
@@ -62,17 +62,17 @@ fn pay_record(payer: &mut Node, payee: &mut Node, inv: &Invoice) -> pave_kernel:
     payer.pay_invoice(inv, offer.state).unwrap()
 }
 
-fn pay(payer: &mut Node, payee: &mut Node, inv: &Invoice) {
+pub fn pay(payer: &mut Node, payee: &mut Node, inv: &Invoice) {
     let rec = pay_record(payer, payee, inv);
     let ack = payee.take_payment(&rec).unwrap();
     payer.confirm(&rec, &ack).unwrap();
 }
 
-fn held(n: &Node, schema: &Hash) -> u64 {
+pub fn held(n: &Node, schema: &Hash) -> u64 {
     n.my_coins_in(schema).iter().map(|c| c.amount).sum()
 }
 
-fn address() -> (Address, bitcoin::ScriptBuf) {
+pub fn address() -> (Address, bitcoin::ScriptBuf) {
     let secp = Secp256k1::new();
     let k = Keypair::new(&secp, &mut bitcoin::secp256k1::rand::thread_rng());
     let a = Address::p2tr(&secp, k.x_only_public_key().0, None, KnownHrp::Regtest);

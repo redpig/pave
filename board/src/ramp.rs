@@ -315,6 +315,44 @@ impl Node {
         }
     }
 
+    /// How much of `state`'s value came from `sources`, and its value:
+    /// each source state is claimed for up to the amount given, and the
+    /// claim follows value forward. A transfer carries it whole, a split
+    /// shares it among the parts pro rata (any remainder to the first,
+    /// within its value), and a merge adds up its inputs'. A coin that
+    /// mixes 30 of a disputed payment with 970 of other takings is exposed
+    /// for 30, not 1,000. `(0, 0)` for a state this view doesn't know.
+    pub fn traced(&self, state: &Hash, sources: &BTreeMap<Hash, u64>) -> (u64, u64) {
+        let mut memo = BTreeMap::new();
+        self.trace(state, sources, &mut memo)
+    }
+
+    fn trace(&self, state: &Hash, sources: &BTreeMap<Hash, u64>, memo: &mut BTreeMap<Hash, (u64, u64)>) -> (u64, u64) {
+        if let Some(v) = memo.get(state) {
+            return *v;
+        }
+        let (tainted, value) = match self.view.creator(state) {
+            None => (0, 0),
+            Some(rec) => match &rec.op {
+                Op::Transfer { state: from, .. } => self.trace(from, sources, memo),
+                Op::Split { state: from, parts, .. } => {
+                    let (t, v) = self.trace(from, sources, memo);
+                    let shares: Vec<u64> = parts.iter().map(|(a, _)| if v == 0 { 0 } else { (t as u128 * *a as u128 / v as u128) as u64 }).collect();
+                    let rest = t.saturating_sub(shares.iter().sum());
+                    let i = (0..parts.len()).find(|&i| rec.output(i as u32) == *state).unwrap_or(0);
+                    let mine = if i == 0 { (shares[0] + rest).min(parts[0].0) } else { shares[i] };
+                    (mine, parts[i].0)
+                }
+                Op::Merge { states, .. } => states.iter().map(|s| self.trace(s, sources, memo)).fold((0, 0), |(a, b), (c, d)| (a + c, b + d)),
+                Op::Mint { amount, .. } if rec.output(0) == *state => (0, *amount),
+                _ => (0, 0),
+            },
+        };
+        let tainted = sources.get(state).map_or(tainted, |c| (tainted + c).min(value));
+        memo.insert(*state, (tainted, value));
+        (tainted, value)
+    }
+
     pub fn ramp_ledger(&self, schema: &Hash) -> Ledger {
         let t = self.view.totals(schema);
         Ledger {
@@ -334,24 +372,32 @@ impl Node {
     /// schema, which only the ramp can make. The ramp reads which deposits
     /// it has credited from here, so a restart can't credit one again.
     pub fn ramp_credits(&self, schema: &Hash) -> BTreeMap<Hash, u32> {
-        self
-            .view
-            .records()
-            .iter()
-            .filter_map(|r| match &r.op {
-                Op::Split { state, receipt, .. }
-                    if self.view.creator(state).and_then(|m| match &m.op {
-                        Op::Mint { budget, .. } => self.budget_schema(budget),
-                        _ => None,
-                    }) == Some(*schema) =>
-                {
-                    Some(*receipt)
-                }
-                _ => None,
+        self.credit_splits(schema)
+            .map(|r| match &r.op {
+                Op::Split { receipt, .. } => *receipt,
+                _ => unreachable!(),
             })
             .fold(BTreeMap::new(), |mut m, r| {
                 *m.entry(r).or_default() += 1;
                 m
             })
+    }
+
+    /// The depositor's coin a deposit with this receipt credited, if this
+    /// view has the credit.
+    pub fn ramp_credit(&self, schema: &Hash, receipt: &Hash) -> Option<Hash> {
+        self.credit_splits(schema).find(|r| matches!(&r.op, Op::Split { receipt: x, .. } if x == receipt)).map(|r| r.output(0))
+    }
+
+    /// Every credit of a ramp's: a split straight off a mint of its
+    /// schema, which only the ramp can make.
+    fn credit_splits<'a>(&'a self, schema: &'a Hash) -> impl Iterator<Item = &'a Record> + 'a {
+        self.view.records().iter().filter(move |r| match &r.op {
+            Op::Split { state, .. } => self.view.creator(state).and_then(|m| match &m.op {
+                Op::Mint { budget, .. } => self.budget_schema(budget),
+                _ => None,
+            }) == Some(*schema),
+            _ => false,
+        })
     }
 }
