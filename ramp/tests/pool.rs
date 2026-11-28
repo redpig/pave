@@ -43,7 +43,7 @@ fn setup() -> Setup {
     chain.pay(pool.script_pubkey(), 40_000, None);
     chain.pay(pool.script_pubkey(), 60_000, None);
     chain.mine(1);
-    let utxos = chain.unspent(&pool.script_pubkey());
+    let utxos = chain.unspent(&pool.script_pubkey()).unwrap();
     let tx = Transaction {
         version: Version::TWO,
         lock_time: LockTime::ZERO,
@@ -243,11 +243,11 @@ fn the_chain_refuses() {
     let k = keys(1).remove(0);
     s.chain.pay(key_spk(&k), 5_000, None);
     assert!(
-        s.chain.unspent(&key_spk(&k)).is_empty(),
+        s.chain.unspent(&key_spk(&k)).unwrap().is_empty(),
         "in the mempool: not unspent yet"
     );
     s.chain.mine(1);
-    let (op, prev) = s.chain.unspent(&key_spk(&k)).remove(0);
+    let (op, prev) = s.chain.unspent(&key_spk(&k)).unwrap().remove(0);
     let spend = Transaction {
         version: Version::TWO,
         lock_time: LockTime::ZERO,
@@ -300,7 +300,7 @@ fn the_chain_refuses() {
     ));
     s.chain.pay(wsh.clone(), 1_000, None);
     s.chain.mine(1);
-    let (op, _) = s.chain.unspent(&wsh).remove(0);
+    let (op, _) = s.chain.unspent(&wsh).unwrap().remove(0);
     let tx = Transaction {
         version: Version::TWO,
         lock_time: LockTime::ZERO,
@@ -328,16 +328,16 @@ fn deposits_and_anchors() {
         .pay(spk.clone(), 3_000, Some(&deposit_data(&c)[..35]));
     s.chain
         .pay(key_spk(&s.ramp), 4_000, Some(&deposit_data(&c)));
-    let d = s.chain.deposits(&spk);
+    let d = s.chain.deposits(&spk).unwrap();
     assert_eq!(d.len(), 1);
     assert_eq!(
         (d[0].sats, d[0].commitment, d[0].confirmations),
         (1_000, c, 0)
     );
     s.chain.mine(3);
-    assert_eq!(s.chain.deposits(&spk)[0].confirmations, 3);
-    assert_eq!(s.chain.height(), 4);
-    assert_eq!(s.chain.balance(&spk), 100_000 + 1_000 + 2_000 + 3_000);
+    assert_eq!(s.chain.deposits(&spk).unwrap()[0].confirmations, 3);
+    assert_eq!(s.chain.height().unwrap(), 4);
+    assert_eq!(s.chain.balance(&spk).unwrap(), 100_000 + 1_000 + 2_000 + 3_000);
 
     // Anchors count once confirmed, and only with the anchor prefix and length.
     s.chain.pay(key_spk(&s.ramp), 1, Some(&anchor_data(9, &c)));
@@ -347,9 +347,9 @@ fn deposits_and_anchors() {
         1,
         Some(&[anchor_data(9, &c), vec![0]].concat()),
     );
-    assert!(s.chain.anchors().is_empty());
+    assert!(s.chain.anchors().unwrap().is_empty());
     s.chain.mine(1);
-    assert_eq!(s.chain.anchors(), vec![(9, c)]);
+    assert_eq!(s.chain.anchors().unwrap(), vec![(9, c)]);
 
     assert_eq!(
         op_return_data(&op_return(b"hello")),

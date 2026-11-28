@@ -347,7 +347,7 @@ Specified as a holder-created capability (spec C9), not yet built
 | RP8 | The ramp issues more than its pool holds | Its budget caps the credit; the ledger (minted less retired) is public in the records, the pool's balance on the chain, and each epoch's anchor commits to the ledger and the town's tick head | A ruling against the ramp; its credit is its own schema, so the town's cash is unaffected | Anchors | Built (detection) |
 | RP9 | Dust or uneconomic withdrawals | A withdrawal must leave at least 330 sats after the fee and the miners' share | n/a | n/a | Built (mutation `dust floor`) |
 | RP10 | The ramp and enough co-signers collude | The co-signers are elected and accountable; the threshold is public | Members stop accepting the ramp's credit | Same | Gap: BitVM or a fraud proof on chain |
-| RP11 | The pool's script check here differs from Bitcoin's | — | — | — | Gap: spends are checked by our own reading of the leaf (`Pool::verify_spend`), not Bitcoin's interpreter; a regtest bitcoind behind the same `L1` trait would settle it |
+| RP11 | The pool's script check here differs from Bitcoin's | The end-to-end test also runs on a bitcoind (`ramp/regtest.sh`), where Bitcoin's interpreter checks every spend | — | — | Built: passes on Bitcoin Core v32.1 regtest, which accepts the co-signed payouts and anchors and rejects a payout with too few co-signers or altered after signing; the recovery leaf hasn't been spent on it |
 
 ---
 

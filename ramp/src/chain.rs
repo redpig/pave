@@ -1,13 +1,12 @@
-//! A chain with regtest's rules, in memory: blocks, confirmations and
-//! unspent outputs. Outside wallets pay into it; the ramp and its
-//! co-signers spend the pool from it. Spends of the pool are checked by
-//! [`Pool::verify_spend`], key-path spends by their signature. It stands in
-//! for a bitcoind on regtest behind the same [`L1`] trait, which an RPC
-//! client can implement.
+//! What a ramp needs of a chain ([`L1`]), what a test needs besides
+//! ([`Faucet`]), and a chain with regtest's rules in memory ([`SimChain`]):
+//! blocks, confirmations and unspent outputs. Outside wallets pay into it;
+//! the ramp and its co-signers spend the pool from it. Spends of the pool
+//! are checked by [`Pool::verify_spend`], key-path spends by their
+//! signature. A bitcoind on regtest implements the same traits
+//! ([`crate::bitcoind`]).
 
-use crate::pool::{
-    op_return, op_return_data, verify_key_spend, Pool, ANCHOR_PREFIX, DEPOSIT_PREFIX,
-};
+use crate::pool::{op_return, op_return_data, verify_key_spend, Pool, ANCHOR_PREFIX, DEPOSIT_PREFIX};
 use bitcoin::absolute::LockTime;
 use bitcoin::transaction::Version;
 use bitcoin::{Amount, OutPoint, ScriptBuf, Transaction, TxOut, Txid};
@@ -24,20 +23,62 @@ pub struct ChainDeposit {
 
 /// What a ramp needs of a chain, as Briolette's `L1Client` has it.
 pub trait L1 {
-    fn height(&self) -> u64;
+    fn height(&self) -> Result<u64, String>;
     /// Deposits to `pool` carrying a pave commitment.
-    fn deposits(&self, pool: &ScriptBuf) -> Vec<ChainDeposit>;
-    /// Unspent outputs to `spk`, with their values.
-    fn unspent(&self, spk: &ScriptBuf) -> Vec<(OutPoint, TxOut)>;
-    fn balance(&self, spk: &ScriptBuf) -> u64 {
-        self.unspent(spk)
-            .iter()
-            .map(|(_, o)| o.value.to_sat())
-            .sum()
+    fn deposits(&self, pool: &ScriptBuf) -> Result<Vec<ChainDeposit>, String>;
+    /// Confirmed unspent outputs to `spk`, with their values.
+    fn unspent(&self, spk: &ScriptBuf) -> Result<Vec<(OutPoint, TxOut)>, String>;
+    fn balance(&self, spk: &ScriptBuf) -> Result<u64, String> {
+        Ok(self.unspent(spk)?.iter().map(|(_, o)| o.value.to_sat()).sum())
     }
     fn broadcast(&mut self, tx: Transaction) -> Result<Txid, String>;
-    /// Every epoch anchor on the chain: (epoch, hash).
-    fn anchors(&self) -> Vec<(u64, [u8; 32])>;
+    /// Confirmed epoch anchors: (epoch, hash). A chain that only follows
+    /// some addresses, as bitcoind's wallet does, shows those it pays from.
+    fn anchors(&self) -> Result<Vec<(u64, [u8; 32])>, String>;
+}
+
+/// What a test drives a chain with, besides: an outside wallet's payments,
+/// mining, and which addresses to follow.
+pub trait Faucet: L1 {
+    /// Follow the pool; on [`SimChain`], also check its spends.
+    fn watch(&mut self, pool: &Pool) -> Result<(), String>;
+    /// Follow an address.
+    fn watch_spk(&mut self, spk: &ScriptBuf) -> Result<(), String>;
+    /// Pay `sats` to `to`, with `data` in an `OP_RETURN` if given.
+    fn pay(&mut self, to: ScriptBuf, sats: u64, data: Option<&[u8]>) -> Result<Txid, String>;
+    fn mine(&mut self, n: u64) -> Result<(), String>;
+    /// What a followed address has received, confirmed.
+    fn received(&self, spk: &ScriptBuf) -> Result<u64, String>;
+}
+
+/// The deposit commitment a transaction carries, if any.
+pub fn deposit_in(tx: &Transaction) -> Option<[u8; 32]> {
+    tx.output
+        .iter()
+        .filter_map(|o| op_return_data(&o.script_pubkey))
+        .find_map(|d| (d.len() == 36 && d.starts_with(DEPOSIT_PREFIX)).then(|| <[u8; 32]>::try_from(&d[4..]).unwrap()))
+}
+
+/// The deposits to `pool` in a transaction with `confirmations`.
+pub fn deposits_in(tx: &Transaction, pool: &ScriptBuf, confirmations: u32) -> Vec<ChainDeposit> {
+    let Some(commitment) = deposit_in(tx) else { return vec![] };
+    let txid = tx.compute_txid();
+    tx.output
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| &o.script_pubkey == pool)
+        .map(|(i, o)| ChainDeposit { outpoint: OutPoint { txid, vout: i as u32 }, sats: o.value.to_sat(), commitment, confirmations })
+        .collect()
+}
+
+/// The epoch anchors a transaction carries.
+pub fn anchors_in(tx: &Transaction) -> Vec<(u64, [u8; 32])> {
+    tx.output
+        .iter()
+        .filter_map(|o| op_return_data(&o.script_pubkey))
+        .filter(|d| d.len() == 44 && d.starts_with(ANCHOR_PREFIX))
+        .map(|d| (u64::from_be_bytes(d[4..12].try_into().unwrap()), d[12..].try_into().unwrap()))
+        .collect()
 }
 
 #[derive(Default)]
@@ -128,51 +169,21 @@ impl SimChain {
 }
 
 impl L1 for SimChain {
-    fn height(&self) -> u64 {
-        self.height
+    fn height(&self) -> Result<u64, String> {
+        Ok(self.height)
     }
 
-    fn deposits(&self, pool: &ScriptBuf) -> Vec<ChainDeposit> {
-        let mut out = vec![];
-        for (tx, at) in &self.txs {
-            let id = tx.compute_txid();
-            let commitment = tx
-                .output
-                .iter()
-                .filter_map(|o| op_return_data(&o.script_pubkey))
-                .find_map(|d| {
-                    (d.len() == 36 && d.starts_with(DEPOSIT_PREFIX))
-                        .then(|| <[u8; 32]>::try_from(&d[4..]).unwrap())
-                });
-            let Some(commitment) = commitment else {
-                continue;
-            };
-            for (i, o) in tx
-                .output
-                .iter()
-                .enumerate()
-                .filter(|(_, o)| &o.script_pubkey == pool)
-            {
-                out.push(ChainDeposit {
-                    outpoint: OutPoint {
-                        txid: id,
-                        vout: i as u32,
-                    },
-                    sats: o.value.to_sat(),
-                    commitment,
-                    confirmations: self.confirmations(*at),
-                });
-            }
-        }
-        out
+    fn deposits(&self, pool: &ScriptBuf) -> Result<Vec<ChainDeposit>, String> {
+        Ok(self.txs.iter().flat_map(|(tx, at)| deposits_in(tx, pool, self.confirmations(*at))).collect())
     }
 
-    fn unspent(&self, spk: &ScriptBuf) -> Vec<(OutPoint, TxOut)> {
-        self.outputs
+    fn unspent(&self, spk: &ScriptBuf) -> Result<Vec<(OutPoint, TxOut)>, String> {
+        Ok(self
+            .outputs
             .iter()
             .filter(|(_, (o, at, spent))| &o.script_pubkey == spk && at.is_some() && !spent)
             .map(|(p, (o, _, _))| (*p, o.clone()))
-            .collect()
+            .collect())
     }
 
     fn broadcast(&mut self, tx: Transaction) -> Result<Txid, String> {
@@ -186,19 +197,12 @@ impl L1 for SimChain {
             })
             .collect::<Result<_, _>>()?;
         for (i, p) in prevouts.iter().enumerate() {
-            match self
-                .pools
-                .iter()
-                .find(|pool| pool.script_pubkey() == p.script_pubkey)
-            {
+            match self.pools.iter().find(|pool| pool.script_pubkey() == p.script_pubkey) {
                 Some(pool) => pool.verify_spend(&tx, &prevouts, i)?,
                 None => verify_key_spend(&tx, &prevouts, i)?,
             }
         }
-        let (inn, out): (u64, u64) = (
-            prevouts.iter().map(|o| o.value.to_sat()).sum(),
-            tx.output.iter().map(|o| o.value.to_sat()).sum(),
-        );
+        let (inn, out): (u64, u64) = (prevouts.iter().map(|o| o.value.to_sat()).sum(), tx.output.iter().map(|o| o.value.to_sat()).sum());
         if out > inn {
             return Err("outputs exceed inputs".into());
         }
@@ -208,22 +212,31 @@ impl L1 for SimChain {
         Ok(self.add(tx, None))
     }
 
-    fn anchors(&self) -> Vec<(u64, [u8; 32])> {
-        self.txs
-            .iter()
-            .filter(|(_, at)| at.is_some())
-            .flat_map(|(tx, _)| {
-                tx.output
-                    .iter()
-                    .filter_map(|o| op_return_data(&o.script_pubkey))
-            })
-            .filter(|d| d.len() == 44 && d.starts_with(ANCHOR_PREFIX))
-            .map(|d| {
-                (
-                    u64::from_be_bytes(d[4..12].try_into().unwrap()),
-                    d[12..].try_into().unwrap(),
-                )
-            })
-            .collect()
+    fn anchors(&self) -> Result<Vec<(u64, [u8; 32])>, String> {
+        Ok(self.txs.iter().filter(|(_, at)| at.is_some()).flat_map(|(tx, _)| anchors_in(tx)).collect())
+    }
+}
+
+impl Faucet for SimChain {
+    fn watch(&mut self, pool: &Pool) -> Result<(), String> {
+        SimChain::watch(self, pool);
+        Ok(())
+    }
+
+    fn watch_spk(&mut self, _: &ScriptBuf) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn pay(&mut self, to: ScriptBuf, sats: u64, data: Option<&[u8]>) -> Result<Txid, String> {
+        Ok(SimChain::pay(self, to, sats, data))
+    }
+
+    fn mine(&mut self, n: u64) -> Result<(), String> {
+        SimChain::mine(self, n);
+        Ok(())
+    }
+
+    fn received(&self, spk: &ScriptBuf) -> Result<u64, String> {
+        Ok(SimChain::received(self, spk))
     }
 }

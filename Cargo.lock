@@ -1195,6 +1195,7 @@ dependencies = [
  "pave-kernel",
  "pave-protocol",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

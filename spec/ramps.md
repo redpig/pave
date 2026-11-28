@@ -70,6 +70,7 @@ Exchanging between a ramp's credit and the town's own is a swap at a posted rate
   - **Invoices name their credit.** A town with a ramp has two credits, and a wallet refuses a payment in the wrong one.
   - **The pool** ([`ramp/src/pool.rs`](../ramp/src/pool.rs)): a Taproot output with an unspendable key path and two leaves. One needs the ramp and `k` of `n` co-signers; the other needs the co-signers alone after 4,320 blocks. It also has the sighashes and witnesses for spending it, and the `OP_RETURN` formats: `PAV\x02` plus a 32-byte commitment for deposits, and `PAV\x01`, epoch and hash for anchors.
   - **The chain** ([`ramp/src/chain.rs`](../ramp/src/chain.rs)): an `L1` trait in the shape of Briolette's `L1Client`, and a chain with regtest's rules in memory behind it. It tracks confirmations and unspent outputs, and refuses an unconfirmed or spent input, more out than in, a pool spend that doesn't verify, or a key spend without its key.
+  - **bitcoind** ([`ramp/src/bitcoind.rs`](../ramp/src/bitcoind.rs)): the same traits over bitcoind's JSON-RPC. A watch-only wallet follows the pool and the ramp's fee output, and a faucet wallet pays deposits and mines. The end-to-end test runs on both chains. [`ramp/regtest.sh`](../ramp/regtest.sh) starts a throwaway regtest node and runs it, and it passes on Bitcoin Core v32.1: Bitcoin's own interpreter accepts the pool's co-signed spends and the anchors, and rejects a payout with too few co-signers or altered after signing.
   - **The roles** ([`ramp/src/lib.rs`](../ramp/src/lib.rs)):
     - `Ramp` scans for and credits deposits, invoices and takes withdrawals, builds and broadcasts payouts, and anchors epochs, paying for them from its own fee output.
     - `Cosigner` reviews a payout against its own view before signing it. It checks:
@@ -81,7 +82,7 @@ Exchanging between a ramp's credit and the town's own is a swap at a posted rate
   - **Tests**: [`ramp/tests/ramp.rs`](../ramp/tests/ramp.rs) runs sats in, credit around, and sats out end to end, then the audit, the anchor and each refusal; [`ramp/tests/pool.rs`](../ramp/tests/pool.rs) covers the spending rules. Each check has a mutation that the tests catch.
 
 Not yet built:
-- **bitcoind on regtest.** The pool's spends are checked by our own reading of the leaf, not by Bitcoin's interpreter. An RPC client behind `L1` would check them against the interpreter and a real mempool.
+- **Signet, testnet or mainnet.** The bitcoind client drives regtest only. Reading a chain it doesn't mine needs only `L1`, but the addresses are regtest's throughout.
 - **Reorgs.**
 - **The recovery leaf's spend.**
 - **Fee estimation.** The miners' share is a fixed 500 sats.

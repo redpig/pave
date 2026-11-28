@@ -7,12 +7,14 @@
 //!   `OP_RETURN` formats.
 //! - [`chain`]: the [`chain::L1`] a ramp needs, and a chain with regtest's
 //!   rules in memory that implements it.
+//! - [`bitcoind`]: the same over a bitcoind's JSON-RPC, on regtest.
 //! - [`Ramp`]: the ramp's side, over a pave wallet (`pave_board::ramp`).
 //! - [`Cosigner`]: an auditor's side. It signs a payout only after the
 //!   challenge period, for a withdrawal whose payment commits to that
 //!   address and amount, in the ramp's credit, with no double spend of the
 //!   coin in its view.
 
+pub mod bitcoind;
 pub mod chain;
 pub mod pool;
 
@@ -153,7 +155,7 @@ impl Ramp {
     /// Credit every confirmed deposit with a claim, once each.
     pub fn scan(&mut self, node: &mut Node, chain: &impl L1) -> Result<Vec<Record>, String> {
         let mut out = vec![];
-        for d in chain.deposits(&self.pool.script_pubkey()) {
+        for d in chain.deposits(&self.pool.script_pubkey())? {
             if self.credited.contains(&d.outpoint) || d.confirmations < self.info.min_conf {
                 continue;
             }
@@ -227,7 +229,7 @@ impl Ramp {
         let send = w.amount - self.info.fee(w.amount) - self.tx_fee;
         let need = send + self.tx_fee;
         let (mut input, mut prevouts, mut have) = (vec![], vec![], 0u64);
-        for (op, o) in chain.unspent(&self.pool.script_pubkey()) {
+        for (op, o) in chain.unspent(&self.pool.script_pubkey())? {
             if have >= need {
                 break;
             }
@@ -318,7 +320,7 @@ impl Ramp {
     ) -> Result<Txid, String> {
         let spk = self.fee_spk();
         let (op, o) = chain
-            .unspent(&spk)
+            .unspent(&spk)?
             .into_iter()
             .next()
             .ok_or("no sats for anchors: fund the fee address")?;
