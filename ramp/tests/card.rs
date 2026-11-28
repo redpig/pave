@@ -944,6 +944,7 @@ fn a_deep_coin_is_swapped() {
     round(&mut ramp, &mut rampn, &mut psp, &mut town);
     // His wallet swaps the 700 left: the ramp takes any coin, however deep.
     let e = rampn.epoch();
+    let outstanding = rampn.ramp_ledger(&schema).outstanding();
     let swap = ramp.swap_invoice(&mut rampn, 700).unwrap();
     let rec = pay_record(&mut vic, &mut rampn, &swap);
     let to = vic.receive().unwrap();
@@ -951,6 +952,8 @@ fn a_deep_coin_is_swapped() {
     vic.confirm(&rec, &ack).unwrap();
     let _ = e;
     assert!(ramp.reversals.iter().any(|r| r.source == new.output(0) && r.left == 700), "the claim moves to the new coin");
+    assert_eq!(ramp.reversals.iter().map(|r| r.left).sum::<u64>(), 1_000, "moved, not doubled");
+    assert_eq!(rampn.ramp_ledger(&schema).outstanding(), outstanding, "the old coin retired as the new one is issued");
     meet(&mut vic, &mut rampn);
     assert_eq!(common::held(&vic, &schema), 700);
     // The new coin passes on.
