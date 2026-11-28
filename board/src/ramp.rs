@@ -275,6 +275,26 @@ impl Node {
         Ok((inv, nonce))
     }
 
+    /// Ramp: reissue `amount` of its credit to `to`, for a coin taken in a
+    /// swap: minted to a fresh key of its own, then transferred with a
+    /// receipt naming the coin it replaces. Not a credit: it isn't a split
+    /// off a mint, so no audit counts it as one.
+    pub fn reissue_ramp_credit(&mut self, info: &RampInfo, amount: u64, to: Credential, replaces: &Hash) -> Result<Record, String> {
+        let budget = self
+            .view
+            .unspent()
+            .find(|c| c.kind == pave_kernel::Kind::MintBudget && c.schema == info.schema && c.amount >= amount && self.mine.contains(&c.holder))
+            .cloned()
+            .ok_or("the ramp's budget can't cover this")?;
+        let me = self.fresh()?;
+        let mint = self.signed(&budget.holder, Op::Mint { budget: budget.state, amount, to: me.clone(), change_to: budget.holder.clone() })?;
+        apply_ok(&mut self.view, &mint)?;
+        let give = self.signed(&me, Op::Transfer { state: mint.output(0), to, receipt: hash_of("pave/ramp/swap/v1", replaces) })?;
+        apply_ok(&mut self.view, &give)?;
+        self.save()?;
+        Ok(give)
+    }
+
     /// Ramp: retire a coin of its credit once its value has been paid out.
     pub fn retire_paid(&mut self, info: &RampInfo, state: &Hash) -> Result<Record, String> {
         let c = self.view.coin(state).cloned().ok_or("no such coin")?;

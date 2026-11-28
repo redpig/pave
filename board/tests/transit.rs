@@ -93,6 +93,14 @@ fn a_three_day_pass() {
     let early = ben.ride(&now(&ben, &serial), &terms, &r9, "bus 9", t0 - HOUR).unwrap();
     assert!(bus9.check_ride(&info, &early, &books.revoked, "bus 9", t0 - HOUR).unwrap_err().contains("isn't valid now"));
 
+    // A split that hands the pass to the reader isn't a ride.
+    let pass = now(&ben, &serial);
+    let coin = ben.view.coin(&pass).unwrap().clone();
+    let me = ben.receive().unwrap();
+    let handover = pave_kernel::sign(ben.view.scheme(), &ben.key, &coin.holder, Op::Split { state: pass, parts: vec![(0, me), (1, r9.clone())], receipt: pave_board::transit::ride_receipt("bus 9", t0 + 4 * HOUR) });
+    let giving = Ride { record: handover, history: ben.view.records().to_vec(), terms: terms.clone() };
+    assert!(bus9.check_ride(&info, &giving, &books.revoked, "bus 9", t0 + 4 * HOUR).unwrap_err().contains("not a ride to this reader"));
+
     // A coin of town cash dressed up as a pass isn't one.
     let cash = ben.my_coins().into_iter().find(|c| c.amount == 1).unwrap();
     let me = ben.receive().unwrap();
@@ -100,10 +108,21 @@ fn a_three_day_pass() {
     ben.view.apply(&fake).unwrap();
     let forged = Ride { record: fake, history: ben.view.records().to_vec(), terms: terms.clone() };
     assert!(bus9.check_ride(&info, &forged, &books.revoked, "bus 9", t0 + 4 * HOUR).unwrap_err().contains("not one of the agency's passes"));
+    // Nor is one moved with a pass's receipt: it wasn't minted from the agency's budget.
+    let cash = ben.my_coins().into_iter().find(|c| c.amount == 1).unwrap();
+    let as_pass = ben.receive().unwrap();
+    let dressed = pave_kernel::sign(ben.view.scheme(), &ben.key, &cash.holder, Op::Transfer { state: cash.state, to: as_pass.clone(), receipt: pave_board::transit::pass_receipt(&terms) });
+    ben.view.apply(&dressed).unwrap();
+    let me = ben.receive().unwrap();
+    let fake = pave_kernel::sign(ben.view.scheme(), &ben.key, &as_pass, Op::Split { state: dressed.output(0), parts: vec![(1, me), (0, r9.clone())], receipt: pave_board::transit::ride_receipt("bus 9", t0 + 4 * HOUR) });
+    ben.view.apply(&fake).unwrap();
+    let forged = Ride { record: fake, history: ben.view.records().to_vec(), terms: terms.clone() };
+    assert!(bus9.check_ride(&info, &forged, &books.revoked, "bus 9", t0 + 4 * HOUR).unwrap_err().contains("not one of the agency's passes"));
 
     // His phone is copied. He rides bus 9; the copy rides bus 7, which
     // hasn't heard of that ride, so offline it takes it.
     let mut copy = Node::load(&dir.join("ben")).unwrap();
+    let mut copy2 = Node::load(&dir.join("ben")).unwrap();
     let r9b = bus9.receive().unwrap();
     let mine = ben.ride(&now(&ben, &serial), &terms, &r9b, "bus 9", t0 + 5 * HOUR).unwrap();
     bus9.check_ride(&info, &mine, &books.revoked, "bus 9", t0 + 5 * HOUR).unwrap();
@@ -115,6 +134,11 @@ fn a_three_day_pass() {
     let r9c = bus9.receive().unwrap();
     let again = copy.ride(&now(&copy, &serial), &terms, &r9c, "bus 9", t0 + 6 * HOUR).unwrap();
     assert_eq!(bus9.check_ride(&info, &again, &books.revoked, "bus 9", t0 + 6 * HOUR).unwrap_err(), "this pass was ridden already: a copy of it");
+    // A second copy rides bus 9 from the state Ben rode it from: its history
+    // is clean, but the ride itself spends that state again.
+    let r9e = bus9.receive().unwrap();
+    let twin = copy2.ride(&now(&copy2, &serial), &terms, &r9e, "bus 9", t0 + 6 * HOUR).unwrap();
+    assert_eq!(bus9.check_ride(&info, &twin, &books.revoked, "bus 9", t0 + 6 * HOUR).unwrap_err(), "this pass was ridden already: a copy of it");
 
     // At the depot the readers' records meet: the pass was ridden twice.
     meet(&mut agency, &mut bus7);

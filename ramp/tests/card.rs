@@ -901,3 +901,77 @@ fn overages(reserve_bps: u16) -> (u64, u64) {
     let _ = std::fs::remove_dir_all(&dir);
     (cafe_r, bar_r)
 }
+
+/// The payee's verdict on paying `inv` from the payer's first coin that covers it.
+fn verdict(payer: &mut Node, payee: &mut Node, inv: &pave_board::pay::Invoice) -> pave_board::pay::PayVerdict {
+    meet(payer, payee);
+    payer.check_invoice(inv).unwrap();
+    let offer = payer.offer(inv).unwrap();
+    let lacks = payee.lacks(&offer);
+    let p = payer.propose(&offer, &lacks, &pave_protocol::cheat_list(&payer.view)).unwrap();
+    payee.judge(&p)
+}
+
+#[test]
+fn a_deep_coin_is_swapped() {
+    // Vic's change gets a hop deeper with each payment, and after three the
+    // café can't take it. His wallet swaps it with the ramp for a fresh coin,
+    // and a chargeback's claim on it moves to the new coin.
+    let mut terms = CardTerms::new("Pine dollars", 1_000_000);
+    terms.reserve_bps = 0;
+    terms.coverage_bps = 0;
+    terms.refund_period = 0;
+    let (dir, mut town, mut rampn, mut cafe, mut ramp, mut psp, cafe_id) = small_town("swap", terms);
+    let schema = ramp.info.schema;
+    let mut vic = join(&mut town, "vic", &dir, &[]);
+    let (claim, c) = vic.deposit_claim(&schema).unwrap();
+    let cap = psp.top_up(1_000, c.0);
+    ramp.claim(c, claim).unwrap();
+    round(&mut ramp, &mut rampn, &mut psp, &mut town);
+    meet(&mut vic, &mut rampn);
+    for _ in 0..3 {
+        let inv = cafe.invoice_in(schema, 100, Hash([7; 32])).unwrap();
+        meet(&mut vic, &mut cafe);
+        common::pay(&mut vic, &mut cafe, &inv);
+    }
+    let inv = cafe.invoice_in(schema, 100, Hash([8; 32])).unwrap();
+    assert_eq!(verdict(&mut vic, &mut cafe, &inv), pave_board::pay::PayVerdict::Refuse("OverTransferLimit".into()), "too many hops from its mint");
+    // Vic disputes the top-up and wins, before he swaps: the claim is on
+    // what's left of it, in his wallet and the café's.
+    let cb = psp.charge_back(&cap, 1_000);
+    round(&mut ramp, &mut rampn, &mut psp, &mut town);
+    psp.decide(&cb, Decision::Lost);
+    round(&mut ramp, &mut rampn, &mut psp, &mut town);
+    // His wallet swaps the 700 left: the ramp takes any coin, however deep.
+    let e = rampn.epoch();
+    let swap = ramp.swap_invoice(&mut rampn, 700).unwrap();
+    let rec = pay_record(&mut vic, &mut rampn, &swap);
+    let to = vic.receive().unwrap();
+    let (ack, new) = ramp.swap(&mut rampn, &rec, to).unwrap();
+    vic.confirm(&rec, &ack).unwrap();
+    let _ = e;
+    assert!(ramp.reversals.iter().any(|r| r.source == new.output(0) && r.left == 700), "the claim moves to the new coin");
+    meet(&mut vic, &mut rampn);
+    assert_eq!(common::held(&vic, &schema), 700);
+    // The new coin passes on.
+    let inv = cafe.invoice_in(schema, 100, Hash([9; 32])).unwrap();
+    meet(&mut vic, &mut cafe);
+    common::pay(&mut vic, &mut cafe, &inv);
+    // And the café's cash-out of it is withheld: the chargeback followed it.
+    meet(&mut cafe, &mut rampn);
+    let ev = cash_out(&mut ramp, &mut rampn, &psp, &mut cafe, 100);
+    assert_eq!(charged(&ev, cafe_id).2, 99, "{ev:?}");
+    // Once expired, the ramp won't take it to swap: the credit is dead.
+    let hard = rampn.view.schema(&schema).unwrap().hard_expiry.unwrap();
+    for _ in 0..hard {
+        let mut all: Vec<&mut Node> = vec![&mut rampn, &mut vic];
+        next_epoch(&mut town, &mut all);
+    }
+    for n in [&mut rampn, &mut vic] {
+        refill(&mut town, n);
+    }
+    let left = common::held(&vic, &schema);
+    let swap = ramp.swap_invoice(&mut rampn, left).unwrap();
+    assert!(matches!(verdict(&mut vic, &mut rampn, &swap), pave_board::pay::PayVerdict::Refuse(e) if e.contains("CoinExpired")));
+    let _ = std::fs::remove_dir_all(&dir);
+}

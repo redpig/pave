@@ -200,7 +200,15 @@ impl Node {
         if !self.know.standing.get(&coin.holder).is_some_and(|st| st.covers(&cheats)) {
             return PayVerdict::NeedStanding(cheats);
         }
-        match check(&self.view, &self.know, &p.state, &coin.holder, &self.policy()) {
+        let policy = self.policy();
+        // The coin this payee would hold is a hop deeper than the one
+        // offered, and that's the one taking the payment checks: refuse now
+        // what it would refuse then, before the payer signs the coin away.
+        let limit = self.view.schema(&coin.schema).and_then(|s| s.offline_transfers);
+        if policy.honor_transfer_limit && limit.is_some_and(|l| coin.hops + 1 >= l) {
+            return PayVerdict::Refuse("OverTransferLimit".into());
+        }
+        match check(&self.view, &self.know, &p.state, &coin.holder, &policy) {
             Ok(()) => PayVerdict::Accept,
             Err(e) => PayVerdict::Refuse(format!("{e:?}")),
         }

@@ -473,6 +473,10 @@ struct SavedCard {
     pending: Vec<Resolution>,
     #[serde(default)]
     adopted: u32,
+    #[serde(default)]
+    swaps: Vec<(pave_kernel::Credential, u64)>,
+    #[serde(default)]
+    swapped: Vec<Hash>,
 }
 
 pub struct CardRamp {
@@ -498,6 +502,10 @@ pub struct CardRamp {
     pub pending: Vec<Resolution>,
     /// The number of the last resolution in force.
     pub adopted: u32,
+    /// Swap invoices waiting for their coin: to whom, and how much.
+    swaps: Vec<(pave_kernel::Credential, u64)>,
+    /// Coins taken in swaps, retired.
+    pub swapped: Vec<Hash>,
     path: PathBuf,
     vault: std::sync::Mutex<Box<dyn Keystore>>,
 }
@@ -511,7 +519,7 @@ impl CardRamp {
         ramp_node.set_retires(true)?;
         let schema = town.issue_ramp_budget(&terms.label, terms.budget, holder.clone())?;
         let info = RampInfo { label: terms.label.clone(), schema, key: holder, fee_bps: terms.fee_bps, treasury, chain: "card".into(), pool: "the ramp's merchant account".into(), min_conf: 0 };
-        let r = CardRamp { info, terms, claims: BTreeMap::new(), businesses: BTreeMap::new(), cashouts: vec![], cases: vec![], reversals: vec![], shares: vec![], transfers: BTreeSet::new(), cards: BTreeMap::new(), losses: vec![], last_refund: 0, board: None, pending: vec![], adopted: 0, path: path.into(), vault: std::sync::Mutex::new(Box::new(keystore(path)?)) };
+        let r = CardRamp { info, terms, claims: BTreeMap::new(), businesses: BTreeMap::new(), cashouts: vec![], cases: vec![], reversals: vec![], shares: vec![], transfers: BTreeSet::new(), cards: BTreeMap::new(), losses: vec![], last_refund: 0, board: None, pending: vec![], adopted: 0, swaps: vec![], swapped: vec![], path: path.into(), vault: std::sync::Mutex::new(Box::new(keystore(path)?)) };
         r.save()?;
         Ok(r)
     }
@@ -535,6 +543,8 @@ impl CardRamp {
             board: s.board,
             pending: s.pending,
             adopted: s.adopted,
+            swaps: s.swaps,
+            swapped: s.swapped,
             path: path.into(),
             vault: std::sync::Mutex::new(Box::new(vault)),
         })
@@ -557,6 +567,8 @@ impl CardRamp {
             board: self.board.clone(),
             pending: self.pending.clone(),
             adopted: self.adopted,
+            swaps: self.swaps.clone(),
+            swapped: self.swapped.clone(),
         };
         write_sealed(&mut **self.vault.lock().unwrap(), &self.path, &encode(&s))
     }
@@ -852,6 +864,46 @@ impl CardRamp {
         Ok((ack, ev))
     }
 
+    /// A holder asks to swap a coin of `amount`: an invoice to pay it to.
+    /// For a coin too many hops from its mint to pass on, as a wallet's
+    /// change gets after a few payments.
+    pub fn swap_invoice(&mut self, node: &mut Node, amount: u64) -> Result<Invoice, String> {
+        let inv = node.invoice_in(self.info.schema, amount, hash_of("pave/ramp/swap-invoice/v1", &amount))?;
+        self.swaps.push((inv.to.clone(), amount));
+        self.save()?;
+        Ok(inv)
+    }
+
+    /// Take a coin paid to a swap invoice: retire it and reissue its worth
+    /// to `to`, fresh. Any chargeback's claim on the old coin moves to the
+    /// new one, so a swap washes nothing off. Credit past its hard expiry is
+    /// refused when it's paid, like any expired coin: it's dead.
+    pub fn swap(&mut self, node: &mut Node, rec: &Record, to: pave_kernel::Credential) -> Result<(Ack, Record), String> {
+        let payee = match &rec.op {
+            Op::Transfer { to, .. } => to.clone(),
+            Op::Split { parts, .. } => parts.first().ok_or("an empty split")?.1.clone(),
+            _ => return Err("not a payment".into()),
+        };
+        let k = self.swaps.iter().position(|(c, _)| *c == payee).ok_or("no swap waiting on that payment")?;
+        let (_, amount) = self.swaps.remove(k);
+        let ack = node.take_payment(rec)?;
+        let state = rec.output(0);
+        node.retire_paid(&self.info, &state)?;
+        self.swapped.push(state);
+        let new = node.reissue_ramp_credit(&self.info, amount, to, &state)?;
+        for r in 0..self.reversals.len() {
+            let (source, total, left) = (self.reversals[r].source, self.reversals[r].amount, self.reversals[r].left);
+            let carried = node.traced(&state, &BTreeMap::from([(source, total)])).0.min(left);
+            if carried > 0 {
+                self.reversals[r].left -= carried;
+                let (chargeback, scam) = (self.reversals[r].chargeback.clone(), self.reversals[r].scam);
+                self.reversals.push(Reversal { chargeback, source: new.output(0), amount: carried, left: carried, scam });
+            }
+        }
+        self.save()?;
+        Ok((ack, new))
+    }
+
     /// What a business may still be paid in `epoch`: the terms' allowance,
     /// twice its average over the trailing epochs, or its bond, whichever
     /// is most, less what it's been paid this epoch. Nothing while a new
@@ -992,7 +1044,9 @@ impl CardRamp {
         let outstanding = node.ramp_ledger(&self.info.schema).outstanding() as i64;
         let dead = self.expired(node, epoch);
         let under = |s: &Hash| dead.iter().any(|(m, _)| node.traced(s, &BTreeMap::from([(*m, u64::MAX)])).0 > 0);
-        let cashed = |m: &Hash, a: u64| -> u64 { self.cashouts.iter().filter_map(|c| c.state).map(|s| node.traced(&s, &BTreeMap::from([(*m, a)])).0).sum() };
+        // What left a mint: cashed out, or swapped for fresh credit.
+        let left_states: Vec<Hash> = self.cashouts.iter().filter_map(|c| c.state).chain(self.swapped.iter().copied()).collect();
+        let cashed = |m: &Hash, a: u64| -> u64 { left_states.iter().map(|s| node.traced(s, &BTreeMap::from([(*m, a)])).0).sum() };
         let expired: u64 = dead.iter().map(|(m, a)| a.saturating_sub(cashed(m, *a))).sum();
         let claimed: u64 = self.reversals.iter().filter(|r| !under(&r.source)).map(|r| r.left).sum();
         let due: u64 = self.cashouts.iter().map(|c| c.due).sum();

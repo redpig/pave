@@ -918,8 +918,11 @@ impl Node {
     }
 
     pub fn policy(&self) -> Policy {
-        // The town swaps and a ramp cashes out: what they take goes no further.
-        Policy { retires: self.retires || self.operator.is_some(), ..Policy::wallet([(self.town.clerk.clone(), self.town.sequence)].into_iter().collect()) }
+        // The town swaps and a ramp cashes out: what they take goes no
+        // further, so neither respend limits nor the offline-transfer limit,
+        // which bound how far a coin travels offline, bind them.
+        let retires = self.retires || self.operator.is_some();
+        Policy { retires, honor_transfer_limit: !retires, ..Policy::wallet([(self.town.clerk.clone(), self.town.sequence)].into_iter().collect()) }
     }
 
     pub fn carries(&self) -> BTreeSet<Hash> {
