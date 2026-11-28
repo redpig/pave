@@ -68,6 +68,28 @@ The pool's yield is another possible source. It brings custody and regulatory qu
 
 Exchanging between a ramp's credit and the town's own is a swap at a posted rate, by whoever offers it.
 
+## A card ramp
+
+A town whose visitors pay by card has a ramp over a payment service provider instead of a chain. The design is the reloadable card's: a visitor tops up, spends in town, and what's left stays town credit. Visitors don't cash out. Businesses do, to their bank accounts.
+
+- **The rails** are `Rails`, the bank-shaped side of Briolette's `L1Client`. They provide captured top-ups carrying the depositor's commitment as their reference, the issuers' chargebacks and the ramp's answers to them, payouts to a business's bank account, and the merchant balance that backs the credit.
+- **Top-ups** are credited when captured. A share of each, the reserve, isn't minted, so the account holds more than the credit.
+- **Cash-outs.** A business registers a payout account under its trade key, the stable pseudonym it's known by, and signs each cash-out with it. At the bank the business is named anyway, as with any card acquirer. Each epoch it may be paid the terms' allowance, or twice its average over the trailing epochs if that's more. Anything more waits. A new or changed payout account waits too, so a stolen key can't redirect a business's takings at once. A successful business's ordinary day goes out at once, and a new shop suddenly taking in a lot waits.
+- **Chargebacks follow the money.** A coin a business cashes out carries its history back to the mint, so the ramp can trace how much of it came from a disputed payment (`Node::traced`). Value is followed through transfers, shared pro rata through splits, and added up through merges. The cardholder names the payment it disputes, which must have come from the charged-back top-up, and files an ordinary pave dispute on it ([disputes.md](disputes.md)).
+  - **Ruled a scam:** the payment's branch is reversed. Whoever cashes out value descending from it has that share withheld. A business already paid owes it from later payouts, up to what it was paid for that cash-out.
+  - **Not a scam:** this is friendly fraud, and so is any amount charged back beyond the scam payment. The reserve covers it first. Only what the reserve can't cover is reversed, pro rata across everyone the top-up reached.
+
+  What a business owes doesn't count as held until it's netted from a payout: a shop that took a scam's money and left may never pay. The ramp answers each chargeback with its records.
+
+The trust model is weaker than Bitcoin's. Co-signers can't co-sign a bank account: the provider and the ramp hold the money, and the auditors check payouts against the provider's statements. That's detection, not prevention.
+
+Next for the card ramp:
+- **Certified merchants.** Selling as more than a gig worker would need a business licence bound to a stable pseudonym, a long-lived merchant ticket (A7 in [threats.md](../docs/threats.md)). A ruling then attaches to something accountable.
+- **A respend limit on what merchants receive.** A certified merchant's ticket would carry `respend: n`, unlike `max_spend` a limit on the sending side only. A coin held under it can be passed on only if it's worth at most `n`. Small takings flow on (a café paying the baker), offline too, while large ones wait for the network. A time hold would be simpler, but recipients judge time by the epochs they've heard, and epochs freeze in a partition, so held coins would never clear offline.
+  - **Checked across the provenance.** A cap on one payment is beaten by splitting: five 1,000 coins to the merchant's own credentials each look fine at the next hop. So recipients check, from the records every payment carries, that nothing signed under a limited ticket spent more than its limit. The breach stays visible however many hops later, as revoked groups taint earlier hops, so a large coin under a merchant ticket stays where it is.
+  - **Two ways out for large takings:** the ramp's cash-out, with its allowances and hold-backs, and the town's swapper. The swapper reissues them as limited pieces at a rate set by the merchant's record and carries any chargeback claim onto the new coins. That also closes the swap gap below.
+  - **Many small payments** are bounded by how many merchant tickets a shop holds. Those are tied to its stable pseudonym, so the clerk can ration them per epoch by record. In a partition, what a shop can move offline is at most its limit times the tickets it got beforehand.
+
 ## What's built and what isn't
 
 - **In Briolette:**
@@ -100,6 +122,14 @@ Exchanging between a ramp's credit and the town's own is a swap at a posted rate
       For the payout as a whole it checks that every input is the pool's, that the change goes back to it, that the miners get exactly the withdrawals' shares, and that the fee rate is within its own cap. It signs a refresh only if the refresh puts back in the pool what it takes out. It signs a sweep through the recovery leaf only if every input is the pool's and every output pays where the town agreed the pool goes, such as a new ramp's pool.
     - `Sweep` is the co-signers moving the pool without the ramp: the pool's outputs past the timelock in, each with the timelock as its sequence, and one output out, less the miners' fee.
   - **Running on its own** ([`ramp/src/auto.rs`](../ramp/src/auto.rs)): `Ramp::tick` is a round. It credits deposits, follows what was sent, then refreshes the pool if that's due, or else pays out every ready withdrawal, setting aside any a co-signer holds. Its `Event`s say what it did, and what it couldn't do alone. A co-signer is a `Signer`; `AutoCosigner` runs one over its own pave wallet, synced from the ramp's records by the usual bundle.
+  - **A card ramp** ([`ramp/src/card.rs`](../ramp/src/card.rs)), as above: `Rails` and `SimPsp`, an in-memory provider; top-ups with a reserve; registration and cash-outs under trade keys, with allowances; chargebacks answered, decided by disputes, and reversed down the payment's branch or, for friendly fraud, from the reserve and then pro rata; and netting what businesses owe. [`ramp/tests/card.rs`](../ramp/tests/card.rs) runs an evening of visitors through it:
+    - a scam taken back from the shop, before and after its payout, and netted from its later takings;
+    - small friendly fraud covered by the reserve, and larger friendly fraud shared pro rata;
+    - a chargeback the ramp wins, and a dispute ruled for the business;
+    - forged registrations and cash-outs;
+    - a restart.
+
+    Allowances, withholding at cash-out, and tracing through merges and splits have their own tests.
   - **Tests**:
     - [`ramp/tests/ramp.rs`](../ramp/tests/ramp.rs) runs sats in, credit around, and sats out end to end, then the audit, the anchor and each refusal. Along the way: a restart, a forged credit receipt, a second payout of one withdrawal, a refresh and its tampering, and three signatures where the leaf takes two. Last, the co-signers sweep the pool to a new ramp's pool after the timelock, but not before it, not with one co-signer and not with a short sequence.
     - A night of visitors runs with no one at a keyboard. Three visitors deposit, are credited, buy dinner and cash out in one payout, and one who double-spent is held. The ramp and a co-signer restart, the fee address is funded only once the ramp asks, and a dropped payout is sent again. No pool output reaches the recovery timelock.
@@ -119,6 +149,13 @@ Not yet built:
 - **Unclaimed deposits.** A deposit whose claim never reaches the ramp stays in the pool, beyond what's outstanding. There's no refund.
 - **Faster deposits.** Three confirmations take about half an hour. Lightning is an open question below.
 - **A ramp daemon.** The rounds run from tests; nothing runs them against a node on a timer yet.
+- **For the card ramp:**
+  - **A real provider.** Only `SimPsp` exists.
+  - **Certified merchants and the hold**, as above.
+  - **Swaps.** A swap mints a fresh coin, which would wash a reversal's claim off it. The ramp credit's offline-transfer limit (five hops) and soft expiry (four epochs) force a swap long before a chargeback's months-long window ends, so the ramp must swap its own credit and carry each claim onto the new coin.
+  - **Refusing reversed coins.** Today a reversal is collected only when a business cashes out. Wallets don't yet refuse a coin a reversal claims.
+  - **A ruling against the cardholder.** Friendly fraud doesn't yet put the visitor's pseudonym on the list that stops their later requests.
+  - **Wallets paying with live coins.** A wallet pays from the first coin that covers the amount, even one the payee will refuse as expired.
 - **The co-signers' keys from the town's election.** Today they are given to `Ramp::open`.
 - **Posting the keys and the pool's address on the board.** The anchor commits to the tick head and the ledger, but not yet to the boards' roots.
 - **An Ethereum or bank `L1`.**

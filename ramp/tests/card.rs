@@ -215,12 +215,13 @@ fn card_visitors() {
     assert!(ev.contains(&CardEvent::Answered(cb_won.clone())) && psp.responses.iter().any(|(c, _)| *c == cb_won), "answered with the ramp's records");
     psp.decide(&cb_won, Decision::Won);
     let cb_gus = psp.charge_back(&caps[2], 150);
-    round(&mut ramp, &mut rampn, &mut psp, &mut town);
+    let mut after_won = round(&mut ramp, &mut rampn, &mut psp, &mut town);
     psp.decide(&cb_gus, Decision::Lost);
     assert_eq!(short(&ramp, &rampn, &psp), 0);
     let ev = round(&mut ramp, &mut rampn, &mut psp, &mut town);
     assert!(ev.contains(&CardEvent::FromReserve { chargeback: cb_gus.clone(), amount: 150 }), "{ev:?}");
-    assert!(!ev.iter().any(|e| matches!(e, CardEvent::FromReserve { chargeback, .. } if *chargeback == cb_won)), "a chargeback the ramp won costs nothing");
+    after_won.extend(ev.clone());
+    assert!(!after_won.iter().any(|e| matches!(e, CardEvent::FromReserve { chargeback, .. } | CardEvent::Reversed { chargeback, .. } if *chargeback == cb_won)), "a chargeback the ramp won costs nothing: {after_won:?}");
     assert!(!ev.iter().any(|e| matches!(e, CardEvent::Reversed { .. } | CardEvent::Withheld { .. } | CardEvent::Owed { .. })));
 
     // Vic charges back 5,500: the 5,000 the shop took, and 500 more. Vic
