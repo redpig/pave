@@ -105,6 +105,11 @@ pub struct Operator {
     pub tokens: crate::slots::Seen,
     /// Swaps waiting out their hold.
     pub held: Vec<crate::swap::Held>,
+    /// Pseudonyms held from new tickets until the town clears them: the
+    /// signers of records a chargeback's trace ran through, between a
+    /// visitor's top-up and the business it landed on (board/src/ramp.rs).
+    #[serde(default)]
+    pub holds: Vec<crate::ramp::Hold>,
     /// What device attestations the town trusts, and which classes only an
     /// attestation grants. See [`crate::attest`].
     #[serde(default)]
@@ -242,6 +247,8 @@ pub struct Saved {
     pub merchant_pool: Vec<Credential>,
     #[serde(default)]
     pub retires: bool,
+    #[serde(default)]
+    pub exposure_caps: Vec<(Hash, u64)>,
 }
 
 /// A summary of what a wallet has: id prefixes of its records, evidence
@@ -335,6 +342,10 @@ pub struct Node {
     /// This wallet retires what it takes (a ramp), so respend limits don't
     /// bind what it accepts.
     pub retires: bool,
+    /// The most of a ramp's credit, by schema, this wallet takes in one
+    /// payment that has already come through someone else's payment since
+    /// its top-up (board/src/ramp.rs, exposure).
+    pub exposure_caps: BTreeMap<Hash, u64>,
     /// The network access gate: connections per (epoch, pseudonym), barred
     /// pseudonyms, and the limit. Not saved.
     pub nac_seen: BTreeMap<(u32, Vec<u8>), u32>,
@@ -445,6 +456,7 @@ impl Node {
             elections: BTreeMap::new(),
             dispatches: BTreeMap::new(),
             held: vec![],
+            holds: vec![],
             attest: Default::default(),
             root,
             root_cred: rc,
@@ -490,6 +502,7 @@ impl Node {
             evidence_out: vec![],
             merchant_pool: vec![],
             retires: false,
+            exposure_caps: BTreeMap::new(),
             held_evidence: BTreeMap::new(),
             nac_seen: BTreeMap::new(),
             nac_barred: BTreeSet::new(),
@@ -653,6 +666,7 @@ impl Node {
             evidence_out: vec![],
             merchant_pool: vec![],
             retires: false,
+            exposure_caps: BTreeMap::new(),
             held_evidence: BTreeMap::new(),
             nac_seen: BTreeMap::new(),
             nac_barred: BTreeSet::new(),
@@ -724,6 +738,7 @@ impl Node {
             evidence_out: saved.evidence_out,
             merchant_pool: saved.merchant_pool,
             retires: saved.retires,
+            exposure_caps: saved.exposure_caps.into_iter().collect(),
             held_evidence: saved.held_evidence.into_iter().fold(BTreeMap::new(), |mut m, e| {
                 m.entry(e.subject).or_insert_with(Vec::new).push(e);
                 m
@@ -791,6 +806,7 @@ impl Node {
             evidence_out: self.evidence_out.clone(),
             merchant_pool: self.merchant_pool.clone(),
             retires: self.retires,
+            exposure_caps: self.exposure_caps.iter().map(|(s, c)| (*s, *c)).collect(),
             held_evidence: self.held_evidence.values().flatten().cloned().collect(),
         };
         let bytes = pave_kernel::hash::encode(&saved);
@@ -965,7 +981,13 @@ impl Node {
     /// Operator: what a ticket request must meet this epoch.
     pub fn refill_terms(&self) -> Result<RefillTerms, String> {
         let epoch = head(&self.view, &self.town.sequence).ok_or("no epoch")?.number;
-        Ok(RefillTerms { epoch, cheats: cheat_list(&self.view) })
+        let mut cheats = cheat_list(&self.view);
+        if let Some(op) = &self.operator {
+            cheats.extend(op.holds.iter().map(|h| (h.basename.clone(), h.nym.clone())));
+        }
+        cheats.sort();
+        cheats.dedup();
+        Ok(RefillTerms { epoch, cheats })
     }
 
     /// Ask for `count` more tickets, anonymously: fresh credentials, each

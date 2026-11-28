@@ -200,6 +200,16 @@ impl Node {
         if !self.know.standing.get(&coin.holder).is_some_and(|st| st.covers(&cheats)) {
             return PayVerdict::NeedStanding(cheats);
         }
+        // Card credit that already came through someone else's payment
+        // since its top-up, beyond what this wallet takes in one payment: a
+        // chargeback would follow it here.
+        if let Some(cap) = self.exposure_caps.get(&coin.schema) {
+            // Of the part paid: a split shares it pro rata.
+            let x = (self.exposure(&coin.schema, &p.state) as u128 * amount as u128 / coin.amount.max(1) as u128) as u64;
+            if x > *cap {
+                return PayVerdict::Refuse(format!("CardExposure({x}, cap {cap})"));
+            }
+        }
         let policy = self.policy();
         // The coin this payee would hold is a hop deeper than the one
         // offered, and that's the one taking the payment checks: refuse now

@@ -14,7 +14,7 @@ use pave_board::pay::{Invoice, PayVerdict};
 use pave_board::transit::{Agency, PassTerms};
 use pave_kernel::hash::Hash;
 use pave_protocol::gossip;
-use pave_ramp::card::{bond_reference, cashout_bytes, contest_bytes, register_bytes, resolution_bytes, spend_claim, trade, Board, CardEvent, CardRamp, CardTerms, Decision, Resolution, SimPsp};
+use pave_ramp::card::{bond_reference, cap_bytes, cashout_bytes, contest_bytes, register_bytes, resolution_bytes, spend_claim, trade, Board, CardEvent, CardRamp, CardTerms, Decision, Resolution, SimPsp};
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -197,13 +197,14 @@ impl Town {
         ev
     }
 
-    /// A chargeback the cardholder wins, answered and then decided: its id.
-    fn lost_chargeback(&mut self, capture: &str, amount: u64) -> String {
+    /// A chargeback the cardholder wins, answered and then decided: its
+    /// id, and what the ramp did about it.
+    fn lost_chargeback(&mut self, capture: &str, amount: u64) -> (String, Vec<CardEvent>) {
         let cb = self.psp.charge_back(capture, amount);
-        self.round();
+        let mut ev = self.round();
         self.psp.decide(&cb, Decision::Lost);
-        self.round();
-        cb
+        ev.extend(self.round());
+        (cb, ev)
     }
 }
 
@@ -247,7 +248,7 @@ fn stolen_card() -> Outcome {
     let paid = t.psp.paid("shell-acct");
     assert_eq!(paid, 2 * t.ramp.terms.allowance, "two epochs of a new business's allowance");
     // The card's owner sees the charge and disputes it.
-    let cb = t.lost_chargeback(&cap, 10_000);
+    let (cb, _) = t.lost_chargeback(&cap, 10_000);
     let (c, b, w, o) = share(&t.ramp, &cb, shell_id);
     assert_eq!(b, 0, "no bond");
     assert!(w > 0 && c + o == paid, "what's due is withheld; what was paid out the shell owes, less coverage: {:?}", (c, b, w, o));
@@ -290,7 +291,7 @@ fn friendly_fraud() -> Outcome {
     assert_eq!(share(&t.ramp, &cb, diner_id), (0, 0, 0, 0));
     see("vic", "disputes his top-up; the diner sends its receipt through the ramp, and the network finds for it");
     // Fay disputes and wins at the network anyway.
-    let cb = t.lost_chargeback(&cap_fay, 5_000);
+    let (cb, _) = t.lost_chargeback(&cap_fay, 5_000);
     let (c, b, w, o) = share(&t.ramp, &cb, diner_id);
     assert!(c > 0 && c + b + w + o == 3_960, "her 4,000 at the diner, after the fee: {:?}", (c, b, w, o));
     assert_eq!(c, t.ramp.terms.coverage_bps as u64 * 7_920 / 10_000, "the diner's coverage: 1% of what it cashed out");
@@ -337,7 +338,7 @@ fn certified_scam() -> Outcome {
     assert!(no_swap.contains("cash-out"));
     see("ramp", "won't swap it for a fresh coin either: it goes out by cash-out");
     t.cash_out(&mut shop, 2_500);
-    let cb = t.lost_chargeback(&cap, 3_000);
+    let (cb, _) = t.lost_chargeback(&cap, 3_000);
     let (c, b, w, o) = share(&t.ramp, &cb, shop_id);
     assert_eq!((b, o, c + w), (0, 0, 2_475), "all of it caught before it was paid");
     assert_eq!(t.psp.paid("tours-acct"), 0);
@@ -357,23 +358,39 @@ fn uncertified_scam() -> Outcome {
     let mut t = Town::new("uncertified");
     let mut shop = t.join("pop-up");
     let (mut baker, baker_id) = t.business("baker", "baker-acct");
+    let sig = trade(&mut baker, &cap_bytes(&t.schema, 5_000)).unwrap();
+    t.ramp.set_cap(&t.rampn, &sig, 5_000).unwrap();
+    baker.set_exposure_cap(&t.schema, Some(5_000)).unwrap();
+    see("baker", "takes up to $50.00 in one payment of card credit its payer was itself paid, and registers that cap");
+    let mut gus = t.join("gus");
+    t.top_up(&mut gus, "gus's card", 20_000);
     let mut vic = t.join("vic");
     let cap = t.top_up(&mut vic, "vic's card", 3_000);
     t.payment(&mut vic, &mut shop, 2_900, 1);
     see("vic", &format!("pays a pop-up stall {} for a tour that never runs", dollars(2_900)));
+    let coin = shop.my_coins_in(&t.schema)[0].state;
+    assert_eq!(shop.exposure(&t.schema, &coin), 2_900);
     t.payment(&mut shop, &mut baker, 2_900, 2);
     see("pop-up", &format!("orders {} of bread for its \"tour lunches\", pays at once, and is gone", dollars(2_900)));
+    see("baker", &format!("its wallet shows all {} came to the pop-up as a payment: within its cap, so it takes it", dollars(2_900)));
     t.cash_out(&mut baker, 2_900);
-    let cb = t.lost_chargeback(&cap, 3_000);
-    let (c, b, w, o) = share(&t.ramp, &cb, baker_id);
-    assert_eq!(c + b + w + o, 2_871, "the baker's cash-out, after the fee");
-    assert!(c <= 28, "at most its coverage, 1% of what it cashed out, and only as far as the reserve is free");
-    see("ramp", &format!("vic's chargeback follows the money to the baker's cash-out: {} covered, {} withheld", dollars(c), dollars(w + o)));
+    let (cb, ev) = t.lost_chargeback(&cap, 3_000);
+    let s = t.ramp.shares.iter().find(|s| s.chargeback == cb && s.business == baker_id).cloned().unwrap();
+    assert_eq!(s.covered + s.fair + s.paid(), 2_871, "the baker's cash-out, after the fee");
+    assert!(s.fair > 0, "{s:?}");
+    see("ramp", &format!("vic's chargeback follows the money to the baker: {} from its coverage, {} in good faith, {} its own", dollars(s.covered), dollars(s.fair), dollars(s.paid())));
+    // The pop-up, in the middle, is reported and held from new tickets.
+    let holds: Vec<_> = ev.iter().filter_map(|e| match e { CardEvent::Hold { record } => Some(record.clone()), _ => None }).collect();
+    assert_eq!(holds.len(), 1, "{ev:?}");
+    t.town.hold(&holds[0]).unwrap();
+    let terms = t.town.refill_terms().unwrap();
+    assert!(shop.refill_request(&terms, 4).is_err());
+    see("town", "holds the pop-up's pseudonym: it can't get new tickets until it comes forward and is cleared");
     outcome(
         "An uncertified scam shop passes visitors' money on to an honest business",
-        "at the cash-out of whoever ends up holding it: the reversal traces the visitor's top-up through every payment".into(),
-        format!("the honest baker, {} (the reserve paid {} under its coverage), unless it disputes its share and a panel rules the reserve pays. Nothing in its wallet warned it", dollars(w + o), dollars(c)),
-        "RP20, RP27",
+        "at the baker's door, which shows how much came to the payer as a payment and refuses more than its cap; at its cash-out, by the reversal; and the people in the middle are held from new tickets until they come forward".into(),
+        format!("the reserve, in good faith, {} (and {} of the baker's coverage), as far as it was free; the baker {}. In a town this young the reserve has little free (gap 1)", dollars(s.fair), dollars(s.covered), dollars(s.paid())),
+        "RP20, RP27, RP33",
     )
 }
 

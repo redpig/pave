@@ -271,6 +271,12 @@ pub struct CardTerms {
     /// larger.
     #[serde(default)]
     pub float: u64,
+    /// The most a business may register as its cap: what it takes in one
+    /// payment of card credit that already came through someone else's
+    /// payment, and what the reserve covers of a chargeback share that
+    /// reached it that way.
+    #[serde(default)]
+    pub max_cap: u64,
 }
 
 impl CardTerms {
@@ -281,7 +287,7 @@ impl CardTerms {
     /// a reserve of 5% of the credit outstanding or seven epochs of what it
     /// paid out.
     pub fn new(label: &str, budget: u64) -> CardTerms {
-        CardTerms { label: label.into(), budget, fee_bps: 100, reserve_bps: 200, allowance: 2_000, trailing: 7, new_account_hold: 1, coverage_bps: 100, dispute_window: 2, topup_bps: 0, enrollment_fee: 0, refund_period: 7, reserve_target_bps: 500, hold_epochs: 7, float: 100_000 }
+        CardTerms { label: label.into(), budget, fee_bps: 100, reserve_bps: 200, allowance: 2_000, trailing: 7, new_account_hold: 1, coverage_bps: 100, dispute_window: 2, topup_bps: 0, enrollment_fee: 0, refund_period: 7, reserve_target_bps: 500, hold_epochs: 7, float: 100_000, max_cap: 5_000 }
     }
 }
 
@@ -325,6 +331,11 @@ pub fn contest_bytes(schema: &Hash, chargeback: &str, evidence: &[u8]) -> Vec<u8
 /// What a business signs with its trade key to have its bond back.
 pub fn unbond_bytes(schema: &Hash, epoch: u32) -> Vec<u8> {
     encode(&("pave/ramp/card/unbond/v1", schema, epoch))
+}
+
+/// What a business signs with its trade key to register its cap.
+pub fn cap_bytes(schema: &Hash, cap: u64) -> Vec<u8> {
+    encode(&("pave/ramp/card/cap/v1", schema, cap))
 }
 
 /// The reference a business's bond transfer carries.
@@ -432,6 +443,11 @@ pub struct Business {
     /// are shared by.
     #[serde(default)]
     pub fees: Vec<(u32, u64)>,
+    /// What it takes in one payment of card credit its payer was itself
+    /// paid, as its wallet enforces: the reserve covers its share of a
+    /// chargeback that reached it that way, up to this.
+    #[serde(default)]
+    pub cap: u64,
 }
 
 impl Business {
@@ -477,6 +493,10 @@ pub struct Share {
     pub business: Hash,
     /// By the reserve, under its coverage.
     pub covered: u64,
+    /// By the reserve, in good faith: what reached the business through
+    /// someone else's payment, within its cap.
+    #[serde(default)]
+    pub fair: u64,
     pub bonded: u64,
     pub withheld: u64,
     pub owed: u64,
@@ -540,6 +560,13 @@ pub enum CardEvent {
     /// A top-up from a barred card: what it paid of the card's debts, and
     /// what went back to it.
     Refused { capture: String, paid: u64, returned: u64 },
+    /// What the reserve paid of a business's share in good faith: it
+    /// reached the business through someone else's payment, within its cap.
+    GoodFaith { business: Hash, amount: u64 },
+    /// A record a chargeback's trace ran through, between the top-up and
+    /// the business: its signer, in the middle, for the town to hold from
+    /// new tickets until cleared.
+    Hold { record: Record },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -571,6 +598,8 @@ struct SavedCard {
     swapped: Vec<Hash>,
     #[serde(default)]
     spends: Spends,
+    #[serde(default)]
+    held: Vec<Hash>,
 }
 
 pub struct CardRamp {
@@ -601,6 +630,8 @@ pub struct CardRamp {
     /// Coins taken in swaps, retired.
     pub swapped: Vec<Hash>,
     pub spends: Spends,
+    /// Records already reported for holding.
+    pub held: BTreeSet<Hash>,
     path: PathBuf,
     vault: std::sync::Mutex<Box<dyn Keystore>>,
 }
@@ -614,7 +645,7 @@ impl CardRamp {
         ramp_node.set_retires(true)?;
         let schema = town.issue_ramp_budget(&terms.label, terms.budget, holder.clone())?;
         let info = RampInfo { label: terms.label.clone(), schema, key: holder, fee_bps: terms.fee_bps, treasury, chain: "card".into(), pool: "the ramp's merchant account".into(), min_conf: 0, float: terms.float };
-        let r = CardRamp { info, terms, claims: BTreeMap::new(), businesses: BTreeMap::new(), cashouts: vec![], cases: vec![], reversals: vec![], shares: vec![], transfers: BTreeSet::new(), cards: BTreeMap::new(), losses: vec![], last_refund: 0, board: None, pending: vec![], adopted: 0, swaps: vec![], swapped: vec![], spends: Spends::default(), path: path.into(), vault: std::sync::Mutex::new(Box::new(keystore(path)?)) };
+        let r = CardRamp { info, terms, claims: BTreeMap::new(), businesses: BTreeMap::new(), cashouts: vec![], cases: vec![], reversals: vec![], shares: vec![], transfers: BTreeSet::new(), cards: BTreeMap::new(), losses: vec![], last_refund: 0, board: None, pending: vec![], adopted: 0, swaps: vec![], swapped: vec![], spends: Spends::default(), held: BTreeSet::new(), path: path.into(), vault: std::sync::Mutex::new(Box::new(keystore(path)?)) };
         r.save()?;
         Ok(r)
     }
@@ -641,6 +672,7 @@ impl CardRamp {
             swaps: s.swaps,
             swapped: s.swapped,
             spends: s.spends,
+            held: s.held.into_iter().collect(),
             path: path.into(),
             vault: std::sync::Mutex::new(Box::new(vault)),
         })
@@ -666,6 +698,7 @@ impl CardRamp {
             swaps: self.swaps.clone(),
             swapped: self.swapped.clone(),
             spends: self.spends.clone(),
+            held: self.held.iter().copied().collect(),
         };
         write_sealed(&mut **self.vault.lock().unwrap(), &self.path, &encode(&s))
     }
@@ -797,6 +830,20 @@ impl CardRamp {
         Ok(id)
     }
 
+    /// A business registers its cap, signed with its trade key: what its
+    /// wallet takes in one payment of card credit that already came
+    /// through someone else's payment, and so what the reserve covers of a
+    /// share that reached it that way. At most the terms' `max_cap`.
+    pub fn set_cap(&mut self, node: &Node, t: &Trade, cap: u64) -> Result<Hash, String> {
+        let id = Self::signed(node, t, &cap_bytes(&self.info.schema, cap))?;
+        if cap > self.terms.max_cap {
+            return Err(format!("a cap of at most {}", self.terms.max_cap));
+        }
+        self.businesses.get_mut(&id).ok_or("no such business")?.cap = cap;
+        self.save()?;
+        Ok(id)
+    }
+
     /// Take bank transfers in: a bond is one whose reference names a
     /// business and that comes from that business's own payout account.
     /// Any other is sent back where it came from, so a bond can't be paid
@@ -872,8 +919,34 @@ impl CardRamp {
         let business = self.cashouts[i].business;
         let free = (balance - self.obligations(node, epoch)).max(0) as u64;
         let covered = if scam { 0 } else { amount.min(self.coverage(&business, epoch)).min(free) };
+        // What reached the business through someone else's payment (two
+        // payments or more from the top-up) is covered in good faith, up to
+        // its cap, scam or not: the scam was the payer's. And the people in
+        // the middle are held from new tickets until they're cleared.
+        let paid_in = self.cashouts[i].state.and_then(|s| node.view.creator(&s)).and_then(|r| r.op.consumes().first().copied());
+        let mut fair = 0;
+        if let Some(c_in) = paid_in {
+            let t = node.travelled(&self.info.schema, &c_in);
+            let value = t.fresh + t.once + t.more;
+            let exposed = if value == 0 { 0 } else { (amount as u128 * t.more as u128 / value as u128) as u64 };
+            if exposed > 0 {
+                let cap = self.businesses[&business].cap;
+                let had: u64 = self.shares.iter().filter(|s| s.chargeback == chargeback && s.business == business).map(|s| s.fair).sum();
+                fair = exposed.min(cap.saturating_sub(had)).min(amount - covered).min(free - covered);
+                for r in node.passers(&self.info.schema, &c_in) {
+                    if self.held.insert(r.id()) {
+                        ev.push(CardEvent::Hold { record: r });
+                    }
+                }
+            }
+        }
         let b = self.businesses.get_mut(&business).unwrap();
-        let bonded = (amount - covered).min(b.bond);
+        if fair > 0 {
+            self.losses.push((epoch, fair));
+            ev.push(CardEvent::GoodFaith { business, amount: fair });
+        }
+        let covered_all = covered + fair;
+        let bonded = (amount - covered_all).min(b.bond);
         b.bond -= bonded;
         b.charged = Some(epoch);
         if covered > 0 {
@@ -884,7 +957,7 @@ impl CardRamp {
         if bonded > 0 {
             ev.push(CardEvent::FromBond { business, amount: bonded });
         }
-        let rest = amount - covered - bonded;
+        let rest = amount - covered_all - bonded;
         let c = &mut self.cashouts[i];
         let withheld = rest.min(c.due);
         c.due -= withheld;
@@ -900,12 +973,13 @@ impl CardRamp {
         let share = match self.shares.iter().position(|s| s.chargeback == chargeback && s.business == business) {
             Some(k) => k,
             None => {
-                self.shares.push(Share { chargeback: chargeback.into(), business, covered: 0, bonded: 0, withheld: 0, owed: 0, resolved: false });
+                self.shares.push(Share { chargeback: chargeback.into(), business, covered: 0, fair: 0, bonded: 0, withheld: 0, owed: 0, resolved: false });
                 self.shares.len() - 1
             }
         };
         let s = &mut self.shares[share];
         s.covered += covered;
+        s.fair += fair;
         s.bonded += bonded;
         s.withheld += withheld;
         s.owed += owed;

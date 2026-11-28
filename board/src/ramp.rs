@@ -22,7 +22,8 @@
 use crate::node::{apply_ok, Node};
 use crate::pay::Invoice;
 use pave_kernel::hash::{hash_of, Hash};
-use pave_kernel::{Credential, Op, Record, Schema};
+use pave_kernel::{Credential, Op, Record, Schema, Scheme};
+use pave_protocol::accept::ancestry;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -413,6 +414,158 @@ impl Node {
             .iter()
             .filter(|r| matches!(&r.op, Op::Split { state, .. } | Op::Transfer { state, .. } if floats.contains_key(state)))
             .collect()
+    }
+}
+
+/// How a coin's value of a ramp's credit has travelled since a float paid
+/// it out: value its holders have kept since then (the depositor's own
+/// credit and its change), value that has come through one payment, and
+/// value that has come through two or more.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Travelled {
+    pub fresh: u64,
+    pub once: u64,
+    pub more: u64,
+}
+
+impl Travelled {
+    /// What a payee taking this coin would take on: card credit its payer
+    /// was itself paid, not credit it topped up. A chargeback follows it.
+    pub fn exposure(&self) -> u64 {
+        self.once + self.more
+    }
+
+    fn share(&self, of: u64, part: u64) -> Travelled {
+        if of == 0 {
+            return Travelled::default();
+        }
+        let f = |x: u64| (x as u128 * part as u128 / of as u128) as u64;
+        let (fresh, once) = (f(self.fresh), f(self.once));
+        Travelled { fresh, once, more: part.saturating_sub(fresh + once).min(f(self.more) + 2) }
+    }
+
+    fn paid_on(self) -> Travelled {
+        Travelled { fresh: 0, once: self.fresh, more: self.once + self.more }
+    }
+}
+
+/// A pseudonym held from new tickets: the signer of `record`, under the
+/// state it spent, which is what a standing proof is checked against.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hold {
+    pub record: Hash,
+    #[serde(with = "serde_bytes")]
+    pub basename: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    pub nym: Vec<u8>,
+}
+
+impl Node {
+    /// Anyone: how `state`'s value of `schema` has travelled since a
+    /// float paid it out. A payment is a transfer, or a split's part other
+    /// than its last (a payer's change); a merge adds up its inputs.
+    pub fn travelled(&self, schema: &Hash, state: &Hash) -> Travelled {
+        let floats = self.float_states(schema);
+        self.travel(&floats, state, &mut BTreeMap::new())
+    }
+
+    fn travel(&self, floats: &BTreeMap<Hash, Credential>, state: &Hash, memo: &mut BTreeMap<Hash, Travelled>) -> Travelled {
+        if let Some(t) = memo.get(state) {
+            return *t;
+        }
+        let t = match self.view.creator(state) {
+            _ if floats.contains_key(state) => Travelled::default(),
+            None => Travelled::default(),
+            Some(rec) => match &rec.op {
+                Op::Merge { states, .. } => states.iter().map(|s| self.travel(floats, s, memo)).fold(Travelled::default(), |a, b| Travelled { fresh: a.fresh + b.fresh, once: a.once + b.once, more: a.more + b.more }),
+                Op::Transfer { state: from, .. } | Op::Split { state: from, .. } => {
+                    let (paid, part) = match &rec.op {
+                        Op::Split { parts, .. } => {
+                            let i = (0..parts.len()).find(|&i| rec.output(i as u32) == *state).unwrap_or(0);
+                            (parts.len() == 1 || i + 1 < parts.len(), Some(parts[i].0))
+                        }
+                        _ => (true, None),
+                    };
+                    let value = self.view.coin(state).map(|c| c.amount).or(part).unwrap_or_else(|| self.traced(state, &BTreeMap::new()).1);
+                    if floats.contains_key(from) {
+                        // Paid out of the float: a top-up's credit, fresh.
+                        Travelled { fresh: value, once: 0, more: 0 }
+                    } else {
+                        let before = self.travel(floats, from, memo);
+                        let of = before.fresh + before.once + before.more;
+                        let t = before.share(of, value.min(of));
+                        if paid { t.paid_on() } else { t }
+                    }
+                }
+                _ => Travelled::default(),
+            },
+        };
+        memo.insert(*state, t);
+        t
+    }
+
+    /// Payee: the card credit in `state` that its holder was paid by
+    /// someone else since its top-up: what a chargeback could follow to
+    /// whoever takes it.
+    pub fn exposure(&self, schema: &Hash, state: &Hash) -> u64 {
+        self.travelled(schema, state).exposure()
+    }
+
+    /// Business: the most of `schema` it takes in one payment that has
+    /// already come through someone else's payment, or none for no limit.
+    pub fn set_exposure_cap(&mut self, schema: &Hash, cap: Option<u64>) -> Result<(), String> {
+        match cap {
+            Some(c) => self.exposure_caps.insert(*schema, c),
+            None => self.exposure_caps.remove(schema),
+        };
+        self.save()
+    }
+
+    /// Anyone: the records on the way to `state` that paid on credit their
+    /// signer had itself been paid: the people in the middle between a
+    /// top-up and whoever holds it now.
+    pub fn passers(&self, schema: &Hash, state: &Hash) -> Vec<Record> {
+        let floats = self.float_states(schema);
+        let mut memo = BTreeMap::new();
+        let up = ancestry(&self.view, state);
+        self.provenance(state)
+            .into_iter()
+            .filter(|r| matches!(r.op, Op::Transfer { .. } | Op::Split { .. }))
+            .filter(|r| {
+                let from = r.op.consumes()[0];
+                let paid_to = match &r.op {
+                    Op::Split { parts, .. } if parts.len() > 1 => (0..parts.len() - 1).any(|i| up.contains(&r.output(i as u32))),
+                    _ => up.contains(&r.output(0)),
+                };
+                paid_to && self.travel(&floats, &from, &mut memo).exposure() > 0
+            })
+            .collect()
+    }
+
+    /// Town: hold the signer of `rec` from new tickets: a refill must show
+    /// standing against it, which only that wallet can't. Until cleared.
+    pub fn hold(&mut self, rec: &Record) -> Result<Hold, String> {
+        let state = *rec.op.consumes().first().ok_or("a record that spends nothing")?;
+        let s = self.view.scheme().clone();
+        let sig = rec.sigs.first().ok_or("an unsigned record")?;
+        if !s.verify(&rec.signer, &rec.op.signing_bytes(), Some(state.as_bytes()), sig) {
+            return Err("the record isn't signed by its signer".into());
+        }
+        let nym = s.nym(sig).ok_or("the signature carries no pseudonym")?;
+        let op = self.operator.as_mut().ok_or("only the town holds pseudonyms")?;
+        let h = Hold { record: rec.id(), basename: state.as_bytes().to_vec(), nym };
+        if !op.holds.contains(&h) {
+            op.holds.push(h.clone());
+        }
+        self.save()?;
+        Ok(h)
+    }
+
+    /// Town: clear a hold, once its signer has come forward.
+    pub fn clear_hold(&mut self, record: &Hash) -> Result<(), String> {
+        let op = self.operator.as_mut().ok_or("only the town clears holds")?;
+        op.holds.retain(|h| h.record != *record);
+        self.save()
     }
 }
 

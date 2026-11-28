@@ -15,7 +15,7 @@ use pave_board::node::Node;
 use pave_kernel::hash::Hash;
 use pave_protocol::gossip;
 use pave_ramp::card::{
-    bond_reference, cashout_bytes, chargeback_subject, contest_bytes, register_bytes, resolution_bytes, share_subject, spend_claim, spend_claim_bytes, trade, unbond_bytes, Board, CardEvent, CardRamp, CardTerms, Decision, Resolution, SimPsp, QUESTION, SHARE_QUESTION,
+    bond_reference, cashout_bytes, chargeback_subject, contest_bytes, register_bytes, resolution_bytes, share_subject, spend_claim, spend_claim_bytes, trade, cap_bytes, unbond_bytes, Board, CardEvent, CardRamp, CardTerms, Decision, Resolution, SimPsp, QUESTION, SHARE_QUESTION,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1041,7 +1041,7 @@ fn double_spend(declines: bool) {
     let t = trade(&mut diner, &register_bytes(&schema, "diner-acct")).unwrap();
     let diner_id = ramp.register(&rampn, &t, "diner-acct", rampn.epoch()).unwrap();
     let mut vic = join(&mut town, "vic", &dir, &[]);
-    let mut top_up = |ramp: &mut CardRamp, rampn: &mut Node, psp: &mut SimPsp, town: &mut Node, vic: &mut Node, amount: u64| {
+    let top_up = |ramp: &mut CardRamp, rampn: &mut Node, psp: &mut SimPsp, town: &mut Node, vic: &mut Node, amount: u64| {
         let (claim, c) = vic.deposit_claim(&schema).unwrap();
         let cap = psp.top_up_with("vic's card", amount, c.0);
         ramp.claim(c, claim).unwrap();
@@ -1135,4 +1135,105 @@ fn top_up_other(ramp: &mut CardRamp, rampn: &mut Node, psp: &mut SimPsp, town: &
     ramp.claim(c, claim).unwrap();
     round(ramp, rampn, psp, town);
     meet(who, rampn);
+}
+
+#[test]
+fn paid_on_by_an_uncertified_shop() {
+    // A pop-up takes Vic's money for nothing and pays it on at once: to a
+    // baker that set a cap, and to a grocer that didn't. The baker's
+    // wallet sees the exposure and takes what's within its cap; the
+    // reserve covers its share of Vic's chargeback in good faith. The
+    // grocer took it uncapped, and pays its own. The pop-up, in the
+    // middle, is held from new tickets until it's cleared.
+    let mut terms = CardTerms::new("Pine dollars", 1_000_000);
+    terms.reserve_bps = 5_000;
+    let (dir, mut town, mut rampn, _cafe, mut ramp, mut psp, _) = small_town("passed-on", terms);
+    let schema = ramp.info.schema;
+    let mut biz = |name: &str, town: &mut Node, ramp: &mut CardRamp, rampn: &Node| {
+        let mut b = join(town, name, &dir, &[]);
+        let acct = format!("{name}-acct");
+        let t = trade(&mut b, &register_bytes(&schema, &acct)).unwrap();
+        let id = ramp.register(rampn, &t, &acct, rampn.epoch()).unwrap();
+        (b, id)
+    };
+    let (mut baker, baker_id) = biz("baker", &mut town, &mut ramp, &rampn);
+    let (mut grocer, grocer_id) = biz("grocer", &mut town, &mut ramp, &rampn);
+    // The baker takes up to 3,000 of credit its payer was itself paid, and
+    // registers that with the ramp; no more than the terms allow.
+    let t = trade(&mut baker, &cap_bytes(&schema, 9_000)).unwrap();
+    assert!(ramp.set_cap(&rampn, &t, 9_000).unwrap_err().contains("at most"));
+    let t = trade(&mut baker, &cap_bytes(&schema, 3_000)).unwrap();
+    ramp.set_cap(&rampn, &t, 3_000).unwrap();
+    baker.set_exposure_cap(&schema, Some(3_000)).unwrap();
+    // Gus's top-up, which no one disputes, keeps the reserve healthy.
+    let mut gus = join(&mut town, "gus", &dir, &[]);
+    top_up_with(&mut ramp, &mut rampn, &mut psp, &mut town, &mut gus, "gus's card", 20_000);
+    let mut vic = join(&mut town, "vic", &dir, &[]);
+    let cap = top_up_with(&mut ramp, &mut rampn, &mut psp, &mut town, &mut vic, "vic's card", 10_000);
+    let mut popup = join(&mut town, "popup", &dir, &[]);
+    let pay = |from: &mut Node, to: &mut Node, amount: u64, memo: u8| -> pave_board::pay::PayVerdict {
+        meet(from, to);
+        let inv = to.invoice_in(schema, amount, Hash([memo; 32])).unwrap();
+        let v = verdict(from, to, &inv);
+        if v == pave_board::pay::PayVerdict::Accept {
+            common::pay(from, to, &inv);
+        }
+        v
+    };
+    // Vic's own credit carries no exposure: he topped it up.
+    let v = vic.my_coins_in(&schema)[0].state;
+    assert_eq!(vic.exposure(&schema, &v), 0);
+    assert_eq!(pay(&mut vic, &mut popup, 4_000, 1), pave_board::pay::PayVerdict::Accept);
+    let p = popup.my_coins_in(&schema)[0].state;
+    assert_eq!(popup.exposure(&schema, &p), 4_000, "the pop-up was paid it");
+    // The baker refuses 3,500 of it, and takes 2,500.
+    assert!(matches!(pay(&mut popup, &mut baker, 3_500, 2), pave_board::pay::PayVerdict::Refuse(e) if e.contains("CardExposure")));
+    assert_eq!(pay(&mut popup, &mut baker, 2_500, 3), pave_board::pay::PayVerdict::Accept);
+    assert_eq!(pay(&mut popup, &mut grocer, 1_000, 4), pave_board::pay::PayVerdict::Accept);
+    meet(&mut baker, &mut rampn);
+    meet(&mut grocer, &mut rampn);
+    cash_out(&mut ramp, &mut rampn, &psp, &mut baker, 2_500);
+    cash_out(&mut ramp, &mut rampn, &psp, &mut grocer, 1_000);
+    let cb = psp.charge_back(&cap, 10_000);
+    round(&mut ramp, &mut rampn, &mut psp, &mut town);
+    psp.decide(&cb, Decision::Lost);
+    let ev = round(&mut ramp, &mut rampn, &mut psp, &mut town);
+    let share = |who: Hash| ramp.shares.iter().find(|s| s.chargeback == cb && s.business == who).cloned().unwrap();
+    // The baker's 2,475 (after the fee): its coverage, then good faith.
+    let b = share(baker_id);
+    assert_eq!(b.covered + b.fair + b.paid(), 2_475);
+    assert!(b.fair > 0 && b.paid() == 0, "{b:?} {ev:?}");
+    assert!(ev.contains(&CardEvent::GoodFaith { business: baker_id, amount: b.fair }));
+    // The grocer set no cap: beyond its coverage, its own.
+    let g = share(grocer_id);
+    assert_eq!((g.fair, g.covered + g.paid()), (0, 990));
+    assert!(g.paid() > 0);
+    // The pop-up's two payments are reported, and the town holds it: it
+    // can't show standing for new tickets. Vic, the victim, isn't held.
+    let holds: Vec<_> = ev.iter().filter_map(|e| match e { CardEvent::Hold { record } => Some(record.clone()), _ => None }).collect();
+    assert_eq!(holds.len(), 2, "{ev:?}");
+    for r in &holds {
+        town.hold(r).unwrap();
+    }
+    let terms = town.refill_terms().unwrap();
+    assert!(popup.refill_request(&terms, 4).unwrap_err().contains("cheat"), "held from new tickets");
+    let t = town.answer_refill(&vic.refill_request(&terms, 4).unwrap()).unwrap();
+    vic.take_tickets(t);
+    // Once it comes forward and the town clears it, it can refill again.
+    for r in &holds {
+        town.clear_hold(&r.id()).unwrap();
+    }
+    let terms = town.refill_terms().unwrap();
+    town.answer_refill(&popup.refill_request(&terms, 4).unwrap()).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A top-up from `card`, credited: its capture.
+fn top_up_with(ramp: &mut CardRamp, rampn: &mut Node, psp: &mut SimPsp, town: &mut Node, who: &mut Node, card: &str, amount: u64) -> String {
+    let (claim, c) = who.deposit_claim(&ramp.info.schema).unwrap();
+    let cap = psp.top_up_with(card, amount, c.0);
+    ramp.claim(c, claim).unwrap();
+    round(ramp, rampn, psp, town);
+    meet(who, rampn);
+    cap
 }
