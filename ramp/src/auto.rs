@@ -84,26 +84,23 @@ impl Ramp {
         self.pool.cosigners.iter().position(|k| *k == key)
     }
 
-    /// One round. Credit final deposits and follow what's been sent; then,
-    /// with none of the pool in flight, refresh the pool if that's due, or
-    /// else pay out every ready withdrawal in one payout. A withdrawal a
-    /// co-signer holds is set aside, so the rest still go.
+    /// One round. Credit final deposits and follow what's been sent; then
+    /// refresh the pool if that's due, or else pay out every ready
+    /// withdrawal in one payout. A withdrawal a co-signer holds is set
+    /// aside, so the rest still go.
     pub fn tick<C: L1>(&mut self, node: &mut Node, chain: &mut C, signers: &mut [&mut dyn Signer]) -> Result<Vec<Event>, String> {
         let mut ev: Vec<Event> = self.scan(node, &*chain)?.iter().map(|r| Event::Credited(r.id())).collect();
         let f = self.follow(node, chain)?;
         ev.extend(f.confirmed.into_iter().map(Event::Confirmed));
         ev.extend(f.again.into_iter().map(Event::SentAgain));
         ev.extend(f.lost.into_iter().map(|(t, e)| Event::Lost(t, e)));
-        // One pool spend at a time: the next spends the last one's change.
-        if !self.sent.is_empty() {
-            return Ok(ev);
-        }
         let (n, k) = (self.pool.cosigners.len(), self.pool.threshold);
         match self.refresh_due(&*chain) {
             Ok(Some(r)) => {
                 let (mut cosigned, mut got) = (vec![vec![]; n], 0);
                 for s in signers.iter_mut() {
                     let Some(c) = self.index(s.public()) else { continue };
+                    // Exactly k: the leaf refuses more.
                     if got == k {
                         break;
                     }
@@ -131,7 +128,9 @@ impl Ramp {
             Err(e) => ev.push(Event::Stalled(e)),
         }
         let height = chain.height()?;
-        'round: while let Some(r) = self.payout(&*chain, height)? {
+        // Each pass either pays out or holds one more withdrawal.
+        'round: for _ in 0..=self.withdrawals.len() {
+            let Some(r) = self.payout(&*chain, height)? else { break };
             self.offer(&r)?;
             let (mut cosigned, mut got): (Vec<Vec<Option<Signature>>>, usize) = (vec![vec![]; n], 0);
             for s in signers.iter_mut() {

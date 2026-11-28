@@ -285,6 +285,11 @@ impl L1 for SimChain {
         if out > inn {
             return Err("outputs exceed inputs".into());
         }
+        // Regtest's least relay fee: a sat a vbyte. (An outside wallet's
+        // payments here have no inputs to pay it from.)
+        if !tx.input.is_empty() && inn - out < tx.vsize() as u64 {
+            return Err("min relay fee not met".into());
+        }
         for i in &tx.input {
             self.outputs.get_mut(&i.previous_output).unwrap().2 = true;
         }

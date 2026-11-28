@@ -73,6 +73,20 @@ fn regtest_spk(address: &str) -> Result<ScriptBuf, String> {
 /// The least a Taproot output can carry and still relay.
 pub const DUST: u64 = 330;
 
+/// How many of `values`, taken in order, cover `need` with change of
+/// none or at least dust: change under dust can't be an output, and the
+/// pool must get back all it doesn't pay out.
+pub fn select(values: &[u64], need: u64) -> Option<usize> {
+    let mut have = 0;
+    for (n, v) in std::iter::once(&0).chain(values).enumerate() {
+        have += v;
+        if have == need || have >= need + DUST {
+            return Some(n);
+        }
+    }
+    None
+}
+
 /// A ramp's terms: what the town posts beside its [`RampInfo`], and what
 /// its co-signers hold it to.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -323,9 +337,6 @@ impl Ramp {
         let s: SavedRamp = ciborium::from_reader(read_sealed(&vault, path)?.as_slice()).map_err(|e| e.to_string())?;
         let key = keypair(&s.key)?;
         let pool = Pool::new(key.x_only_public_key().0, s.cosigners, s.threshold, s.terms.recovery)?;
-        if pool.address(KnownHrp::Regtest).to_string() != s.info.pool {
-            return Err("the saved keys aren't this ramp's pool".into());
-        }
         Ok(Ramp {
             info: s.info,
             terms: s.terms,
@@ -469,15 +480,13 @@ impl Ramp {
 
     /// Pool outputs the ramp can spend: final ones (`min_conf` deep, so a
     /// reorg can't take a deposit out from under a payout), or the change
-    /// of its own pool spends once confirmed; none a sent spend uses.
-    /// Each with its depth: those last offered for a payout first, then
-    /// the largest.
+    /// of its own pool spends once confirmed. Each with its depth: those
+    /// last offered for a payout first, then the largest.
     pub fn spendable(&self, chain: &impl L1) -> Result<Vec<(OutPoint, TxOut, u32)>, String> {
-        let used: BTreeSet<OutPoint> = self.sent.iter().flat_map(|s| s.tx.input.iter().map(|i| i.previous_output)).collect();
         let mut u: Vec<_> = chain
             .utxos(&self.pool.script_pubkey())?
             .into_iter()
-            .filter(|(op, _, conf)| !used.contains(op) && (*conf >= self.terms.min_conf || self.own.contains(&op.txid)))
+            .filter(|(op, _, conf)| *conf >= self.terms.min_conf || self.own.contains(&op.txid))
             .collect();
         u.sort_by_key(|(op, o, _)| (!self.offered.contains(op), std::cmp::Reverse(o.value), *op));
         Ok(u)
@@ -499,19 +508,14 @@ impl Ramp {
         }
         // The pool pays out exactly what is retired: each amount less the town's fee.
         let need: u64 = items.iter().map(|it| it.amount - self.info.fee(it.amount)).sum();
-        let enough = |have: u64| have == need || have >= need + DUST;
-        let (mut input, mut prevouts, mut have) = (vec![], vec![], 0u64);
-        for (op, o, _) in self.spendable(chain)? {
-            if enough(have) {
-                break;
-            }
-            have += o.value.to_sat();
-            input.push(TxIn { previous_output: op, script_sig: ScriptBuf::new(), sequence: Sequence::ENABLE_RBF_NO_LOCKTIME, witness: Witness::new() });
-            prevouts.push(o);
-        }
-        if !enough(have) {
-            return Err("the pool can't cover it".into());
-        }
+        let utxos = self.spendable(chain)?;
+        let take = select(&utxos.iter().map(|(_, o, _)| o.value.to_sat()).collect::<Vec<_>>(), need).ok_or("the pool can't cover it")?;
+        let (input, prevouts): (Vec<TxIn>, Vec<TxOut>) = utxos
+            .into_iter()
+            .take(take)
+            .map(|(op, o, _)| (TxIn { previous_output: op, script_sig: ScriptBuf::new(), sequence: Sequence::ENABLE_RBF_NO_LOCKTIME, witness: Witness::new() }, o))
+            .unzip();
+        let have: u64 = prevouts.iter().map(|o| o.value.to_sat()).sum();
         let mut output: Vec<TxOut> = which.iter().map(|&i| TxOut { value: Amount::ZERO, script_pubkey: self.withdrawals[i].spk.clone() }).collect();
         if have > need {
             output.push(TxOut { value: Amount::from_sat(have - need), script_pubkey: self.pool.script_pubkey() });
@@ -599,9 +603,6 @@ impl Ramp {
             self.withdrawals[i].done = Some(txid);
         }
         self.own.insert(txid);
-        if !withdrawals.is_empty() {
-            self.offered.clear();
-        }
         self.save()?;
         if let Err(e) = chain.broadcast(tx) {
             self.sent.retain(|s| s.tx.compute_txid() != txid);

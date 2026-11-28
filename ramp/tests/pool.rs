@@ -117,13 +117,17 @@ fn ramp_and_two_of_three() {
         [Some(c0), Some(c1), None],
         [Some(c0), None, Some(c2)],
         [None, Some(c1), Some(c2)],
-        [Some(c0), Some(c1), Some(c2)],
     ] {
         let tx = signed(&s, &s.ramp, &by);
         for i in 0..tx.input.len() {
             s.pool.verify_spend(&tx, &s.prevouts, i).unwrap();
         }
     }
+    // The leaf ends `2 NUMEQUAL`: three signatures fail it, as on Bitcoin.
+    assert_eq!(
+        s.pool.verify_spend(&signed(&s, &s.ramp, &[Some(c0), Some(c1), Some(c2)]), &s.prevouts, 0).unwrap_err(),
+        "3 co-signers signed; the leaf takes exactly 2"
+    );
     let tx = signed(&s, &s.ramp, &[Some(c0), Some(c1)]);
     let id = s.chain.broadcast(tx.clone()).unwrap();
     assert_eq!(s.chain.broadcast(tx).unwrap(), id, "sending it again is a no-op, as on bitcoind");
@@ -404,7 +408,8 @@ fn recovery_after_the_timelock() {
     let err = |tx: &Transaction| s.pool.verify_recovery(tx, &s.prevouts, 0).unwrap_err();
 
     // The script's side: who signed, and that the sequence can satisfy the CSV.
-    for by in [[Some(c0), Some(c1), None], [None, Some(c1), Some(c2)], [Some(c0), Some(c1), Some(c2)]] {
+    assert_eq!(err(&recovered(&s, &tx, &[Some(c0), Some(c1), Some(c2)])), "3 co-signers signed; the leaf takes exactly 2");
+    for by in [[Some(c0), Some(c1), None], [None, Some(c1), Some(c2)]] {
         let t = recovered(&s, &tx, &by);
         for i in 0..t.input.len() {
             s.pool.verify_recovery(&t, &s.prevouts, i).unwrap();
@@ -503,4 +508,17 @@ fn relative_lock_times_on_the_chain() {
     s.chain.mine(3);
     assert_eq!(s.chain.broadcast(spend(Sequence::from_height(5), Version::TWO)).unwrap_err(), "an input is younger than its relative lock time");
     s.chain.broadcast(spend(Sequence::from_height(5), Version::ONE)).unwrap();
+}
+
+#[test]
+fn coin_selection_leaves_no_dust_change() {
+    use pave_ramp::select;
+    assert_eq!(select(&[1_000], 1_000), Some(1), "exact: no change");
+    assert_eq!(select(&[1_330], 1_000), Some(1), "change of dust is an output");
+    assert_eq!(select(&[1_329, 500], 1_000), Some(2), "change under dust: take another");
+    assert_eq!(select(&[1_329], 1_000), None, "and none to take");
+    assert_eq!(select(&[400, 600], 1_000), Some(2));
+    assert_eq!(select(&[400, 700], 1_000), None, "change of 100");
+    assert_eq!(select(&[400, 500], 1_000), None, "not enough");
+    assert_eq!(select(&[], 0), Some(0));
 }

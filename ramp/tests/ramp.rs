@@ -11,3 +11,8 @@ fn sats_in_credit_around_sats_out() {
 fn visitors_for_a_night() {
     common::visitors("sim", &mut pave_ramp::chain::SimChain::new());
 }
+
+#[test]
+fn fees_rise_and_fall() {
+    common::fees(&mut pave_ramp::chain::SimChain::new());
+}

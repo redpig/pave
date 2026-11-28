@@ -344,6 +344,21 @@ mod tests {
     }
 
     #[test]
+    fn fee_estimates() {
+        let chain = |r: &'static [u8]| {
+            let (rpc, _) = serve(r);
+            RpcChain { node: rpc.clone(), faucet: rpc.clone(), watch: rpc, watch_name: "w".into(), mine_to: "a".into() }
+        };
+        // 0.00012 BTC per 1,000 vbytes is 12 sats a vbyte.
+        let c = chain(b"HTTP/1.1 200 OK\r\nContent-Length: 61\r\n\r\n{\"result\":{\"feerate\":0.00012,\"blocks\":6},\"error\":null,\"id\":1}");
+        assert_eq!(c.fee_rate().unwrap(), Some(12));
+        std::mem::forget(c);
+        let c = chain(b"HTTP/1.1 200 OK\r\nContent-Length: 74\r\n\r\n{\"result\":{\"errors\":[\"Insufficient data\"],\"blocks\":0},\"error\":null,\"id\":1}");
+        assert_eq!(c.fee_rate().unwrap(), None, "no estimate on a quiet regtest");
+        std::mem::forget(c);
+    }
+
+    #[test]
     fn amounts() {
         assert_eq!(btc(5_000), "0.00005000");
         assert_eq!(btc(123_456_789), "1.23456789");

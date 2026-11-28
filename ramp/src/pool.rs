@@ -201,7 +201,8 @@ impl Pool {
     }
 
     /// Count the co-signers who signed `msg`, from their witness elements
-    /// (the last co-signer's first), and require the threshold.
+    /// (the last co-signer's first), and require exactly the threshold:
+    /// the leaves end `<k> NUMEQUAL`, so Bitcoin refuses more as it does fewer.
     fn check_cosigners(&self, els: &[&[u8]], msg: &Message) -> Result<(), String> {
         let secp = Secp256k1::verification_only();
         let mut count = 0;
@@ -220,6 +221,9 @@ impl Pool {
                 "{count} co-signers signed; {} needed",
                 self.threshold
             ));
+        }
+        if count > self.threshold {
+            return Err(format!("{count} co-signers signed; the leaf takes exactly {}", self.threshold));
         }
         Ok(())
     }
