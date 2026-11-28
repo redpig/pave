@@ -1079,6 +1079,20 @@ fn double_spend(declines: bool) {
     let honest = cafe.my_coins_in(&schema)[0].state;
     let not_twice = spend_claim(&mut cafe, &schema, &honest).unwrap();
     assert!(ramp.claim_double_spend(&mut rampn, &mut psp, &not_twice).unwrap_err().contains("doesn't come from a double spend"));
+    // Nor is a record the café forges, spending Gus's change to itself: the
+    // ramp can't apply it, and it's no double spend, so Gus's card isn't
+    // charged.
+    let victim = gus.my_coins_in(&schema)[0].clone();
+    let mine = cafe.receive().unwrap();
+    let fake = pave_kernel::sign(cafe.view.scheme(), &cafe.key, &victim.holder, pave_kernel::Op::Transfer { state: victim.state, to: mine.clone(), receipt: Hash([4; 32]) });
+    let bytes = spend_claim_bytes(&schema, &fake.output(0));
+    let forged_spend = pave_ramp::card::SpendClaim { coin: fake.output(0), records: vec![fake.clone()], trade: trade(&mut cafe, &bytes).unwrap(), holder: pave_board::board::Trade { key: mine.clone(), sig: pave_kernel::Scheme::sign(cafe.view.scheme(), &cafe.key, &mine, &bytes, None) } };
+    assert!(ramp.claim_double_spend(&mut rampn, &mut psp, &forged_spend).unwrap_err().contains("doesn't come from a double spend"));
+    assert!(psp.charges.is_empty());
+    // Only a registered business claims.
+    let gus_coin = gus.my_coins_in(&schema)[0].state;
+    let from_gus = spend_claim(&mut gus, &schema, &gus_coin).unwrap();
+    assert!(ramp.claim_double_spend(&mut rampn, &mut psp, &from_gus).unwrap_err().contains("not a registered business"));
     let claim = spend_claim(&mut diner, &schema, &coin).unwrap();
     let ev = ramp.claim_double_spend(&mut rampn, &mut psp, &claim).unwrap();
     assert!(ramp.claim_double_spend(&mut rampn, &mut psp, &claim).unwrap_err().contains("already"));

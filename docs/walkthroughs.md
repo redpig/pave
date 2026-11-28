@@ -113,7 +113,7 @@ The transit agency runs buses, sells passes, and takes single fares.
 | 4. An uncertified scam shop pays an honest baker with it | At the baker's cash-out: the reversal follows the money | The baker, beyond its coverage, unless it disputes its share | RP20, RP27 |
 | 5. A bond from a stolen or kited account | At once: a bond counts only from the business's own payout account | Nothing: it goes back | RP25 |
 | 6. A business's wallet copied, its payouts redirected | By the business, if it notices within the hold on a changed account | Nothing if it notices; its payouts if it doesn't | RP22 |
-| 7. Two copies of a wallet spend the same credit offline | Where the two records first meet (here, the ramp): evidence naming the cheat, refused everywhere it reaches | The second business to cash out | K3, RP32 |
+| 7. Two copies of a wallet spend the same credit offline | Where the two records first meet (here, the ramp): evidence naming the cheat, refused everywhere it reaches | The cheat's card: the second business claims for the coin no one takes, and the ramp charges the card whose credit was spent twice and bars it (or, if it declines, takes it from the card's next top-up) | K3, RP32 |
 | 8. A transit pass shared between two phones | At once on a bus that saw it ridden; otherwise at the depot, which revokes it | The agency: the copy's rides until the buses sync | TR1, TR7 |
 | 9. One board member changes the fees | At once: only a quorum's resolution changes terms | Nothing | RP28 |
 
@@ -123,7 +123,6 @@ The transit agency runs buses, sells passes, and takes single fares.
 - **The certified merchant is where liability stops.** A certified shop's scam is caught before anything leaves (path 3); an uncertified one's lands on whoever it paid (path 4). A business taking a large payment of fresh card credit can't tell which it is.
 - **What's still open:**
   - A business's trade key can't be replaced. A thief holding a copy can re-register the payout account every epoch to stall payouts.
-  - A double spend of card credit falls on the second business, though the ramp knows which card topped up the coin. It could charge that card's later top-ups, or refuse them.
 
 ## The gaps, in order
 
@@ -135,7 +134,7 @@ The walks share a short list, most important first:
 4. **The swapper for large takings:** the ramp now swaps its credit and carries chargeback claims; what's left is reissuing a merchant's large takings in limited pieces, at a rate set by its record, so a business can spend a big payment in town.
 5. **Recovery:** a lost phone's pass and balance (W9).
 6. **A real provider** behind `Rails`.
-7. **From the fraudster paths:** replacing a business's trade key, and making a double spend of card credit the card's to pay (above).
+7. **From the fraudster paths:** replacing a business's trade key (above). A double spend of card credit is now the card's to pay.
 
 ## Cost note: circulation
 
