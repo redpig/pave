@@ -1158,6 +1158,11 @@ fn paid_on_by_an_uncertified_shop() {
     };
     let (mut baker, baker_id) = biz("baker", &mut town, &mut ramp, &rampn);
     let (mut grocer, grocer_id) = biz("grocer", &mut town, &mut ramp, &rampn);
+    // A stall with a cap of its own, which Vic pays directly: its share is
+    // ordinary friendly fraud, never good faith, cap or not.
+    let (mut stall, stall_id) = biz("stall", &mut town, &mut ramp, &rampn);
+    let t = trade(&mut stall, &cap_bytes(&schema, 3_000)).unwrap();
+    ramp.set_cap(&rampn, &t, 3_000).unwrap();
     // The baker takes up to 3,000 of credit its payer was itself paid, and
     // registers that with the ramp; no more than the terms allow.
     let t = trade(&mut baker, &cap_bytes(&schema, 9_000)).unwrap();
@@ -1185,9 +1190,10 @@ fn paid_on_by_an_uncertified_shop() {
     let v = vic.my_coins_in(&schema)[0].state;
     assert_eq!(vic.exposure(&schema, &v), 0);
     assert_eq!(pay(&mut vic, &mut popup, 4_000, 1), pave_board::pay::PayVerdict::Accept);
+    assert_eq!(pay(&mut vic, &mut stall, 500, 9), pave_board::pay::PayVerdict::Accept);
     // Nor does his change: he kept it.
     let change = vic.my_coins_in(&schema)[0].state;
-    assert_eq!((vic.view.coin(&change).unwrap().amount, vic.exposure(&schema, &change)), (1_000, 0));
+    assert_eq!((vic.view.coin(&change).unwrap().amount, vic.exposure(&schema, &change)), (500, 0));
     let p = popup.my_coins_in(&schema)[0].state;
     assert_eq!(popup.exposure(&schema, &p), 4_000, "the pop-up was paid it");
     // The baker refuses 3,500 of it, and takes 2,500.
@@ -1198,6 +1204,8 @@ fn paid_on_by_an_uncertified_shop() {
     meet(&mut grocer, &mut rampn);
     cash_out(&mut ramp, &mut rampn, &psp, &mut baker, 2_500);
     cash_out(&mut ramp, &mut rampn, &psp, &mut grocer, 1_000);
+    meet(&mut stall, &mut rampn);
+    cash_out(&mut ramp, &mut rampn, &psp, &mut stall, 500);
     let cb = psp.charge_back(&cap, 10_000);
     round(&mut ramp, &mut rampn, &mut psp, &mut town);
     psp.decide(&cb, Decision::Lost);
@@ -1212,6 +1220,8 @@ fn paid_on_by_an_uncertified_shop() {
     let g = share(grocer_id);
     assert_eq!((g.fair, g.covered + g.paid()), (0, 990));
     assert!(g.paid() > 0);
+    let st = share(stall_id);
+    assert_eq!((st.fair, st.covered + st.paid()), (0, 495), "paid directly: {st:?}");
     // The pop-up's two payments are reported, and the town holds it: it
     // can't show standing for new tickets. Vic, the victim, isn't held.
     let holds: Vec<_> = ev.iter().filter_map(|e| match e { CardEvent::Hold { record } => Some(record.clone()), _ => None }).collect();
@@ -1283,6 +1293,8 @@ fn a_copied_wallet_loses_its_trade_key() {
     // The café, on a new phone: its new wallet's trade key asks to stand
     // for the café, and the café's bank sends a cent from its own account.
     let mut cafe2 = join(&mut town, "cafe2", &dir, &[]);
+    let other = trade(&mut cafe2, &rekey_bytes(&schema, &Hash([9; 32]))).unwrap();
+    assert!(ramp.request_rekey(&rampn, &cafe_id, &other).unwrap_err().contains("not signed"), "signed for another business");
     let t = trade(&mut cafe2, &rekey_bytes(&schema, &cafe_id)).unwrap();
     ramp.request_rekey(&rampn, &cafe_id, &t).unwrap();
     assert!(ramp.request_rekey(&rampn, &cafe_id, &trade(&mut cafe, &rekey_bytes(&schema, &cafe_id)).unwrap()).unwrap_err().contains("already speaks"));
