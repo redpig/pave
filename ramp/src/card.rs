@@ -589,15 +589,16 @@ impl CardRamp {
         (Business::trailing(&b.volume, epoch, t) * self.terms.coverage_bps as u64 / 10_000).saturating_sub(Business::trailing(&b.covered, epoch, t))
     }
 
-    /// Charge a business `amount` of a chargeback, on cash-out `i`. Unless
-    /// it's a scam, its coverage pays first, as far as the reserve can;
+    /// Charge a business `amount` of a chargeback, on cash-out `i`, while
+    /// it's still counted as claimed. Unless it's a scam, its coverage pays
+    /// first, as far as the reserve is free (`balance` is the account's);
     /// then its bond; then what the cash-out still has due is withheld;
     /// the rest it owes.
     #[allow(clippy::too_many_arguments)]
-    fn charge(&mut self, i: usize, amount: u64, chargeback: &str, scam: bool, epoch: u32, reserve: &mut i64, ev: &mut Vec<CardEvent>) {
+    fn charge(&mut self, node: &Node, i: usize, amount: u64, chargeback: &str, scam: bool, epoch: u32, balance: i64, ev: &mut Vec<CardEvent>) {
         let business = self.cashouts[i].business;
-        let covered = if scam { 0 } else { amount.min(self.coverage(&business, epoch)).min((*reserve).max(0) as u64) };
-        *reserve -= covered as i64;
+        let free = (balance - self.obligations(node)).max(0) as u64;
+        let covered = if scam { 0 } else { amount.min(self.coverage(&business, epoch)).min(free) };
         let b = self.businesses.get_mut(&business).unwrap();
         let bonded = (amount - covered).min(b.bond);
         b.bond -= bonded;
@@ -638,7 +639,7 @@ impl CardRamp {
 
     /// Collect what open reversals claim of cash-out `i`'s coin, within
     /// what it carries.
-    fn collect(&mut self, node: &Node, i: usize, epoch: u32, reserve: &mut i64, ev: &mut Vec<CardEvent>) {
+    fn collect(&mut self, node: &Node, i: usize, epoch: u32, balance: i64, ev: &mut Vec<CardEvent>) {
         let Some(state) = self.cashouts[i].state else { return };
         for r in 0..self.reversals.len() {
             let (source, amount, left) = (self.reversals[r].source, self.reversals[r].amount, self.reversals[r].left);
@@ -647,10 +648,10 @@ impl CardRamp {
             if take == 0 {
                 continue;
             }
+            let (cb, scam) = (self.reversals[r].chargeback.clone(), self.reversals[r].scam);
+            self.charge(node, i, take, &cb, scam, epoch, balance, ev);
             self.reversals[r].left -= take;
             self.cashouts[i].claimed += take;
-            let (cb, scam) = (self.reversals[r].chargeback.clone(), self.reversals[r].scam);
-            self.charge(i, take, &cb, scam, epoch, reserve, ev);
         }
     }
 
@@ -674,7 +675,7 @@ impl CardRamp {
         let ack = node.take_payment(rec)?;
         let state = rec.output(0);
         let rest = node.settle_withdrawal(&self.info, &state)?;
-        let mut reserve = self.free_reserve(node, rails)?;
+        let balance = rails.balance()?;
         let c = &mut self.cashouts[i];
         c.state = Some(state);
         c.net = rest;
@@ -682,7 +683,7 @@ impl CardRamp {
         let business = c.business;
         self.businesses.get_mut(&business).unwrap().volume.push((epoch, rest));
         let mut ev = vec![];
-        self.collect(node, i, epoch, &mut reserve, &mut ev);
+        self.collect(node, i, epoch, balance, &mut ev);
         self.save()?;
         Ok((ack, ev))
     }
@@ -789,7 +790,7 @@ impl CardRamp {
     /// first to cash-outs already taken. What's left is collected from
     /// cash-outs to come.
     #[allow(clippy::too_many_arguments)]
-    fn reverse(&mut self, node: &Node, chargeback: &str, source: Hash, amount: u64, scam: bool, epoch: u32, reserve: &mut i64, ev: &mut Vec<CardEvent>) {
+    fn reverse(&mut self, node: &Node, chargeback: &str, source: Hash, amount: u64, scam: bool, epoch: u32, balance: i64, ev: &mut Vec<CardEvent>) {
         ev.push(CardEvent::Reversed { chargeback: chargeback.into(), source, amount, scam });
         self.reversals.push(Reversal { chargeback: chargeback.into(), source, amount, left: amount, scam });
         let r = self.reversals.len() - 1;
@@ -800,9 +801,9 @@ impl CardRamp {
             if take == 0 {
                 continue;
             }
+            self.charge(node, i, take, chargeback, scam, epoch, balance, ev);
             self.reversals[r].left -= take;
             self.cashouts[i].claimed += take;
-            self.charge(i, take, chargeback, scam, epoch, reserve, ev);
         }
     }
 
@@ -839,7 +840,11 @@ impl CardRamp {
     /// Then settle disputes businesses filed about their shares.
     pub fn follow(&mut self, node: &Node, rails: &mut impl Rails, disputes: &BTreeMap<Hash, Dispute>, epoch: u32) -> Result<Vec<CardEvent>, String> {
         let mut ev = vec![];
-        let mut reserve = self.free_reserve(node, rails)?;
+        // What's free of the reserve is the account less what the ramp owes,
+        // reckoned afresh at each charge: a chargeback's claim comes off what
+        // the ramp owes once it's made, and the share of a top-up that was
+        // never credit is never claimed, so the reserve pays it.
+        let balance = rails.balance()?;
         for cb in rails.chargebacks()? {
             let fresh = !self.cases.iter().any(|c| c.chargeback == cb.id);
             let i = self.case(&cb);
@@ -869,14 +874,10 @@ impl CardRamp {
                     Some(_) => {}
                 }
             }
-            // The provider already took it from the account: what the
-            // reserve has free is reckoned as if it hadn't, and then pays
-            // what isn't collected.
-            reserve += cb.amount as i64;
             let mut scam = 0;
             if let Some(p) = ruled_scam {
                 scam = cb.amount.min(node.traced(&p, &BTreeMap::new()).1);
-                self.reverse(node, &cb.id, p, scam, true, epoch, &mut reserve, &mut ev);
+                self.reverse(node, &cb.id, p, scam, true, epoch, balance, &mut ev);
             }
             // The rest is traced from the top-up's minted coin (the
             // depositor's credit and the town's fee), as far as it holds:
@@ -890,14 +891,11 @@ impl CardRamp {
             let minted = minted.ok_or("a credit that isn't a split of a mint")?;
             let spread = (cb.amount - scam).min(node.traced(&minted, &BTreeMap::new()).1);
             if spread > 0 {
-                self.reverse(node, &cb.id, minted, spread, false, epoch, &mut reserve, &mut ev);
+                self.reverse(node, &cb.id, minted, spread, false, epoch, balance, &mut ev);
             }
             if cb.amount - scam > spread {
                 ev.push(CardEvent::FromReserve { chargeback: cb.id.clone(), amount: cb.amount - scam - spread });
             }
-            // The reserve pays what was never credit. What's still in
-            // circulation it doesn't: that's withheld when it's cashed out.
-            reserve -= (cb.amount - scam - spread) as i64;
             self.cases[i].done = true;
         }
         // A business that contested may dispute its share: ruled for it,
@@ -919,8 +917,8 @@ impl CardRamp {
                     let b = self.businesses.get_mut(&s.business).unwrap();
                     let cancel = s.owed.min(b.owed);
                     b.owed -= cancel;
-                    let cash = (s.paid() - cancel).min(reserve.max(0) as u64);
-                    reserve -= cash as i64;
+                    let cash = (s.paid() - cancel).min((balance - self.obligations(node)).max(0) as u64);
+                    let b = self.businesses.get_mut(&s.business).unwrap();
                     let bond = cash.min(s.bonded);
                     b.bond += bond;
                     b.refund += cash - bond;

@@ -314,7 +314,16 @@ fn card_visitors() {
     assert!(psp.responses.contains(&(cb_fay.clone(), receipt.clone())));
     psp.decide(&cb_fay, Decision::Lost);
     assert!(ramp.contest(&rampn, &mut psp, &t, &cb_fay, &receipt).unwrap_err().contains("already decided"), "evidence is for while it's open");
+    // Fay names her café payment as a scam, and a panel finds the café did
+    // serve her: her chargeback goes the ordinary way.
+    let e = rampn.epoch();
+    ramp.name_payment(&rampn, &psp, &cb_fay, &fay_cafe, e).unwrap();
+    {
+        let mut others: Vec<&mut Node> = vec![&mut rampn, &mut cafe, &mut shop, &mut vic, &mut gus];
+        ruled(&mut town, &mut fay, chargeback_subject(&cb_fay, &fay_cafe), QUESTION, Some(cafe_id), Answer::No, &mut arbs, &mut others);
+    }
     let ev = round(&mut ramp, &mut rampn, &mut psp, &mut town);
+    assert!(!ev.iter().any(|e| matches!(e, CardEvent::Reversed { scam: true, .. })), "ruled no: not a scam: {ev:?}");
     // 2,700 was minted; the 300 kept back as reserve was never credit.
     let fay_mint = minted(&ramp, &rampn, &psp, &caps[1]);
     assert!(ev.contains(&CardEvent::Reversed { chargeback: cb_fay.clone(), source: fay_mint, amount: 2_700, scam: false }) && ev.contains(&CardEvent::FromReserve { chargeback: cb_fay.clone(), amount: 300 }), "{ev:?}");
@@ -425,6 +434,60 @@ fn a_share_ruled_for_the_business_comes_back() {
     assert!(ev.contains(&CardEvent::Refunded { business: cafe_id, amount: w }), "{ev:?}");
     assert!(psp.paid("cafe-acct") - before >= w, "the refund reaches its account");
     assert_eq!(ramp.businesses[&cafe_id].refund, 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_owed_share_is_forgiven() {
+    // As above, but the café has been paid before the chargeback lands, so
+    // its share is owed rather than withheld. Ruled for it, that's forgiven.
+    let dir = std::env::temp_dir().join(format!("pave-ramp-forgive-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut town = Node::init_town(&dir.join("town"), "test").unwrap();
+    let mut rampn = join(&mut town, "ramp", &dir, &[]);
+    let mut cafe = join(&mut town, "cafe", &dir, &[]);
+    let mut vic = join(&mut town, "vic", &dir, &[]);
+    let mut arbs: Vec<Node> = (0..2).map(|i| join(&mut town, &format!("arb{i}"), &dir, &[])).collect();
+    let treasury = rampn.receive().unwrap();
+    let mut terms = CardTerms::new("Pine dollars", 1_000_000);
+    terms.reserve_bps = 5_000;
+    let mut ramp = CardRamp::open(&mut town, &mut rampn, terms, treasury, &dir.join("card.state")).unwrap();
+    meet(&mut rampn, &mut town);
+    let schema = ramp.info.schema;
+    let mut psp = SimPsp::new();
+    let t = trade(&mut cafe, &register_bytes(&schema, "cafe-acct")).unwrap();
+    let cafe_id = ramp.register(&rampn, &t, "cafe-acct", rampn.epoch()).unwrap();
+    let (claim, c) = vic.deposit_claim(&schema).unwrap();
+    let cap = psp.top_up(2_000, c.0);
+    ramp.claim(c, claim).unwrap();
+    round(&mut ramp, &mut rampn, &mut psp, &mut town);
+    meet(&mut vic, &mut rampn);
+    meet(&mut vic, &mut cafe);
+    let inv = cafe.invoice_in(schema, 900, Hash([7; 32])).unwrap();
+    common::pay(&mut vic, &mut cafe, &inv);
+    meet(&mut cafe, &mut rampn);
+    cash_out(&mut ramp, &mut rampn, &psp, &mut cafe, 900);
+    let mut all: Vec<&mut Node> = vec![&mut rampn, &mut cafe, &mut vic];
+    next_epoch(&mut town, &mut all);
+    let ev = round(&mut ramp, &mut rampn, &mut psp, &mut town);
+    assert!(ev.contains(&CardEvent::PaidOut { business: cafe_id, amount: 891 }), "{ev:?}");
+    let cb = psp.charge_back(&cap, 900);
+    round(&mut ramp, &mut rampn, &mut psp, &mut town);
+    let receipt = b"Vic's dinner".to_vec();
+    let t = trade(&mut cafe, &contest_bytes(&schema, &cb, &receipt)).unwrap();
+    ramp.contest(&rampn, &mut psp, &t, &cb, &receipt).unwrap();
+    psp.decide(&cb, Decision::Lost);
+    let ev = round(&mut ramp, &mut rampn, &mut psp, &mut town);
+    let (c, b, w, o) = charged(&ev, cafe_id);
+    assert_eq!((c, b, w), (8, 0, 0), "{ev:?}");
+    assert!(o > 0 && ramp.businesses[&cafe_id].owed == o, "{ev:?}");
+    {
+        let mut others: Vec<&mut Node> = vec![&mut rampn, &mut vic];
+        ruled(&mut town, &mut cafe, share_subject(&cb, &cafe_id), SHARE_QUESTION, None, Answer::Yes, &mut arbs, &mut others);
+    }
+    let ev = round(&mut ramp, &mut rampn, &mut psp, &mut town);
+    assert!(ev.contains(&CardEvent::Refunded { business: cafe_id, amount: o }), "{ev:?}");
+    assert_eq!(ramp.businesses[&cafe_id].owed, 0, "forgiven");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
