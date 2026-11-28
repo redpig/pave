@@ -54,11 +54,12 @@ use std::path::{Path, PathBuf};
 /// The hash an epoch's anchor carries: the town's tick head and the ramp's ledger.
 pub fn anchor_hash(head: &Hash, ledger: &Ledger) -> [u8; 32] {
     hash_of(
-        "pave/ramp/anchor/v1",
+        "pave/ramp/anchor/v2",
         &[
             head.0.as_slice(),
             &ledger.minted.to_be_bytes(),
             &ledger.retired.to_be_bytes(),
+            &ledger.float.to_be_bytes(),
         ],
     )
     .0
@@ -114,6 +115,10 @@ pub struct Terms {
     pub consolidate_at: usize,
     /// Sats per vbyte when the chain has no estimate.
     pub fee_rate: u64,
+    /// What a refill of the ramp's float mints (board/src/float.rs): the
+    /// most of its credit its online key holds at once.
+    #[serde(default)]
+    pub float: u64,
 }
 
 impl Terms {
@@ -130,6 +135,7 @@ impl Terms {
             refresh_at: pool::RECOVERY as u32 * 3 / 4,
             consolidate_at: 20,
             fee_rate: 2,
+            float: 1_000_000,
         }
     }
 
@@ -317,6 +323,7 @@ impl Ramp {
             chain: "bitcoin-regtest".into(),
             pool: pool.address(KnownHrp::Regtest).to_string(),
             min_conf: terms.min_conf,
+            float: terms.float,
         };
         let r = Ramp {
             info,

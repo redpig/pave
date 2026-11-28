@@ -137,13 +137,9 @@ fn ruled_with(town: &mut Node, filer: &mut Node, subject: Hash, question: &str, 
     epochs(town, filer, &mut second, arbs, others, 3);
 }
 
-/// The minted coin a top-up credited: the depositor's share and the fee.
+/// The depositor's coin a top-up credited, which a chargeback is traced from.
 fn minted(ramp: &CardRamp, rampn: &Node, psp: &SimPsp, capture: &str) -> Hash {
-    let root = ramp.credited(rampn, psp, capture).unwrap().unwrap();
-    match &rampn.view.creator(&root).unwrap().op {
-        pave_kernel::Op::Split { state, .. } => *state,
-        _ => panic!(),
-    }
+    ramp.credited(rampn, psp, capture).unwrap().unwrap()
 }
 
 #[test]
@@ -262,13 +258,13 @@ fn card_visitors() {
     assert!(!after.iter().any(|e| matches!(e, CardEvent::Reversed { chargeback, .. } | CardEvent::FromReserve { chargeback, .. } if *chargeback == cb_won)), "a chargeback the ramp won costs nothing: {after:?}");
     let gus_mint = minted(&ramp, &rampn, &psp, &caps[2]);
     assert!(ev.contains(&CardEvent::Reversed { chargeback: cb_gus.clone(), source: gus_mint, amount: 150, scam: false }), "{ev:?}");
-    // 150 of the 900 minted: 149 of Gus's 891 and 1 of the fee; of the 149,
-    // 134 went with the 800 to the café (the rest of a split's share goes
-    // to its first part).
-    assert_eq!(charged(&ev, cafe_id), (134, 0, 0, 0), "{ev:?}");
-    assert_eq!(ramp.coverage(&cafe_id, rampn.epoch()), (2_970 + 2_475 + 792) / 10 - 134, "coverage spent is gone");
+    // 150 of Gus's 891 of credit (the 9 of the fee was the town's, never
+    // his): 135 of it went with the 800 to the café (the rest of a split's
+    // share goes to its first part).
+    assert_eq!(charged(&ev, cafe_id), (135, 0, 0, 0), "{ev:?}");
+    assert_eq!(ramp.coverage(&cafe_id, rampn.epoch()), (2_970 + 2_475 + 792) / 10 - 135, "coverage spent is gone");
     let lost = |ramp: &CardRamp| ramp.losses.iter().map(|(_, a)| a).sum::<u64>();
-    assert_eq!(lost(&ramp), 134, "what the reserve paid, for the hold");
+    assert_eq!(lost(&ramp), 135, "what the reserve paid, for the hold");
 
     // Vic charges back 5,500: the 5,000 the shop took, and 500 more. Vic
     // names the shop's payment and disputes it; a panel rules it was for
@@ -294,14 +290,14 @@ fn card_visitors() {
     let (c, b, w, o) = charged(&ev[..at], shop_id);
     assert_eq!((c, b, w + o, o), (0, 0, 2_970, paid_shop), "{ev:?}");
     assert_eq!(charged(&ev[..at], cafe_id), (0, 0, 0, 0), "the café Vic paid honestly isn't touched by the scam");
-    // The other 500 is traced from Vic's top-up: 495 of it to Vic's 8,910,
-    // 278 of that with the 5,000 to the shop (already all claimed) and 167
+    // The other 500 is traced from Vic's 8,910 of credit: 281 of it with
+    // the 5,000 to the shop (already all claimed) and 169
     // with the 3,000 to the café.
     let vic_mint = minted(&ramp, &rampn, &psp, &caps[0]);
     assert!(ev.contains(&CardEvent::Reversed { chargeback: cb_vic.clone(), source: vic_mint, amount: 500, scam: false }), "{ev:?}");
     let (c, b, w, o) = charged(&ev[at..], cafe_id);
-    assert_eq!(c + b + w + o, 167, "{ev:?}");
-    assert!(c <= (2_970 + 2_475 + 792) / 10 - 134, "within the café's coverage left");
+    assert_eq!(c + b + w + o, 169, "{ev:?}");
+    assert!(c <= (2_970 + 2_475 + 792) / 10 - 135, "within the café's coverage left");
 
     // Fay disputes her whole 3,000 top-up. The café contests it while it's
     // open, with her receipt, which goes to the provider; the network
@@ -327,11 +323,12 @@ fn card_visitors() {
     }
     let ev = round(&mut ramp, &mut rampn, &mut psp, &mut town);
     assert!(!ev.iter().any(|e| matches!(e, CardEvent::Reversed { scam: true, .. })), "ruled no: not a scam: {ev:?}");
-    // 2,700 was minted; the 300 kept back as reserve was never credit.
+    // 2,673 was credited: the 300 kept back as reserve and the 27 fee were
+    // never hers to spend.
     let fay_mint = minted(&ramp, &rampn, &psp, &caps[1]);
     let lost_before = lost(&ramp) - charged(&ev, cafe_id).0;
-    assert!(ev.contains(&CardEvent::Reversed { chargeback: cb_fay.clone(), source: fay_mint, amount: 2_700, scam: false }) && ev.contains(&CardEvent::FromReserve { chargeback: cb_fay.clone(), amount: 300 }), "{ev:?}");
-    assert!(lost_before >= 134 + 300, "the never-credit part is the reserve's loss too");
+    assert!(ev.contains(&CardEvent::Reversed { chargeback: cb_fay.clone(), source: fay_mint, amount: 2_673, scam: false }) && ev.contains(&CardEvent::FromReserve { chargeback: cb_fay.clone(), amount: 327 }), "{ev:?}");
+    assert!(lost_before >= 135 + 327, "the never-credit part is the reserve's loss too");
     // The café's 2,500 from Fay, 2,475 after the fee, is all from it.
     let (c, b, w, o) = charged(&ev, cafe_id);
     assert_eq!(c + b + w + o, 2_475, "{ev:?}");
@@ -561,23 +558,23 @@ fn bonds_come_from_the_payout_account() {
     let cb = psp.charge_back(&cap, 980);
     psp.decide(&cb, Decision::Lost);
     let ev = ramp.tick(&mut rampn, &mut psp, &ds, 1).unwrap();
-    // 980 minted (1,000 less the 2% reserve), 971 to Gus and 9 fee; of
+    // 980 credited (1,000 less the 2% reserve), 971 to Gus and 9 fee; of
     // Gus's, 900 to the bakery: 891 after its fee, all charged. Its
     // coverage (half of 891) is more than the reserve has free, which is
-    // the 20 kept back from Gus's top-up: the reserve pays 20, the bond
-    // the rest.
+    // the 20 kept back from Gus's top-up less the town's 9 fee, still
+    // owed: the reserve pays 11, the bond the rest.
     let (c, b, w, o) = charged(&ev, id);
-    assert_eq!((c, c + b + w + o), (20, 891), "{ev:?}");
-    assert_eq!((b, w, o), (871, 0, 0), "{ev:?}");
-    assert_eq!(ramp.businesses[&id].bond, 5_000 - 871);
+    assert_eq!((c, c + b + w + o), (11, 891), "{ev:?}");
+    assert_eq!((b, w, o), (880, 0, 0), "{ev:?}");
+    assert_eq!(ramp.businesses[&id].bond, 5_000 - 880);
     // The bond stays while chargebacks could still reach it, then comes
     // back to the account.
     let t = trade(&mut bakery, &unbond_bytes(&schema, 2)).unwrap();
     assert!(ramp.unbond(&rampn, &mut psp, &t, 2).unwrap_err().contains("stays"));
     let before = psp.paid("bakery-acct");
     let t = trade(&mut bakery, &unbond_bytes(&schema, 4)).unwrap();
-    assert_eq!(ramp.unbond(&rampn, &mut psp, &t, 4).unwrap(), 5_000 - 871);
-    assert_eq!(psp.paid("bakery-acct") - before, 5_000 - 871);
+    assert_eq!(ramp.unbond(&rampn, &mut psp, &t, 4).unwrap(), 5_000 - 880);
+    assert_eq!(psp.paid("bakery-acct") - before, 5_000 - 880);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

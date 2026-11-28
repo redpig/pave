@@ -7,16 +7,17 @@
 //!   only its own credit.
 //! - **Deposits.** The depositor's wallet makes a fresh credential and a
 //!   commitment to it, and puts the commitment on the outside system with
-//!   the deposit. Once confirmed, the ramp mints the amount to a fresh key
-//!   of its own and splits it to the depositor, less the fee to the town,
-//!   with a receipt naming the deposit. A deposit credited twice shows as
-//!   two receipts naming it.
+//!   the deposit. Once confirmed, the ramp pays it from its float
+//!   (board/src/float.rs: its budget mints only to the float), less the
+//!   fee to the town, with a receipt naming the deposit. A deposit credited
+//!   twice shows as two receipts naming it.
 //! - **Withdrawals.** An ordinary payment to the ramp, against an invoice
 //!   whose memo commits to the payout address and amount, so standing, the
 //!   cheat list and the acceptance check all apply. The ramp pays out
 //!   after the challenge period and retires the credit.
-//! - **Audit.** Every view keeps what each schema has minted and retired;
-//!   what's outstanding should never exceed what the pool holds.
+//! - **Audit.** Every view keeps what each schema has minted and retired,
+//!   and what's still in the ramp's float; what's outstanding (minted, less
+//!   retired, less the float) should never exceed what the pool holds.
 
 use crate::node::{apply_ok, Node};
 use crate::pay::Invoice;
@@ -56,6 +57,10 @@ pub struct RampInfo {
     pub pool: String,
     /// Confirmations a deposit needs before it's credited.
     pub min_conf: u32,
+    /// What a refill of the ramp's float mints: the most its online key
+    /// holds at once, unless one deposit is larger.
+    #[serde(default)]
+    pub float: u64,
 }
 
 impl RampInfo {
@@ -129,13 +134,16 @@ pub fn withdraw_fee_receipt(paid: &Hash) -> Hash {
 pub struct Ledger {
     pub minted: u64,
     pub retired: u64,
+    /// Minted to the ramp's float and not yet paid out.
+    #[serde(default)]
+    pub float: u64,
     /// Deposit receipts that credited more than once.
     pub double_credits: Vec<Hash>,
 }
 
 impl Ledger {
     pub fn outstanding(&self) -> u64 {
-        self.minted.saturating_sub(self.retired)
+        self.minted.saturating_sub(self.retired).saturating_sub(self.float)
     }
 }
 
@@ -183,9 +191,9 @@ impl Node {
         Ok((claim, c))
     }
 
-    /// Ramp: credit a confirmed deposit to the claim it commits to. Mints
-    /// to a fresh key of the ramp's, then splits it: the depositor's share
-    /// and the town's fee, with a receipt naming the deposit. The caller
+    /// Ramp: credit a confirmed deposit to the claim it commits to, paid
+    /// from the ramp's float: the depositor's share and the town's fee,
+    /// with a receipt naming the deposit. The caller
     /// keeps which deposits it has credited; a second credit shows in the
     /// [`Node::ramp_ledger`] of anyone who sees both.
     pub fn credit_deposit(
@@ -219,43 +227,13 @@ impl Node {
                 d.confirmations, info.min_conf
             ));
         }
-        let budget = self
-            .view
-            .unspent()
-            .find(|c| {
-                c.kind == pave_kernel::Kind::MintBudget
-                    && c.schema == info.schema
-                    && c.amount >= d.amount
-                    && self.mine.contains(&c.holder)
-            })
-            .cloned()
-            .ok_or("the ramp's budget can't cover this deposit")?;
-        let me = self.fresh()?;
-        let mint = self.signed(
-            &budget.holder,
-            Op::Mint {
-                budget: budget.state,
-                amount: d.amount,
-                to: me.clone(),
-                change_to: budget.holder.clone(),
-            },
-        )?;
-        apply_ok(&mut self.view, &mint)?;
         let mut parts = vec![(d.amount - fee, claim.to.clone())];
         if fee > 0 {
             parts.push((fee, info.treasury.clone()));
         }
-        let split = self.signed(
-            &me,
-            Op::Split {
-                state: mint.output(0),
-                parts,
-                receipt: deposit_receipt(d),
-            },
-        )?;
-        apply_ok(&mut self.view, &split)?;
+        let credit = self.pay_from_float(&info.schema, parts, deposit_receipt(d), info.float)?;
         self.save()?;
-        Ok(split)
+        Ok(credit)
     }
 
     /// Ramp: an invoice for a withdrawal of `amount` to `address`. Returns
@@ -280,19 +258,7 @@ impl Node {
     /// receipt naming the coin it replaces. Not a credit: it isn't a split
     /// off a mint, so no audit counts it as one.
     pub fn reissue_ramp_credit(&mut self, info: &RampInfo, amount: u64, to: Credential, replaces: &Hash) -> Result<Record, String> {
-        let budget = self
-            .view
-            .unspent()
-            .find(|c| c.kind == pave_kernel::Kind::MintBudget && c.schema == info.schema && c.amount >= amount && self.mine.contains(&c.holder))
-            .cloned()
-            .ok_or("the ramp's budget can't cover this")?;
-        let me = self.fresh()?;
-        let mint = self.signed(&budget.holder, Op::Mint { budget: budget.state, amount, to: me.clone(), change_to: budget.holder.clone() })?;
-        apply_ok(&mut self.view, &mint)?;
-        let give = self.signed(&me, Op::Transfer { state: mint.output(0), to, receipt: hash_of("pave/ramp/swap/v1", replaces) })?;
-        apply_ok(&mut self.view, &give)?;
-        self.save()?;
-        Ok(give)
+        self.pay_from_float(&info.schema, vec![(amount, to)], hash_of("pave/ramp/swap/v1", replaces), info.float)
     }
 
     /// Ramp: retire a coin of its credit once its value has been paid out.
@@ -393,6 +359,7 @@ impl Node {
         Ledger {
             minted: t.minted,
             retired: t.retired_value,
+            float: self.float_held(schema),
             double_credits: self
                 .ramp_credits(schema)
                 .into_iter()
@@ -403,15 +370,13 @@ impl Node {
     }
 
     /// Each deposit receipt this view shows credited in a ramp's credit,
-    /// and how many times: a credit is a split straight off a mint of the
-    /// schema, which only the ramp can make. The ramp reads which deposits
-    /// it has credited from here, so a restart can't credit one again.
+    /// and how many times: a credit is a payment from a float of the
+    /// schema, which only the ramp holds. The ramp reads which deposits it
+    /// has credited from here, so a restart can't credit one again.
     pub fn ramp_credits(&self, schema: &Hash) -> BTreeMap<Hash, u32> {
-        self.credit_splits(schema)
-            .map(|r| match &r.op {
-                Op::Split { receipt, .. } => *receipt,
-                _ => unreachable!(),
-            })
+        self.float_payouts(schema)
+            .into_iter()
+            .filter_map(|r| receipt_of(&r.op))
             .fold(BTreeMap::new(), |mut m, r| {
                 *m.entry(r).or_default() += 1;
                 m
@@ -421,33 +386,39 @@ impl Node {
     /// The depositor's coin a deposit with this receipt credited, if this
     /// view has the credit.
     pub fn ramp_credit(&self, schema: &Hash, receipt: &Hash) -> Option<Hash> {
-        self.credit_splits(schema).find(|r| matches!(&r.op, Op::Split { receipt: x, .. } if x == receipt)).map(|r| r.output(0))
+        self.float_payouts(schema).into_iter().find(|r| receipt_of(&r.op) == Some(*receipt)).map(|r| r.output(0))
     }
 
-    /// Each mint a ramp's credits were split from: the minted coin, its
-    /// amount, and the credential it was minted to (whose ticket dates it,
-    /// and so its hard expiry).
+    /// Each refill of a ramp's float: the minted coin, its amount, and the
+    /// credential it was minted to (whose ticket dates it, and everything
+    /// paid from it, for hard expiry).
     pub fn ramp_mints(&self, schema: &Hash) -> Vec<(Hash, u64, Credential)> {
-        self.credit_splits(schema)
+        let floats = self.float_states(schema);
+        self.view
+            .records()
+            .iter()
             .filter_map(|r| match &r.op {
-                Op::Split { state, .. } => match &self.view.creator(state)?.op {
-                    Op::Mint { amount, to, .. } => Some((*state, *amount, to.clone())),
-                    _ => None,
-                },
+                Op::Mint { amount, to, .. } if floats.contains_key(&r.output(0)) => Some((r.output(0), *amount, to.clone())),
                 _ => None,
             })
             .collect()
     }
 
-    /// Every credit of a ramp's: a split straight off a mint of its
-    /// schema, which only the ramp can make.
-    fn credit_splits<'a>(&'a self, schema: &'a Hash) -> impl Iterator<Item = &'a Record> + 'a {
-        self.view.records().iter().filter(move |r| match &r.op {
-            Op::Split { state, .. } => self.view.creator(state).and_then(|m| match &m.op {
-                Op::Mint { budget, .. } => self.budget_schema(budget),
-                _ => None,
-            }) == Some(*schema),
-            _ => false,
-        })
+    /// Every payment from a float of the schema: a split or transfer of a
+    /// float coin, which only the float's holder can make.
+    fn float_payouts(&self, schema: &Hash) -> Vec<&Record> {
+        let floats = self.float_states(schema);
+        self.view
+            .records()
+            .iter()
+            .filter(|r| matches!(&r.op, Op::Split { state, .. } | Op::Transfer { state, .. } if floats.contains_key(state)))
+            .collect()
+    }
+}
+
+fn receipt_of(op: &Op) -> Option<Hash> {
+    match op {
+        Op::Split { receipt, .. } | Op::Transfer { receipt, .. } => Some(*receipt),
+        _ => None,
     }
 }

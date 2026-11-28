@@ -238,6 +238,11 @@ pub struct CardTerms {
     /// ...or what it paid out over this many epochs, if that's more: the
     /// hold, which the town votes on.
     pub hold_epochs: u32,
+    /// What a refill of the ramp's float mints (board/src/float.rs): the
+    /// most credit its online key holds at once, unless one top-up is
+    /// larger.
+    #[serde(default)]
+    pub float: u64,
 }
 
 impl CardTerms {
@@ -248,7 +253,7 @@ impl CardTerms {
     /// a reserve of 5% of the credit outstanding or seven epochs of what it
     /// paid out.
     pub fn new(label: &str, budget: u64) -> CardTerms {
-        CardTerms { label: label.into(), budget, fee_bps: 100, reserve_bps: 200, allowance: 2_000, trailing: 7, new_account_hold: 1, coverage_bps: 100, dispute_window: 2, topup_bps: 0, enrollment_fee: 0, refund_period: 7, reserve_target_bps: 500, hold_epochs: 7 }
+        CardTerms { label: label.into(), budget, fee_bps: 100, reserve_bps: 200, allowance: 2_000, trailing: 7, new_account_hold: 1, coverage_bps: 100, dispute_window: 2, topup_bps: 0, enrollment_fee: 0, refund_period: 7, reserve_target_bps: 500, hold_epochs: 7, float: 100_000 }
     }
 }
 
@@ -518,7 +523,7 @@ impl CardRamp {
         // It retires what businesses cash out, so respend limits don't bind it.
         ramp_node.set_retires(true)?;
         let schema = town.issue_ramp_budget(&terms.label, terms.budget, holder.clone())?;
-        let info = RampInfo { label: terms.label.clone(), schema, key: holder, fee_bps: terms.fee_bps, treasury, chain: "card".into(), pool: "the ramp's merchant account".into(), min_conf: 0 };
+        let info = RampInfo { label: terms.label.clone(), schema, key: holder, fee_bps: terms.fee_bps, treasury, chain: "card".into(), pool: "the ramp's merchant account".into(), min_conf: 0, float: terms.float };
         let r = CardRamp { info, terms, claims: BTreeMap::new(), businesses: BTreeMap::new(), cashouts: vec![], cases: vec![], reversals: vec![], shares: vec![], transfers: BTreeSet::new(), cards: BTreeMap::new(), losses: vec![], last_refund: 0, board: None, pending: vec![], adopted: 0, swaps: vec![], swapped: vec![], path: path.into(), vault: std::sync::Mutex::new(Box::new(keystore(path)?)) };
         r.save()?;
         Ok(r)
@@ -1038,9 +1043,10 @@ impl CardRamp {
         }
     }
 
-    /// The mints whose credit is past its hard expiry at `epoch`, counted
-    /// from the ticket each was minted under, as every hop's is: none of it
-    /// can be spent, so what wasn't cashed out never will be.
+    /// The refills of the ramp's float whose credit is past its hard expiry
+    /// at `epoch`, counted from the ticket each was minted under, as every
+    /// hop's is: none of it can be spent, so what wasn't cashed out never
+    /// will be.
     pub fn expired(&self, node: &Node, epoch: u32) -> Vec<(Hash, u64)> {
         let Some(hard) = node.view.schema(&self.info.schema).and_then(|s| s.hard_expiry) else { return vec![] };
         node.ramp_mints(&self.info.schema)
@@ -1048,6 +1054,16 @@ impl CardRamp {
             .filter(|(_, _, to)| node.know.tickets.get(to).is_some_and(|t| epoch >= t.ticket.epoch.saturating_add(hard)))
             .map(|(m, a, _)| (m, a))
             .collect()
+    }
+
+    /// What's still outstanding of the dead refills `dead`: what each paid
+    /// out, less what has come back since, cashed out or swapped. What
+    /// never left the float (still there, or retired from it) was never
+    /// outstanding.
+    fn dead_credit(&self, node: &Node, dead: &[(Hash, u64)]) -> u64 {
+        let left: Vec<Hash> = self.cashouts.iter().filter_map(|c| c.state).chain(self.swapped.iter().copied()).chain(node.float_unpaid(&self.info.schema)).collect();
+        let back = |m: &Hash, a: u64| -> u64 { left.iter().map(|s| node.traced(s, &BTreeMap::from([(*m, a)])).0).sum() };
+        dead.iter().map(|(m, a)| a.saturating_sub(back(m, *a))).sum()
     }
 
     /// What the ramp owes at `epoch`: credit outstanding that's still live
@@ -1059,10 +1075,7 @@ impl CardRamp {
         let outstanding = node.ramp_ledger(&self.info.schema).outstanding() as i64;
         let dead = self.expired(node, epoch);
         let under = |s: &Hash| dead.iter().any(|(m, _)| node.traced(s, &BTreeMap::from([(*m, u64::MAX)])).0 > 0);
-        // What left a mint: cashed out, or swapped for fresh credit.
-        let left_states: Vec<Hash> = self.cashouts.iter().filter_map(|c| c.state).chain(self.swapped.iter().copied()).collect();
-        let cashed = |m: &Hash, a: u64| -> u64 { left_states.iter().map(|s| node.traced(s, &BTreeMap::from([(*m, a)])).0).sum() };
-        let expired: u64 = dead.iter().map(|(m, a)| a.saturating_sub(cashed(m, *a))).sum();
+        let expired = self.dead_credit(node, &dead);
         let claimed: u64 = self.reversals.iter().filter(|r| !under(&r.source)).map(|r| r.left).sum();
         let due: u64 = self.cashouts.iter().map(|c| c.due).sum();
         let held: u64 = self.businesses.values().map(|b| b.bond + b.refund).sum();
@@ -1072,7 +1085,7 @@ impl CardRamp {
     /// The reserve's target at `epoch`: a share of the live credit, or what
     /// it paid out over the hold, whichever is more.
     pub fn reserve_target(&self, node: &Node, epoch: u32) -> u64 {
-        let live = node.ramp_ledger(&self.info.schema).outstanding().saturating_sub(self.expired(node, epoch).iter().map(|(_, a)| a).sum());
+        let live = node.ramp_ledger(&self.info.schema).outstanding().saturating_sub(self.dead_credit(node, &self.expired(node, epoch)));
         let share = live * self.terms.reserve_target_bps as u64 / 10_000;
         share.max(Business::trailing(&self.losses, epoch, self.terms.hold_epochs.max(1)))
     }
@@ -1166,19 +1179,13 @@ impl CardRamp {
                 scam = cb.amount.min(node.traced(&p, &BTreeMap::new()).1);
                 self.reverse(node, &cb.id, p, scam, true, epoch, balance, &mut ev);
             }
-            // The rest is traced from the top-up's minted coin (the
-            // depositor's credit and the town's fee), as far as it holds:
-            // the share kept back as reserve was never credit, and the
-            // reserve pays it.
+            // The rest is traced from the depositor's credit, as far as it
+            // holds: the share kept back as reserve and the town's fee were
+            // never the depositor's to spend, and the reserve pays them.
             let root = self.credited(node, rails, &cb.payment)?.ok_or("a chargeback on a top-up that wasn't credited")?;
-            let minted = node.view.creator(&root).and_then(|r| match &r.op {
-                Op::Split { state, .. } => Some(*state),
-                _ => None,
-            });
-            let minted = minted.ok_or("a credit that isn't a split of a mint")?;
-            let spread = (cb.amount - scam).min(node.traced(&minted, &BTreeMap::new()).1);
+            let spread = (cb.amount - scam).min(node.traced(&root, &BTreeMap::new()).1);
             if spread > 0 {
-                self.reverse(node, &cb.id, minted, spread, false, epoch, balance, &mut ev);
+                self.reverse(node, &cb.id, root, spread, false, epoch, balance, &mut ev);
             }
             if cb.amount - scam > spread {
                 ev.push(CardEvent::FromReserve { chargeback: cb.id.clone(), amount: cb.amount - scam - spread });

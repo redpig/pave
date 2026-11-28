@@ -33,6 +33,7 @@ pub mod commands;
 pub mod dispatch;
 pub mod dispute;
 pub mod election;
+pub mod float;
 pub mod food;
 pub mod link;
 pub mod evidence;

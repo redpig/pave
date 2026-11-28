@@ -71,9 +71,9 @@ pub struct SwapRequest {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum SwapOutcome {
-    /// The retirement of the old coin and the mint of the new one, with the
-    /// mint's provenance.
-    Paid { retire: Box<Record>, mint: Box<Record>, bundle: Box<Bundle> },
+    /// The retirement of the old coin and the payment of the new one from
+    /// the town's float, with the payment's provenance.
+    Paid { retire: Box<Record>, pay: Box<Record>, bundle: Box<Bundle> },
     /// Held until this epoch; collect then.
     Held { until: u32 },
 }
@@ -228,22 +228,23 @@ impl Node {
         let retire = pave_kernel::sign(&s, &self.key, &coin.holder, Op::Retire { state });
         let retire = self.guard(retire)?;
         apply_ok(&mut self.view, &retire)?;
-        let op = self.operator.as_ref().ok_or("only the town swaps")?;
-        let mint = pave_kernel::sign(&s, &op.minter, &op.minter_cred, Op::Mint { budget: op.cash_budget, amount: coin.amount, to: to.clone(), change_to: op.minter_cred.clone() });
-        let mint = self.guard(mint)?;
-        self.operator.as_mut().unwrap().cash_budget = mint.output(1);
-        apply_ok(&mut self.view, &mint)?;
-        Ok(SwapOutcome::Paid { retire: Box::new(retire), mint: Box::new(mint), bundle: Box::new(self.bundle()) })
+        if self.operator.is_none() {
+            return Err("only the town swaps".into());
+        }
+        // Paid from the town's float, never minted: a swapper never mints.
+        let cash = self.town.cash;
+        let pay = self.pay_from_float(&cash, vec![(coin.amount, to.clone())], pave_kernel::hash::hash_of("pave/swap/pay/v1", &state), crate::float::CASH_FLOAT)?;
+        Ok(SwapOutcome::Paid { retire: Box::new(retire), pay: Box::new(pay), bundle: Box::new(self.bundle()) })
     }
 
     /// Holder: take the swapper's answer. Returns the fresh coin, if paid.
     pub fn take_swap(&mut self, outcome: &SwapOutcome) -> Result<Option<Hash>, String> {
         match outcome {
-            SwapOutcome::Paid { retire, mint, bundle } => {
+            SwapOutcome::Paid { retire, pay, bundle } => {
                 self.absorb_bundle(bundle);
                 apply_ok(&mut self.view, retire)?;
-                apply_ok(&mut self.view, mint)?;
-                Ok(Some(mint.output(0)))
+                apply_ok(&mut self.view, pay)?;
+                Ok(Some(pay.output(0)))
             }
             SwapOutcome::Held { .. } => Ok(None),
         }

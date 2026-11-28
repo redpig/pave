@@ -386,7 +386,15 @@ impl<S: Scheme> View<S> {
                     return Err(Reject::NotDivisible);
                 }
                 for (i, (amount, to)) in parts.iter().enumerate() {
-                    e.coins.push(moved(c, rec.output(i as u32), *amount, to));
+                    let mut part = moved(c, rec.output(i as u32), *amount, to);
+                    // A part of a split kept under the holder's own
+                    // credential (a float's change) hasn't changed hands, so
+                    // it isn't a hop. (A transfer to the same credential
+                    // still counts: that's how a sequence advances.)
+                    if *to == c.holder {
+                        part.hops = c.hops;
+                    }
+                    e.coins.push(part);
                 }
             }
             Op::Merge { to, .. } => {

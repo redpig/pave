@@ -399,7 +399,8 @@ pub fn scenario<C: Faucet>(name: &str, chain: &mut C) {
         meet(a, &mut rampn);
     }
     let ledger = auditors[2].ramp_ledger(&schema);
-    assert_eq!((ledger.minted, ledger.retired), (100_000, 29_700));
+    // Minted to the float, less what's still in it, is what was credited.
+    assert_eq!((ledger.minted - ledger.float, ledger.retired), (100_000, 29_700));
     let pool_sats = chain.balance(&ramp.pool.script_pubkey()).unwrap() - 50_000; // less the unclaimed deposit
     assert_eq!(ledger.outstanding(), pool_sats);
 

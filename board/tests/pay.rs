@@ -153,6 +153,7 @@ fn invoices_name_their_credit() {
         chain: "x".into(),
         pool: "x".into(),
         min_conf: 1,
+        float: 0,
     };
     let (claim, c): (DepositClaim, Hash) = alice.deposit_claim(&schema).unwrap();
     ramp.credit_deposit(

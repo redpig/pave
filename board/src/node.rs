@@ -348,7 +348,9 @@ fn cash_schema() -> Schema {
         divisible: true,
         soft_expiry: Some(4),
         hard_expiry: Some(8),
-        offline_transfers: Some(5),
+        // Five hops from a member's first coin: the float's payment to it
+        // is the first (board/src/float.rs).
+        offline_transfers: Some(6),
         max_per_holder: None,
         sequence: None,
     }
@@ -567,15 +569,13 @@ impl Node {
         }
         let transfer = op.registrar.issue(&join.transfer)?;
         let access = op.access.get(class).ok_or("unknown class")?.issue(&join.access)?;
-        let s = self.view.scheme().clone();
         let creds: Vec<Credential> = credits.iter().map(|_| randomize(&transfer.credential)).collect();
         let group = if creds.is_empty() { 0 } else { self.issue_tickets(&creds, class)?.0 };
+        // Paid from the town's float, never minted to the member: the
+        // minter signs only refills (board/src/float.rs).
+        let cash = self.town.cash;
         for (i, amount) in credits.iter().enumerate() {
-            let op = self.operator.as_mut().unwrap();
-            let mint = sign(&s, &op.minter, &op.minter_cred, Op::Mint { budget: op.cash_budget, amount: *amount, to: creds[i].clone(), change_to: op.minter_cred.clone() });
-            let mint = self.guard(mint)?;
-            self.operator.as_mut().unwrap().cash_budget = mint.output(1);
-            apply_ok(&mut self.view, &mint)?;
+            self.pay_from_float(&cash, vec![(*amount, creds[i].clone())], pave_kernel::hash::hash_of("pave/town/enrollment/v1", &creds[i]), crate::float::CASH_FLOAT)?;
         }
         self.save()?;
         // Only what the new member needs: its coins' provenance, the epoch
@@ -596,7 +596,10 @@ impl Node {
         let mut bundle = self.bundle();
         bundle.records = self.view.records().iter().filter(|r| keep.contains_key(&r.id())).cloned().collect();
         bundle.conflicts.clear();
-        bundle.tickets = self.know.tickets.values().filter(|t| creds.contains(&t.ticket.credential)).cloned().collect();
+        // The tickets of its credentials, and of every credential its coins'
+        // provenance names (the float's).
+        let named: BTreeSet<&Credential> = keep.values().flat_map(|r| std::iter::once(&r.signer).chain(op_recipients(&r.op))).collect();
+        bundle.tickets = self.know.tickets.values().filter(|t| creds.contains(&t.ticket.credential) || named.contains(&t.ticket.credential)).cloned().collect();
         Ok(Enrollment { town: self.town.clone(), transfer, access, class: class.into(), group, creds, bundle })
     }
 

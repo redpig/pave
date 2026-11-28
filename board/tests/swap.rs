@@ -99,9 +99,9 @@ fn swaps() {
     assert_eq!(alice.check(&fresh), Ok(()));
     assert_eq!(alice.my_coins().iter().map(|c| c.amount).sum::<u64>(), 100);
     // Every payout is paired with a public retirement of the same amount.
-    let SwapOutcome::Paid { retire, mint, .. } = &out else { panic!() };
+    let SwapOutcome::Paid { retire, pay, .. } = &out else { panic!() };
     assert!(matches!(retire.op, Op::Retire { .. }));
-    assert!(matches!(mint.op, Op::Mint { amount: 100, .. }));
+    assert!(matches!(&pay.op, Op::Split { parts, .. } if parts[0].0 == 100), "paid from the float, not minted: {:?}", pay.op);
     // The coin can't be swapped twice.
     assert!(alice.quote_request(old, &[]).is_err());
 

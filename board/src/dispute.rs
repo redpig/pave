@@ -695,13 +695,13 @@ impl Node {
             apply_ok(&mut self.view, &r)?;
         }
         let mut out = vec![];
-        for (to, amount) in pays {
-            let op = self.operator.as_ref().ok_or("only the town releases escrow")?;
-            let mint = pave_kernel::sign(&s, &op.minter, &op.minter_cred, Op::Mint { budget: op.cash_budget, amount, to, change_to: op.minter_cred.clone() });
-            let mint = self.guard(mint)?;
-            self.operator.as_mut().unwrap().cash_budget = mint.output(1);
-            apply_ok(&mut self.view, &mint)?;
-            out.push(mint.output(0));
+        if !pays.is_empty() && self.operator.is_none() {
+            return Err("only the town releases escrow".into());
+        }
+        let cash = self.town.cash;
+        for (to, amount) in pays.into_iter().filter(|(_, a)| *a > 0) {
+            let rec = self.pay_from_float(&cash, vec![(amount, to.clone())], pave_kernel::hash::hash_of("pave/dispute/pay/v1", &to), crate::float::CASH_FLOAT)?;
+            out.push(rec.output(0));
         }
         self.save()?;
         Ok(out)
