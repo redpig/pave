@@ -112,7 +112,7 @@ The transit agency runs buses, sells passes, and takes single fares.
 | 3. A certified scam shop respends a visitor's money | Offline, by the first wallet it tries to pay: its respend limit, across the coin's provenance, whole or split; and the ramp's swap check | Nothing paid out: what it was due is withheld | RP21, RP27, RP29 |
 | 4. An uncertified scam shop pays an honest baker with it | At the baker's door, whose wallet shows how much came to the payer as a payment and refuses more than its cap; at its cash-out, by the reversal; and the pop-up, in the middle, is held from new tickets until it comes forward | Within the baker's cap, the reserve in good faith, as far as it's free; the baker the rest (here $24.71 of $28.71: a young town's reserve has little free) | RP20, RP27, RP33 |
 | 5. A bond from a stolen or kited account | At once: a bond counts only from the business's own payout account | Nothing: it goes back | RP25 |
-| 6. A business's wallet copied, its payouts redirected | By the business, if it notices within the hold on a changed account | Nothing if it notices; its payouts if it doesn't | RP22 |
+| 6. A business's wallet copied, its payouts redirected | By the business, on a new phone: a transfer from the account it had before the change replaces its trade key, and the copied key speaks for no one | Nothing if it acts within `trailing` epochs of the change | RP22 |
 | 7. Two copies of a wallet spend the same credit offline | Where the two records first meet (here, the ramp): evidence naming the cheat, refused everywhere it reaches | The cheat's card: the second business claims for the coin no one takes, and the ramp charges the card whose credit was spent twice and bars it (or, if it declines, takes it from the card's next top-up) | K3, RP32 |
 | 8. A transit pass shared between two phones | At once on a bus that saw it ridden; otherwise at the depot, which revokes it | The agency: the copy's rides until the buses sync | TR1, TR7 |
 | 9. One board member changes the fees | At once: only a quorum's resolution changes terms | Nothing | RP28 |
@@ -121,8 +121,6 @@ The transit agency runs buses, sells passes, and takes single fares.
 
 - **Coverage pays only from what the reserve has free.** The reserve kept back from a top-up goes first to that top-up's own chargeback, so in a town with few top-ups a business's coverage pays little or nothing (paths 3 and 4) and the business carries its share until it disputes it. A town's reserve needs volume, or a starting balance, before coverage means much.
 - **The certified merchant is where liability stops.** A certified shop's scam is caught before anything leaves (path 3). An uncertified one's lands on whoever it paid (path 4). That business's wallet now shows how much of a payment its payer was itself paid, and refuses more than the business's cap. Within the cap, the reserve covers the business's share in good faith, and the people in the middle are held from new tickets.
-- **What's still open:**
-  - A business's trade key can't be replaced. A thief holding a copy can re-register the payout account every epoch to stall payouts.
 
 ## The gaps, in order
 
@@ -134,7 +132,7 @@ The walks share a short list, most important first:
 4. **The swapper for large takings:** the ramp now swaps its credit and carries chargeback claims; what's left is reissuing a merchant's large takings in limited pieces, at a rate set by its record, so a business can spend a big payment in town.
 5. **Recovery:** a lost phone's pass and balance (W9).
 6. **A real provider** behind `Rails`.
-7. **From the fraudster paths:** replacing a business's trade key (above). A double spend of card credit is now the card's to pay.
+7. **From the fraudster paths:** a young town's reserve, which has little free to cover anyone (path 4). A double spend of card credit is now the card's to pay, credit paid on is shown and capped, and a stolen trade key can be replaced.
 
 ## Cost note: circulation
 
