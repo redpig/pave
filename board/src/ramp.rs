@@ -194,6 +194,22 @@ impl Node {
         d: &Deposit,
         claim: &DepositClaim,
     ) -> Result<Record, String> {
+        self.credit_deposit_with_fee(info, d, claim, info.fee(d.amount))
+    }
+
+    /// As [`Node::credit_deposit`], with the town's `fee` given rather
+    /// than its rate: a ramp may charge a top-up differently from a
+    /// withdrawal (free under a cap, or a one-time enrollment fee).
+    pub fn credit_deposit_with_fee(
+        &mut self,
+        info: &RampInfo,
+        d: &Deposit,
+        claim: &DepositClaim,
+        fee: u64,
+    ) -> Result<Record, String> {
+        if fee > d.amount {
+            return Err("the fee is more than the deposit".into());
+        }
         if deposit_commitment(&info.schema, claim) != d.commitment {
             return Err("the deposit doesn't commit to this claim".into());
         }
@@ -225,7 +241,6 @@ impl Node {
             },
         )?;
         apply_ok(&mut self.view, &mint)?;
-        let fee = info.fee(d.amount);
         let mut parts = vec![(d.amount - fee, claim.to.clone())];
         if fee > 0 {
             parts.push((fee, info.treasury.clone()));
@@ -387,6 +402,21 @@ impl Node {
     /// view has the credit.
     pub fn ramp_credit(&self, schema: &Hash, receipt: &Hash) -> Option<Hash> {
         self.credit_splits(schema).find(|r| matches!(&r.op, Op::Split { receipt: x, .. } if x == receipt)).map(|r| r.output(0))
+    }
+
+    /// Each mint a ramp's credits were split from: the minted coin, its
+    /// amount, and the credential it was minted to (whose ticket dates it,
+    /// and so its hard expiry).
+    pub fn ramp_mints(&self, schema: &Hash) -> Vec<(Hash, u64, Credential)> {
+        self.credit_splits(schema)
+            .filter_map(|r| match &r.op {
+                Op::Split { state, .. } => match &self.view.creator(state)?.op {
+                    Op::Mint { amount, to, .. } => Some((*state, *amount, to.clone())),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
     }
 
     /// Every credit of a ramp's: a split straight off a mint of its

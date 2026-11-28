@@ -340,7 +340,7 @@ fn card_visitors() {
         ruled_with(&mut town, &mut cafe, share_subject(&cb_fay, &cafe_id), SHARE_QUESTION, None, Some((&mut shop, share_subject(&cb_vic, &shop_id))), Answer::Yes, &mut arbs, &mut others);
     }
     let owed_before = ramp.businesses[&cafe_id].owed;
-    let free = ramp.free_reserve(&rampn, &psp).unwrap().max(0) as u64;
+    let free = ramp.free_reserve(&rampn, &psp, rampn.epoch()).unwrap().max(0) as u64;
     let ev = round(&mut ramp, &mut rampn, &mut psp, &mut town);
     let given = o.min(owed_before) + (paid_by_cafe - o.min(owed_before)).min(free);
     assert!(ev.contains(&CardEvent::Refunded { business: cafe_id, amount: given }), "as far as the reserve is free: {ev:?}");
@@ -685,5 +685,150 @@ fn tracing_follows_value_through_merges_and_splits() {
     // A claim never exceeds what a coin holds, and the remainder of a split goes to its first part.
     assert_eq!(n.traced(&merged, &src(&[(a.state, 5_000)])), (600, 1_000));
     assert_eq!(n.traced(&split.output(0), &src(&[(a.state, 7)])).0 + n.traced(&split.output(1), &src(&[(a.state, 7)])).0, 7);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A town with a card ramp, a café, and visitors, for the fee tests.
+fn small_town(name: &str, terms: CardTerms) -> (std::path::PathBuf, Node, Node, Node, CardRamp, SimPsp, Hash) {
+    let dir = std::env::temp_dir().join(format!("pave-ramp-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut town = Node::init_town(&dir.join("town"), "test").unwrap();
+    let mut rampn = join(&mut town, "ramp", &dir, &[]);
+    let mut cafe = join(&mut town, "cafe", &dir, &[]);
+    let treasury = rampn.receive().unwrap();
+    let mut ramp = CardRamp::open(&mut town, &mut rampn, terms, treasury, &dir.join("card.state")).unwrap();
+    meet(&mut rampn, &mut town);
+    let t = trade(&mut cafe, &register_bytes(&ramp.info.schema, "cafe-acct")).unwrap();
+    let cafe_id = ramp.register(&rampn, &t, "cafe-acct", rampn.epoch()).unwrap();
+    (dir, town, rampn, cafe, ramp, SimPsp::new(), cafe_id)
+}
+
+#[test]
+fn enrollment_and_free_top_ups() {
+    // A 500 enrollment fee once per card, the first 2,000 of credit free
+    // over the trailing epochs, and 1% beyond.
+    let mut terms = CardTerms::new("Pine dollars", 1_000_000);
+    terms.enrollment_fee = 500;
+    terms.free_topup = 2_000;
+    terms.trailing = 3;
+    let (dir, mut town, mut rampn, _cafe, mut ramp, mut psp, _) = small_town("fees", terms);
+    let schema = ramp.info.schema;
+    let mut vic = join(&mut town, "vic", &dir, &[]);
+    let top_up = |ramp: &mut CardRamp, rampn: &mut Node, psp: &mut SimPsp, town: &mut Node, vic: &mut Node, card: &str, amount: u64| {
+        let (claim, c) = vic.deposit_claim(&schema).unwrap();
+        psp.top_up_with(card, amount, c.0);
+        ramp.claim(c, claim).unwrap();
+        round(ramp, rampn, psp, town);
+        meet(vic, rampn);
+        common::held(vic, &schema)
+    };
+    // 1,500 less the 2% reserve is 1,470 of credit: free, but the card's first, so 500 to join.
+    assert_eq!(top_up(&mut ramp, &mut rampn, &mut psp, &mut town, &mut vic, "vic's card", 1_500), 970);
+    // Another 1,470: 530 of the 2,000 left free, 1% of the other 940.
+    assert_eq!(top_up(&mut ramp, &mut rampn, &mut psp, &mut town, &mut vic, "vic's card", 1_500) - 970, 1_470 - 9);
+    // Another card joins once too.
+    assert_eq!(top_up(&mut ramp, &mut rampn, &mut psp, &mut town, &mut vic, "vic's other card", 1_000), 970 + 1_461 + 980 - 500);
+    // Once the trailing epochs pass, the first card's allowance is free again.
+    for _ in 0..3 {
+        town.roll_epoch(Default::default(), Default::default()).unwrap();
+        let mut all: Vec<&mut Node> = vec![&mut rampn, &mut vic];
+        next_epoch(&mut town, &mut all);
+    }
+    for n in [&mut rampn, &mut vic] {
+        refill(&mut town, n);
+    }
+    let before = common::held(&vic, &schema);
+    assert_eq!(top_up(&mut ramp, &mut rampn, &mut psp, &mut town, &mut vic, "vic's card", 1_000) - before, 980);
+    assert_eq!(ramp.topup_fee("vic's card", 0, rampn.epoch()), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn expired_credit_frees_the_reserve() {
+    // Vic tops up 1,000 and spends 600 at the café, which cashes it out.
+    // Once the credit is past its hard expiry, the rest can never be spent:
+    // it's no longer owed, and its backing is the reserve's.
+    let mut terms = CardTerms::new("Pine dollars", 1_000_000);
+    terms.refund_period = 0;
+    let (dir, mut town, mut rampn, mut cafe, mut ramp, mut psp, _) = small_town("expiry", terms);
+    let schema = ramp.info.schema;
+    let mut vic = join(&mut town, "vic", &dir, &[]);
+    let (claim, c) = vic.deposit_claim(&schema).unwrap();
+    psp.top_up(1_000, c.0);
+    ramp.claim(c, claim).unwrap();
+    round(&mut ramp, &mut rampn, &mut psp, &mut town);
+    meet(&mut vic, &mut rampn);
+    meet(&mut vic, &mut cafe);
+    let inv = cafe.invoice_in(schema, 600, Hash([7; 32])).unwrap();
+    common::pay(&mut vic, &mut cafe, &inv);
+    meet(&mut cafe, &mut rampn);
+    cash_out(&mut ramp, &mut rampn, &psp, &mut cafe, 600);
+    let e = rampn.epoch();
+    let free = ramp.free_reserve(&rampn, &psp, e).unwrap();
+    assert!(ramp.expired(&rampn, e).is_empty());
+    // The ramp credit's hard expiry is 8 epochs from the ticket it was minted under.
+    let hard = rampn.view.schema(&schema).unwrap().hard_expiry.unwrap();
+    for _ in 0..hard {
+        let mut all: Vec<&mut Node> = vec![&mut rampn];
+        next_epoch(&mut town, &mut all);
+    }
+    let later = rampn.epoch();
+    assert_eq!(ramp.expired(&rampn, later).len(), 1);
+    // 980 minted (1,000 less 20 kept back): 600 of it cashed out, and the
+    // other 380 (Vic's 370 and the treasury's 9 and 1) is dead.
+    assert_eq!(ramp.free_reserve(&rampn, &psp, later).unwrap() - free, 980 - 600);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn overages_go_back_to_businesses() {
+    // A 10% reserve, refunded every two epochs above 5% of the credit
+    // outstanding, or the last two epochs' losses. Two businesses cash out;
+    // the surplus goes back by the fees each paid.
+    let mut terms = CardTerms::new("Pine dollars", 1_000_000);
+    terms.reserve_bps = 1_000;
+    terms.refund_period = 2;
+    terms.hold_epochs = 2;
+    let (dir, mut town, mut rampn, mut cafe, mut ramp, mut psp, cafe_id) = small_town("patronage", terms);
+    let schema = ramp.info.schema;
+    let mut bar = join(&mut town, "bar", &dir, &[]);
+    let t = trade(&mut bar, &register_bytes(&schema, "bar-acct")).unwrap();
+    let bar_id = ramp.register(&rampn, &t, "bar-acct", rampn.epoch()).unwrap();
+    let mut vic = join(&mut town, "vic", &dir, &[]);
+    let (claim, c) = vic.deposit_claim(&schema).unwrap();
+    psp.top_up(10_000, c.0);
+    ramp.claim(c, claim).unwrap();
+    round(&mut ramp, &mut rampn, &mut psp, &mut town);
+    meet(&mut vic, &mut rampn);
+    for (b, amount) in [(&mut cafe, 6_000), (&mut bar, 2_000)] {
+        meet(&mut vic, b);
+        let inv = b.invoice_in(schema, amount, Hash([7; 32])).unwrap();
+        common::pay(&mut vic, b, &inv);
+        meet(b, &mut rampn);
+        cash_out(&mut ramp, &mut rampn, &psp, b, amount);
+    }
+    // Fees of 60 and 20.
+    assert_eq!((ramp.businesses[&cafe_id].fees[0].1, ramp.businesses[&bar_id].fees[0].1), (60, 20));
+    let mut ev = vec![];
+    for _ in 0..2 {
+        let mut all: Vec<&mut Node> = vec![&mut rampn];
+        next_epoch(&mut town, &mut all);
+        ev.extend(round(&mut ramp, &mut rampn, &mut psp, &mut town));
+    }
+    let e = rampn.epoch();
+    let refunds: Vec<(Hash, u64)> = ev.iter().filter_map(|x| match x { CardEvent::Patronage { business, amount } => Some((*business, *amount)), _ => None }).collect();
+    assert_eq!(refunds.len(), 2, "{ev:?}");
+    let (cafe_r, bar_r) = (refunds.iter().find(|r| r.0 == cafe_id).unwrap().1, refunds.iter().find(|r| r.0 == bar_id).unwrap().1);
+    assert!(bar_r > 0 && 3 * bar_r <= cafe_r && cafe_r <= 3 * bar_r + 3, "by the fees each paid, 3 to 1: {cafe_r} {bar_r}");
+    // What's left free is the target: 5% of what's outstanding, here more than any losses.
+    let left = ramp.free_reserve(&rampn, &psp, e).unwrap() as u64;
+    assert!(left >= ramp.reserve_target(&rampn, e) && left <= ramp.reserve_target(&rampn, e) + 2, "{left}");
+    // Besides, their cash-outs: paid within their allowances, or still due.
+    let due = |id: Hash| ramp.cashouts.iter().filter(|c| c.business == id).map(|c| c.due).sum::<u64>();
+    assert_eq!((psp.paid("cafe-acct") - cafe_r + due(cafe_id), psp.paid("bar-acct") - bar_r + due(bar_id)), (5_940, 1_980));
+    // A loss raises the target: the hold keeps what the reserve just paid
+    // out, so the next refund is smaller or none.
+    ramp.losses.push((e, 5_000));
+    assert!(ramp.reserve_target(&rampn, e) >= 5_000);
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -47,6 +47,10 @@ pub struct Capture {
     pub id: String,
     pub amount: u64,
     pub reference: [u8; 32],
+    /// The card's fingerprint, as the provider shows it: the same card
+    /// gives the same one, without its number.
+    #[serde(default)]
+    pub card: String,
 }
 
 /// A bank transfer into the ramp's account: not reversible, and from a
@@ -119,10 +123,17 @@ impl SimPsp {
         format!("{kind}_{}", self.n)
     }
 
-    /// A cardholder tops up `amount` with `reference`.
+    /// A cardholder tops up `amount` with `reference`, from a card of its
+    /// own (one per reference).
     pub fn top_up(&mut self, amount: u64, reference: [u8; 32]) -> String {
+        let card = format!("card {:02x}{:02x}{:02x}{:02x}", reference[0], reference[1], reference[2], reference[3]);
+        self.top_up_with(&card, amount, reference)
+    }
+
+    /// A top-up of `amount` with `reference` from the card `card`.
+    pub fn top_up_with(&mut self, card: &str, amount: u64, reference: [u8; 32]) -> String {
         let id = self.id("pay");
-        self.captures.push(Capture { id: id.clone(), amount, reference });
+        self.captures.push(Capture { id: id.clone(), amount, reference, card: card.into() });
         self.balance += amount as i64;
         id
     }
@@ -212,14 +223,32 @@ pub struct CardTerms {
     /// Epochs a cardholder who names a payment has to dispute it, before
     /// the chargeback is settled without.
     pub dispute_window: u32,
+    /// The town's share of a top-up, in basis points, beyond what's free.
+    pub topup_bps: u16,
+    /// What a card may top up free over the trailing epochs, of credit.
+    pub free_topup: u64,
+    /// Paid once, from a card's first top-up, to the treasury: joining.
+    pub enrollment_fee: u64,
+    /// Epochs between patronage refunds, or none if 0: what the reserve
+    /// holds beyond its target goes back to the businesses, by the
+    /// cash-out fees they paid.
+    pub refund_period: u32,
+    /// The reserve's target, in basis points of the credit outstanding...
+    pub reserve_target_bps: u16,
+    /// ...or what it paid out over this many epochs, if that's more: the
+    /// hold, which the town votes on.
+    pub hold_epochs: u32,
 }
 
 impl CardTerms {
     /// A 1% fee, a 2% reserve, 2,000 an epoch for a new business, seven
-    /// epochs of record, a new account held one epoch, coverage of 1%, and
-    /// two epochs for a cardholder to dispute a payment it names.
+    /// epochs of record, a new account held one epoch, coverage of 1%, two
+    /// epochs for a cardholder to dispute a payment it names, top-ups at
+    /// the same 1% with nothing free and no enrollment fee, and overages
+    /// refunded every seven epochs above a reserve of 5% of the credit
+    /// outstanding or seven epochs of what it paid out.
     pub fn new(label: &str, budget: u64) -> CardTerms {
-        CardTerms { label: label.into(), budget, fee_bps: 100, reserve_bps: 200, allowance: 2_000, trailing: 7, new_account_hold: 1, coverage_bps: 100, dispute_window: 2 }
+        CardTerms { label: label.into(), budget, fee_bps: 100, reserve_bps: 200, allowance: 2_000, trailing: 7, new_account_hold: 1, coverage_bps: 100, dispute_window: 2, topup_bps: 100, free_topup: 0, enrollment_fee: 0, refund_period: 7, reserve_target_bps: 500, hold_epochs: 7 }
     }
 }
 
@@ -292,6 +321,10 @@ pub struct Business {
     pub owed: u64,
     /// Due back to it, after a ruling that the reserve pays its share.
     pub refund: u64,
+    /// The town's fee on each cash-out, by epoch: what patronage refunds
+    /// are shared by.
+    #[serde(default)]
+    pub fees: Vec<(u32, u64)>,
 }
 
 impl Business {
@@ -389,6 +422,8 @@ pub enum CardEvent {
     /// A transfer that isn't a bond from a business's own account, sent back.
     Returned { account: String, amount: u64 },
     Unbonded { business: Hash, amount: u64 },
+    /// A business's share of what the reserve held beyond its target.
+    Patronage { business: Hash, amount: u64 },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -402,6 +437,12 @@ struct SavedCard {
     reversals: Vec<Reversal>,
     shares: Vec<Share>,
     transfers: Vec<String>,
+    #[serde(default)]
+    cards: Vec<(String, Vec<(u32, u64)>)>,
+    #[serde(default)]
+    losses: Vec<(u32, u64)>,
+    #[serde(default)]
+    last_refund: u32,
 }
 
 pub struct CardRamp {
@@ -415,6 +456,12 @@ pub struct CardRamp {
     pub shares: Vec<Share>,
     /// Bank transfers already seen.
     transfers: BTreeSet<String>,
+    /// What each card has topped up, of credit, by epoch.
+    cards: BTreeMap<String, Vec<(u32, u64)>>,
+    /// What the reserve has paid out, by epoch: covering shares, what was
+    /// never credit, relief.
+    pub losses: Vec<(u32, u64)>,
+    last_refund: u32,
     path: PathBuf,
     vault: std::sync::Mutex<Box<dyn Keystore>>,
 }
@@ -428,7 +475,7 @@ impl CardRamp {
         ramp_node.set_retires(true)?;
         let schema = town.issue_ramp_budget(&terms.label, terms.budget, holder.clone())?;
         let info = RampInfo { label: terms.label.clone(), schema, key: holder, fee_bps: terms.fee_bps, treasury, chain: "card".into(), pool: "the ramp's merchant account".into(), min_conf: 0 };
-        let r = CardRamp { info, terms, claims: BTreeMap::new(), businesses: BTreeMap::new(), cashouts: vec![], cases: vec![], reversals: vec![], shares: vec![], transfers: BTreeSet::new(), path: path.into(), vault: std::sync::Mutex::new(Box::new(keystore(path)?)) };
+        let r = CardRamp { info, terms, claims: BTreeMap::new(), businesses: BTreeMap::new(), cashouts: vec![], cases: vec![], reversals: vec![], shares: vec![], transfers: BTreeSet::new(), cards: BTreeMap::new(), losses: vec![], last_refund: 0, path: path.into(), vault: std::sync::Mutex::new(Box::new(keystore(path)?)) };
         r.save()?;
         Ok(r)
     }
@@ -446,6 +493,9 @@ impl CardRamp {
             reversals: s.reversals,
             shares: s.shares,
             transfers: s.transfers.into_iter().collect(),
+            cards: s.cards.into_iter().collect(),
+            losses: s.losses,
+            last_refund: s.last_refund,
             path: path.into(),
             vault: std::sync::Mutex::new(Box::new(vault)),
         })
@@ -462,6 +512,9 @@ impl CardRamp {
             reversals: self.reversals.clone(),
             shares: self.shares.clone(),
             transfers: self.transfers.iter().cloned().collect(),
+            cards: self.cards.iter().map(|(c, v)| (c.clone(), v.clone())).collect(),
+            losses: self.losses.clone(),
+            last_refund: self.last_refund,
         };
         write_sealed(&mut **self.vault.lock().unwrap(), &self.path, &encode(&s))
     }
@@ -482,19 +535,34 @@ impl CardRamp {
         self.save()
     }
 
+    /// The town's fee on a top-up of `credit` from `card` at `epoch`: the
+    /// enrollment fee if it's the card's first, and the top-up rate on what
+    /// goes beyond the card's free allowance over the trailing epochs.
+    pub fn topup_fee(&self, card: &str, credit: u64, epoch: u32) -> u64 {
+        let past = self.cards.get(card);
+        let enroll = if past.is_none_or(|v| v.is_empty()) { self.terms.enrollment_fee } else { 0 };
+        let used = past.map_or(0, |v| Business::trailing(v, epoch, self.terms.trailing.max(1)));
+        let charged = credit.saturating_sub(self.terms.free_topup.saturating_sub(used));
+        (enroll + charged * self.terms.topup_bps as u64 / 10_000).min(credit)
+    }
+
     /// Credit every captured top-up with a claim, once each, less the
-    /// reserve. What's credited is read from the ramp's own records.
-    pub fn scan(&mut self, node: &mut Node, rails: &impl Rails) -> Result<Vec<Record>, String> {
+    /// reserve and the top-up's fee. What's credited is read from the
+    /// ramp's own records.
+    pub fn scan(&mut self, node: &mut Node, rails: &impl Rails, epoch: u32) -> Result<Vec<Record>, String> {
         let mut credited: BTreeSet<Hash> = node.ramp_credits(&self.info.schema).into_keys().collect();
         let mut out = vec![];
         for c in rails.captures()? {
-            let Some(claim) = self.claims.get(&Hash(c.reference)) else { continue };
+            let Some(claim) = self.claims.get(&Hash(c.reference)).cloned() else { continue };
             let dep = self.deposit(&c);
             if !credited.insert(deposit_receipt(&dep)) {
                 continue;
             }
-            out.push(node.credit_deposit(&self.info, &dep, claim)?);
+            let fee = self.topup_fee(&c.card, dep.amount, epoch);
+            out.push(node.credit_deposit_with_fee(&self.info, &dep, &claim, fee)?);
+            self.cards.entry(c.card.clone()).or_default().push((epoch, dep.amount));
         }
+        self.save()?;
         Ok(out)
     }
 
@@ -597,13 +665,14 @@ impl CardRamp {
     #[allow(clippy::too_many_arguments)]
     fn charge(&mut self, node: &Node, i: usize, amount: u64, chargeback: &str, scam: bool, epoch: u32, balance: i64, ev: &mut Vec<CardEvent>) {
         let business = self.cashouts[i].business;
-        let free = (balance - self.obligations(node)).max(0) as u64;
+        let free = (balance - self.obligations(node, epoch)).max(0) as u64;
         let covered = if scam { 0 } else { amount.min(self.coverage(&business, epoch)).min(free) };
         let b = self.businesses.get_mut(&business).unwrap();
         let bonded = (amount - covered).min(b.bond);
         b.bond -= bonded;
         b.charged = Some(epoch);
         if covered > 0 {
+            self.losses.push((epoch, covered));
             b.covered.push((epoch, covered));
             ev.push(CardEvent::Covered { business, amount: covered });
         }
@@ -657,8 +726,8 @@ impl CardRamp {
 
     /// What the reserve has free to pay with: the account, less what the
     /// ramp owes.
-    pub fn free_reserve(&self, node: &Node, rails: &impl Rails) -> Result<i64, String> {
-        Ok(rails.balance()? - self.obligations(node))
+    pub fn free_reserve(&self, node: &Node, rails: &impl Rails, epoch: u32) -> Result<i64, String> {
+        Ok(rails.balance()? - self.obligations(node, epoch))
     }
 
     /// Take a business's payment for a cash-out: retire the credit (the
@@ -681,7 +750,9 @@ impl CardRamp {
         c.net = rest;
         c.due = rest;
         let business = c.business;
-        self.businesses.get_mut(&business).unwrap().volume.push((epoch, rest));
+        let b = self.businesses.get_mut(&business).unwrap();
+        b.volume.push((epoch, rest));
+        b.fees.push((epoch, self.cashouts[i].amount - rest));
         let mut ev = vec![];
         self.collect(node, i, epoch, balance, &mut ev);
         self.save()?;
@@ -807,16 +878,68 @@ impl CardRamp {
         }
     }
 
-    /// What the ramp owes: credit outstanding that no reversal claims,
-    /// cash-outs due, refunds, and bonds it holds. What businesses owe
-    /// isn't counted against it until it's netted: a shop that took a
-    /// scam's money and left may never pay.
-    pub fn obligations(&self, node: &Node) -> i64 {
+    /// The mints whose credit is past its hard expiry at `epoch`, counted
+    /// from the ticket each was minted under, as every hop's is: none of it
+    /// can be spent, so what wasn't cashed out never will be.
+    pub fn expired(&self, node: &Node, epoch: u32) -> Vec<(Hash, u64)> {
+        let Some(hard) = node.view.schema(&self.info.schema).and_then(|s| s.hard_expiry) else { return vec![] };
+        node.ramp_mints(&self.info.schema)
+            .into_iter()
+            .filter(|(_, _, to)| node.know.tickets.get(to).is_some_and(|t| epoch >= t.ticket.epoch.saturating_add(hard)))
+            .map(|(m, a, _)| (m, a))
+            .collect()
+    }
+
+    /// What the ramp owes at `epoch`: credit outstanding that's still live
+    /// and that no reversal claims, cash-outs due, refunds, and bonds it
+    /// holds. Expired credit isn't owed: its backing is the reserve's.
+    /// What businesses owe isn't counted against it until it's netted: a
+    /// shop that took a scam's money and left may never pay.
+    pub fn obligations(&self, node: &Node, epoch: u32) -> i64 {
         let outstanding = node.ramp_ledger(&self.info.schema).outstanding() as i64;
-        let claimed: u64 = self.reversals.iter().map(|r| r.left).sum();
+        let dead = self.expired(node, epoch);
+        let under = |s: &Hash| dead.iter().any(|(m, _)| node.traced(s, &BTreeMap::from([(*m, u64::MAX)])).0 > 0);
+        let cashed = |m: &Hash, a: u64| -> u64 { self.cashouts.iter().filter_map(|c| c.state).map(|s| node.traced(&s, &BTreeMap::from([(*m, a)])).0).sum() };
+        let expired: u64 = dead.iter().map(|(m, a)| a.saturating_sub(cashed(m, *a))).sum();
+        let claimed: u64 = self.reversals.iter().filter(|r| !under(&r.source)).map(|r| r.left).sum();
         let due: u64 = self.cashouts.iter().map(|c| c.due).sum();
         let held: u64 = self.businesses.values().map(|b| b.bond + b.refund).sum();
-        outstanding - claimed as i64 + due as i64 + held as i64
+        outstanding - expired as i64 - claimed as i64 + due as i64 + held as i64
+    }
+
+    /// The reserve's target at `epoch`: a share of the live credit, or what
+    /// it paid out over the hold, whichever is more.
+    pub fn reserve_target(&self, node: &Node, epoch: u32) -> u64 {
+        let live = node.ramp_ledger(&self.info.schema).outstanding().saturating_sub(self.expired(node, epoch).iter().map(|(_, a)| a).sum());
+        let share = live * self.terms.reserve_target_bps as u64 / 10_000;
+        share.max(Business::trailing(&self.losses, epoch, self.terms.hold_epochs.max(1)))
+    }
+
+    /// A patronage refund, if one is due: what the reserve has free beyond
+    /// its target goes back to the businesses, each by the cash-out fees it
+    /// paid since the last.
+    pub fn patronage(&mut self, node: &Node, rails: &mut impl Rails, epoch: u32) -> Result<Vec<CardEvent>, String> {
+        if self.terms.refund_period == 0 || epoch < self.last_refund + self.terms.refund_period {
+            return Ok(vec![]);
+        }
+        let since = self.last_refund;
+        self.last_refund = epoch;
+        let surplus = (self.free_reserve(node, rails, epoch)? - self.reserve_target(node, epoch) as i64).max(0) as u64;
+        let fees: Vec<(Hash, u64)> = self.businesses.iter().map(|(id, b)| (*id, b.fees.iter().filter(|(e, _)| *e >= since && *e < epoch).map(|(_, f)| f).sum())).filter(|(_, f)| *f > 0).collect();
+        let total: u64 = fees.iter().map(|(_, f)| f).sum();
+        let mut ev = vec![];
+        if surplus > 0 && total > 0 {
+            for (id, f) in fees {
+                let share = (surplus as u128 * f as u128 / total as u128) as u64;
+                if share > 0 {
+                    let account = self.businesses[&id].account.clone();
+                    rails.payout(&account, share, "pave patronage refund")?;
+                    ev.push(CardEvent::Patronage { business: id, amount: share });
+                }
+            }
+        }
+        self.save()?;
+        Ok(ev)
     }
 
     /// Whether disputes on `subject` have settled, and how: `None` while
@@ -895,6 +1018,7 @@ impl CardRamp {
             }
             if cb.amount - scam > spread {
                 ev.push(CardEvent::FromReserve { chargeback: cb.id.clone(), amount: cb.amount - scam - spread });
+                self.losses.push((epoch, cb.amount - scam - spread));
             }
             self.cases[i].done = true;
         }
@@ -917,7 +1041,10 @@ impl CardRamp {
                     let b = self.businesses.get_mut(&s.business).unwrap();
                     let cancel = s.owed.min(b.owed);
                     b.owed -= cancel;
-                    let cash = (s.paid() - cancel).min((balance - self.obligations(node)).max(0) as u64);
+                    let cash = (s.paid() - cancel).min((balance - self.obligations(node, epoch)).max(0) as u64);
+                    if cash > 0 {
+                        self.losses.push((epoch, cash));
+                    }
                     let b = self.businesses.get_mut(&s.business).unwrap();
                     let bond = cash.min(s.bonded);
                     b.bond += bond;
@@ -932,12 +1059,14 @@ impl CardRamp {
         Ok(ev)
     }
 
-    /// One round: credit top-ups, take bonds, follow chargebacks, pay out.
+    /// One round: credit top-ups, take bonds, follow chargebacks, pay out,
+    /// and refund what the reserve holds beyond its target when that's due.
     pub fn tick(&mut self, node: &mut Node, rails: &mut impl Rails, disputes: &BTreeMap<Hash, Dispute>, epoch: u32) -> Result<Vec<CardEvent>, String> {
-        let mut ev: Vec<CardEvent> = self.scan(node, &*rails)?.iter().map(|r| CardEvent::Credited(r.id())).collect();
+        let mut ev: Vec<CardEvent> = self.scan(node, &*rails, epoch)?.iter().map(|r| CardEvent::Credited(r.id())).collect();
         ev.extend(self.bonds(rails)?);
         ev.extend(self.follow(node, rails, disputes, epoch)?);
         ev.extend(self.release(rails, epoch)?);
+        ev.extend(self.patronage(node, rails, epoch)?);
         Ok(ev)
     }
 }
