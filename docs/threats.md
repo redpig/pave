@@ -364,7 +364,10 @@ Specified as a holder-created capability (spec C9), not yet built
 | RP26 | Card: a business takes its bond back just before a chargeback reaches it | The bond stays while the business owes anything, a share of its is in dispute, or a chargeback was charged to it within the trailing epochs | — | n/a | Built (mutations `unbond: *`); the trailing window must cover how long a chargeback can take to land |
 | RP27 | Card: a scam shop respends a visitor's money in town and leaves | A certified merchant's tickets carry a respend limit, checked across the coin's provenance: large takings can only go to a ramp or the swapper, which retire them | What it passed on in small pieces is bounded by its rationed tickets; a reversal follows that value to whoever cashes it out | n/a | Built (mutations `respend: *`); Gap: a shop that isn't certified has no limit, so visitors' wallets should show who is |
 | RP28 | Card: the ramp's operator, or one board member, changes the fees, the reserve or the refunds | Terms change only by a board resolution, numbered, from a stated epoch, signed with their trade keys by a quorum of distinct members, leaving the ramp's credit and budget alone and every rate within 100% | Resolutions are public, so the board answers to the members who elected it | n/a | Built (mutations `board: *`); Gap: seating the board from the election |
-| RP24 | Card: a reversal washed off by a swap | — | — | n/a | Gap: a swap mints a fresh coin, so the ramp must swap its own credit and carry claims across |
+| RP29 | A merchant swaps large takings for a fresh coin, washing off its respend limit | Swappers (the town's, a ramp's) refuse a coin a respend limit binds (`accept::respend_breach`): the town's at its quote, before the holder signs; large takings go out by cash-out | — | n/a | Built (tests in `merchant.rs` and `card.rs`) |
+| RP30 | A visitor's credit runs out of hops: each payment's change is one, so after a few the coin can't be passed on or cashed out | A recipient that retires what it takes ignores the offline-transfer limit; a wallet swaps a deep coin online with the ramp for a fresh one | — | n/a | Built (mutations `policy: retiring ignores the hop limit`, `swap: *`) |
+| RP31 | A payment the payee accepts and then refuses: the judge passed a coin landing exactly on the hop limit, which taking then refused, after the payer had signed it away | The judge applies the limit to the coin as the payee would hold it | — | n/a | Built (mutation `judge: hop as held`) |
+| RP24 | Card: a reversal washed off by a swap | The ramp swaps its own credit, and a chargeback's claim on the old coin moves to the new one | — | n/a | Built (mutations `swap: claim carried`, `swap: old claim reduced`) |
 
 ---
 
@@ -510,6 +513,24 @@ Where pave can do better once this is built:
 | EL9 | A rogue registrar stuffs a roll | Not preventable in pave | Roll sizes are public per group and can be audited against registrations | Gap |
 
 ---
+
+## 20. Transit passes
+
+`board/src/transit.rs` ([walkthroughs.md](walkthroughs.md), the visitor's pass)
+
+**Attack surface:** the agency's pass budget and the passes it issues, their terms, rides shown to readers offline, readers' records at the depot, and revocation.
+
+| # | Attack | Prevent | React | Status |
+|---|---|---|---|---|
+| TR1 | Two phones ride one pass | A ride spends the pass's state; a reader refuses a ride whose record, or whose history, conflicts with one it has seen | Readers' records meet at the depot as evidence; the agency revokes the serial and reissues the holder another | Built (mutations `pass: copies *`, `ride: conflict refused`, `depot: shared found`, `reissue: revokes`); a copy rides offline until the records meet |
+| TR2 | Ride on a forged pass | The pass's history must lead back, through rides, to the agency's transfer off a mint of its pass schema | — | Built (mutation `pass: from the agency's mint`) |
+| TR3 | Stretch a pass's window | The terms shown must hash to the receipt the agency issued the pass with | — | Built (mutations `pass: issued terms`, `issue: commits to terms`) |
+| TR4 | Ride before or after the window | The reader checks the window by its own clock | — | Built (mutations `pass: window *`) |
+| TR5 | Replay a ride, or show one made for another bus or time | A ride is to this reader's key, for this bus at this clock, and taken once | — | Built (mutations `ride: *`) |
+| TR6 | Hand the pass to the reader in place of a ride | A ride is a zero-value split: the pass goes on to the rider, nothing to the reader | — | Built (mutation `ride: zero-value shape`) |
+| TR7 | Ride on after revocation | Readers carry the agency's revoked serials | — | Built (mutation `pass: revoked`); Gap: carrying the list to readers at the depot is by hand |
+| TR8 | A reader whose clock is wrong | Whose clock counts is the reader's: the agency sets and checks them at the depot | — | Accepted |
+
 
 ## Where pave is ahead of Briolette
 

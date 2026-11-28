@@ -31,19 +31,25 @@ Ben is visiting for a long weekend. At the airport station he buys a three-day t
 | Step | What Ben does and sees | What pave does | Status |
 |---|---|---|---|
 | Get the wallet | Scans a code on the ticket machine or a poster; installs the wallet, or uses a web wallet in the browser | Enrolls into a visitor class: a low-assurance class with its own limits, which the town defines ([boards.md](../spec/boards.md) counts by class) | Partial: classes exist; Gap: a visitor class and a browser wallet ([web.md](../spec/web.md) sketches it) |
-| Buy the pass and load money | "3-day pass $25, plus $50 to spend" with his card, in one payment | One top-up of $75 credited to his wallet; his wallet then pays $25 of it to the transit agency, a certified merchant, which mints him the pass | Top-up built; Gap: the pass (below) |
-| The pass | Sees "Pass valid until Monday 23:59" on the wallet's front, beside his balance | An indivisible coin of the agency's pass schema, minted to a fresh key of his, with its validity in the mint's receipt | Gap: a pass schema and budget for the agency, as a ramp's budget is issued |
-| Ride | Taps his phone on the bus reader; it beeps green. No signal on the bus is fine | His wallet makes a zero-value split of the pass to the reader: it proves he holds it, moves nothing, and commits to the ride (the bus, its clock). The reader checks the pass's schema, the agency's mint, its validity against the bus's own clock, and the signature | Gap: the reader and the ride record; built from the kernel's zero-value split and the protocol's "whose clock counts" |
-| Share the pass? | A friend tries his pass on her phone | Two taps from the same pass state are a double spend: the readers' records meet at the depot and the pass's evidence is on the board; the agency revokes it | Built (evidence); Gap: the reader's revocation list |
+| Buy the pass and load money | "3-day pass $25, plus $50 to spend" with his card, in one payment | One top-up credited to his wallet; his wallet then pays $25 of it to the transit agency, a certified merchant, which issues him the pass | Built (the agency issues the pass once paid; Gap: issuing it in the same step as the payment) |
+| The pass | Sees "Pass valid until Monday 23:59" on the wallet's front, beside his balance | An indivisible coin of the agency's pass schema, from a budget the town issued it, transferred to a fresh key of his with a receipt committing to its terms (its kind and window) | Built (`issue_pass_budget`, `issue_pass`) |
+| Ride | Taps his phone on the bus reader; it beeps green. No signal on the bus is fine | His wallet makes a zero-value split of the pass to the reader: it proves he holds it, moves nothing, and commits to the bus and the reader's clock. The reader checks it back to the agency's mint, the terms, the window by its own clock, and that it hasn't seen this pass ridden | Built (`ride`, `check_ride`; [`board/tests/transit.rs`](../board/tests/transit.rs)) |
+| Share the pass? | A friend tries his pass on a copy of his phone | A reader that saw his ride refuses the copy at once. One that didn't takes it offline; the readers' records meet at the depot, the agency finds the pass ridden twice, revokes it, and issues Ben another | Built (`shared_passes`, `reissue_pass`); Gap: carrying the revoked list to readers at the depot is by hand |
+| Several purchases | Taps to pay all weekend | Each payment's change is one more hop for his coin; after a few, his wallet swaps it with the ramp for a fresh one, online, in a moment | Built (`CardRamp::swap`); the wallet must be online now and then |
 | Café | "Pay $4.50 to Bean There, licence 2209" from the same wallet | An ordinary payment in the ramp's credit to a merchant invoice | Built |
 | Dinner | Pays a restaurant; tips the server | Two payments; the tip to the server's own key | Built |
 | Leaving | Sees "$11.20 left, expires in 7 days. Give it to a cause?" | What's left stays town credit. Visitors don't cash out. Expired, its backing goes to the reserve and back to the businesses as patronage | Expiry built; Gap: the wallet's warning, and giving a balance away |
-| Lost phone | "My phone died" at the agency counter | A replacement pass needs the agency to revoke the old one's group and mint again; the balance needs recovery | Gap: recovery (W9 in [threats.md](threats.md)) |
+| Lost phone | "My phone died" at the agency counter | The agency revokes the old pass's serial and issues another on the same terms; the balance needs recovery | Pass built (`reissue_pass`); Gap: the balance's recovery (W9 in [threats.md](threats.md)) |
 | Card stolen? | If someone else loaded money with Ben's card, Ben charges it back with his bank as usual | The chargeback is traced to wherever the money went; a scam shop pays its own, an honest café's coverage pays for normal noise | Built |
 
 **Ben's whole experience** is a card payment, a green beep, and taps to pay. He never learns what an epoch is.
 
-**What the walk shows:** the pass is the one piece the visitor relies on most and the one not built.
+**Run it:** `cargo run -p pave-ramp --example three_days` tells Ben's weekend as it runs: the card payment, the pass, two rides, coffee and dinner, the swap before brunch, what's left, and the businesses cashing out with a patronage refund.
+
+**What the walk showed:**
+- **The pass** was the one piece the visitor relies on most and the one not built; it is now.
+- **Hops.** Ramp credit allows five offline hops, and every payment's change is one, so after three purchases a visitor's change, and the coin a café took from it, were too deep to pass on or cash out. Now a ramp ignores the limit (it retires what it takes), and a wallet swaps a deep coin online.
+- **A judge that let a payment through and then refused it.** A coin landing exactly on the limit passed the payee's judge and was then refused when taken, after the payer had signed it away. Fixed in `Node::judge`.
 
 ## 3. The café
 
@@ -56,7 +62,7 @@ Bean There is a café that takes town credit.
 | A bond, if it wants | Optionally deposits $500 from that account for higher limits from day one | A bank transfer from its own account; anything else goes back | Built (`bonds`) |
 | Take payments | The till shows the invoice code; customers tap | Payments to merchant tickets; works offline and syncs later | Built |
 | Pay the baker | Pays the bakery $80 from the day's takings | Small takings pass on, offline too; a coin worth more than its respend limit can't | Built (respend limit) |
-| Pay something larger in town | Wants to pay the roaster $900 from one big catering payment | It can't pass that coin on whole or split; it cashes it out, or swaps it | Gap: the swapper reissuing large takings in limited pieces |
+| Pay something larger in town | Wants to pay the roaster $900 from one big catering payment | It can't pass that coin on whole or split, nor swap it fresh (that would wash the limit off); it cashes it out | Built; Gap: a swapper reissuing large takings in limited pieces, at a rate set by its record |
 | Cash out | "Cash out $1,200" | Its payment to the ramp; the town's fee; paid within its allowance, which grows with its record | Built |
 | A chargeback | Sees "A $15 charge from Saturday was disputed. Covered by your coverage." | Traced to its cash-out; its earned coverage pays | Built |
 | A large one | "A $300 charge was disputed. Respond?" with the receipt attached | It contests while it's open; if lost, it can dispute its share | Built (`contest`, share disputes) |
@@ -85,10 +91,10 @@ The transit agency runs buses, sells passes, and takes single fares.
 
 | Step | What it does and sees | What pave does | Status |
 |---|---|---|---|
-| Set up | Certified as a merchant; the town issues it a pass budget | A budget for its pass schema, issued to its key, as a ramp's is | Gap |
-| Sell passes | Ticket machines and the wallet sell passes | A merchant payment, then a mint of the pass to the buyer's key | Gap: minting on payment |
-| Readers on buses | Each reader has a key and a clock, and syncs at the depot | Checks a ride's proof of holding offline; keeps the rides; meets the depot's records when it's back | Gap: the reader |
-| Catch sharing | The depot report shows "Pass 7f3a used on two buses at 14:02" | The second ride's record conflicts with the first: evidence | Built (evidence); Gap: the depot's view and revocation |
+| Set up | Certified as a merchant; the town issues it a pass budget | A budget for its pass schema, issued to its key, as a ramp's is | Built (`issue_pass_budget`) |
+| Sell passes | Ticket machines and the wallet sell passes | A merchant payment, then the pass issued to the buyer's key | Built; Gap: in one step |
+| Readers on buses | Each reader has a key and a clock, and syncs at the depot | Checks a ride offline; keeps the rides; meets the depot's records when it's back | Built (`check_ride`) |
+| Catch sharing | The depot report shows "Pass 7f3a ridden twice" | The readers' records conflict: evidence, the serial found, revoked | Built (`shared_passes`); Gap: carrying the list back to readers |
 | Single fares | A tap without a pass pays $2.50 | A payment to the bus's merchant ticket, which it can't pass on above its respend limit; it cashes out daily | Built |
 | Settle | Cashes out fares and pass sales to its bank account | As any business | Built |
 | Pay drivers | Payroll as today, or in credit | Ordinary payments | Built |
@@ -99,10 +105,10 @@ The transit agency runs buses, sells passes, and takes single fares.
 
 The walks share a short list, most important first:
 
-1. **The transit pass:** a pass schema and budget for the agency, minting on payment, a reader that checks a ride's zero-value split offline against its own clock, and the depot's revocation of a shared or lost pass.
+1. **The transit pass:** built, with what's left small: issuing a pass in the same step as its payment, and carrying revoked serials to readers at the depot.
 2. **The wallet's screens:** add money, the balance and its expiry, the pass, "pay to licence 2209", and giving a balance away. [`mobile/`](../mobile/) has the wallet library; these screens aren't built.
 3. **A visitor class:** a low-assurance class for people in town for days, with its own limits, and a browser wallet for those who won't install one.
-4. **The swapper for large takings:** reissuing them in limited pieces, carrying any chargeback claim, so a business can spend a big payment in town.
+4. **The swapper for large takings:** the ramp now swaps its credit and carries chargeback claims; what's left is reissuing a merchant's large takings in limited pieces, at a rate set by its record, so a business can spend a big payment in town.
 5. **Recovery:** a lost phone's pass and balance (W9).
 6. **A real provider** behind `Rails`.
 

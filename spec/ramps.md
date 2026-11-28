@@ -104,6 +104,8 @@ A town whose visitors pay by card has a ramp over a payment service provider ins
 
 The trust model is weaker than Bitcoin's. Co-signers can't co-sign a bank account: the provider and the ramp hold the money, and the auditors check payouts against the provider's statements. That's detection, not prevention.
 
+**Swaps.** Ramp credit allows five offline hops, and every payment's change is one, so after a few payments a wallet's coin is too deep to pass on. A wallet swaps it with the ramp, online: it pays the coin to a swap invoice, and the ramp retires it and reissues its worth fresh. A chargeback's claim on the old coin moves to the new one, so a swap washes nothing off. A ramp, which retires what it takes, ignores the hop limit, so a business can always cash out. Neither a ramp nor the town's swapper will swap a coin a respend limit binds, or it would wash the limit off: a merchant's large takings go out by cash-out.
+
 **Certified merchants.** Selling as more than a gig worker needs a business licence bound to a stable pseudonym ([`board/src/merchant.rs`](../board/src/merchant.rs); A7 in [threats.md](../docs/threats.md)). Certification is identity, not money: a business can start with no bond.
 - **The pseudonym.** A business asks with its access credential under one pseudonym for the town, so its requests link, as a merchant's should. The registrar checks the licence outside pave and certifies that pseudonym, with a respend limit and a ration of merchant tickets per epoch. The town sets both by kind of business, and by any bond posted at a ramp.
 - **Merchant tickets** are tagged with the licence, so a payer's wallet can show whose invoice it's paying. They also carry the respend limit.
@@ -184,7 +186,6 @@ Not yet built:
   - **The board from the election.** The town seats the board's trade keys and quorum by hand, as it gives a ramp its co-signers; re-seating it after an election isn't built, nor are resolutions for the Bitcoin ramp.
   - **The swapper for merchant takings.** It should reissue large takings as limited pieces at a rate set by the merchant's record, and carry any chargeback claim onto the new coins. Today it simply retires what it takes.
   - **Scaling a merchant's limits by its bond.** The registrar sets them by hand.
-  - **Swaps.** A swap mints a fresh coin, which would wash a reversal's claim off it. The ramp credit's offline-transfer limit (five hops) and soft expiry (four epochs) force a swap long before a chargeback's months-long window ends, so the ramp must swap its own credit and carry each claim onto the new coin.
   - **Refusing reversed coins.** Today a reversal is collected only when a business cashes out. Wallets don't yet refuse a coin a reversal claims.
   - **A ruling against the cardholder.** Friendly fraud doesn't yet put the visitor's pseudonym on the list that stops their later requests.
   - **Wallets paying with live coins.** A wallet pays from the first coin that covers the amount, even one the payee will refuse as expired.
