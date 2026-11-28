@@ -267,6 +267,8 @@ fn card_visitors() {
     // to its first part).
     assert_eq!(charged(&ev, cafe_id), (134, 0, 0, 0), "{ev:?}");
     assert_eq!(ramp.coverage(&cafe_id, rampn.epoch()), (2_970 + 2_475 + 792) / 10 - 134, "coverage spent is gone");
+    let lost = |ramp: &CardRamp| ramp.losses.iter().map(|(_, a)| a).sum::<u64>();
+    assert_eq!(lost(&ramp), 134, "what the reserve paid, for the hold");
 
     // Vic charges back 5,500: the 5,000 the shop took, and 500 more. Vic
     // names the shop's payment and disputes it; a panel rules it was for
@@ -327,7 +329,9 @@ fn card_visitors() {
     assert!(!ev.iter().any(|e| matches!(e, CardEvent::Reversed { scam: true, .. })), "ruled no: not a scam: {ev:?}");
     // 2,700 was minted; the 300 kept back as reserve was never credit.
     let fay_mint = minted(&ramp, &rampn, &psp, &caps[1]);
+    let lost_before = lost(&ramp) - charged(&ev, cafe_id).0;
     assert!(ev.contains(&CardEvent::Reversed { chargeback: cb_fay.clone(), source: fay_mint, amount: 2_700, scam: false }) && ev.contains(&CardEvent::FromReserve { chargeback: cb_fay.clone(), amount: 300 }), "{ev:?}");
+    assert!(lost_before >= 134 + 300, "the never-credit part is the reserve's loss too");
     // The café's 2,500 from Fay, 2,475 after the fee, is all from it.
     let (c, b, w, o) = charged(&ev, cafe_id);
     assert_eq!(c + b + w + o, 2_475, "{ev:?}");
