@@ -160,6 +160,28 @@ pub enum Refusal {
     OverRespend { credential: Credential, worth: u64, limit: u64 },
 }
 
+/// The respend limit passing on the coin at `state` from `sender` would
+/// breach, if any: the sender's own, or one in the coin's provenance that
+/// something was already spent over. A recipient that doesn't retire what it
+/// takes refuses on it; one that does (a ramp, a swapper) mustn't reissue
+/// such a coin fresh, or it would wash the limit off.
+pub fn respend_breach<S: Scheme>(view: &View<S>, know: &Knowledge, state: &Hash, sender: &Credential) -> Option<Refusal> {
+    let coin = view.coin(state)?;
+    let limit = |c: &Credential| know.tickets.get(c).and_then(|t| t.ticket.respend);
+    if let Some(n) = limit(sender).filter(|n| coin.amount > *n) {
+        return Some(Refusal::OverRespend { credential: sender.clone(), worth: coin.amount, limit: n });
+    }
+    for s in ancestry(view, state) {
+        let Some(rec) = view.creator(&s) else { continue };
+        let Some(n) = limit(&rec.signer) else { continue };
+        let spent: u64 = rec.op.consumes().iter().map(|c| worth(view, c).unwrap_or(u64::MAX)).fold(0, u64::saturating_add);
+        if spent > n {
+            return Some(Refusal::OverRespend { credential: rec.signer.clone(), worth: spent, limit: n });
+        }
+    }
+    None
+}
+
 /// What a state was worth when created, from the records that made it.
 pub fn worth<S: Scheme>(view: &View<S>, state: &Hash) -> Option<u64> {
     if let Some(c) = view.coin(state) {
@@ -240,17 +262,8 @@ pub fn check<S: Scheme>(
     // to itself, and pass those on. A recipient that retires what it takes
     // is exempt.
     if !policy.retires {
-        let limit = |c: &Credential| know.tickets.get(c).and_then(|t| t.ticket.respend);
-        if let Some(n) = limit(sender).filter(|n| coin.amount > *n) {
-            return Err(Refusal::OverRespend { credential: sender.clone(), worth: coin.amount, limit: n });
-        }
-        for s in ancestry(view, state) {
-            let Some(rec) = view.creator(&s) else { continue };
-            let Some(n) = limit(&rec.signer) else { continue };
-            let spent: u64 = rec.op.consumes().iter().map(|c| worth(view, c).unwrap_or(u64::MAX)).fold(0, u64::saturating_add);
-            if spent > n {
-                return Err(Refusal::OverRespend { credential: rec.signer.clone(), worth: spent, limit: n });
-            }
+        if let Some(r) = respend_breach(view, know, state, sender) {
+            return Err(r);
         }
     }
 

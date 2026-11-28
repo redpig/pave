@@ -978,3 +978,31 @@ fn a_deep_coin_is_swapped() {
     assert!(matches!(verdict(&mut vic, &mut rampn, &swap), pave_board::pay::PayVerdict::Refuse(e) if e.contains("CoinExpired")));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_merchants_takings_arent_swapped() {
+    // A café certified with a respend limit of 500 takes 800 from Vic. The
+    // ramp won't swap that coin fresh: it would wash the limit off. It goes
+    // out by cash-out.
+    let (dir, mut town, mut rampn, mut cafe, mut ramp, mut psp, _) = small_town("merchant-swap", CardTerms::new("Pine dollars", 1_000_000));
+    let schema = ramp.info.schema;
+    let req = cafe.merchant_request("BIZ-1", 2).unwrap();
+    town.certify_merchant(&req, 500, 2).unwrap();
+    let t = town.answer_merchant(&req).unwrap();
+    cafe.take_merchant_tickets(t);
+    let mut vic = join(&mut town, "vic", &dir, &[]);
+    let (claim, c) = vic.deposit_claim(&schema).unwrap();
+    psp.top_up(1_000, c.0);
+    ramp.claim(c, claim).unwrap();
+    round(&mut ramp, &mut rampn, &mut psp, &mut town);
+    meet(&mut vic, &mut rampn);
+    let inv = cafe.merchant_invoice(Some(schema), 800, Hash([7; 32])).unwrap();
+    meet(&mut vic, &mut cafe);
+    common::pay(&mut vic, &mut cafe, &inv);
+    meet(&mut cafe, &mut rampn);
+    let swap = ramp.swap_invoice(&mut rampn, 800).unwrap();
+    let rec = pay_record(&mut cafe, &mut rampn, &swap);
+    let to = cafe.receive().unwrap();
+    assert!(ramp.swap(&mut rampn, &rec, to).unwrap_err().contains("cash-out"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

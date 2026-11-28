@@ -127,6 +127,11 @@ impl Node {
         // The usual acceptance, except expiry: bringing expired coins back
         // is what a swapper is for.
         let policy = Policy { honor_expiry: false, ..self.policy() };
+        // A coin a respend limit binds isn't swapped fresh, or the swap would
+        // wash the limit off: a merchant's large takings go out by cash-out.
+        if pave_protocol::accept::respend_breach(&self.view, &self.know, state, sender).is_some() {
+            return Verdict::Refuse("a merchant's takings over its respend limit go out by cash-out, not a swap".into());
+        }
         match check(&self.view, &self.know, state, sender, &policy) {
             Ok(()) => Verdict::Pay,
             Err(Refusal::Revoked { .. }) => Verdict::Hold { until: now + SWAP_HOLD },

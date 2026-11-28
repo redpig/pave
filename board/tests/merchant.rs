@@ -125,6 +125,14 @@ fn certified_merchants() {
     meet(&mut cafe, &mut baker);
     let inv = baker.invoice_for(800, memo).unwrap();
     refused(verdict(&mut cafe, &mut baker, &inv), "OverRespend");
+    // Nor can the town's swapper reissue it fresh: that would wash the limit off.
+    let big_coin = cafe.my_coins().into_iter().find(|c| c.amount == 800).unwrap().state;
+    let q = town.quote(&cafe.quote_request(big_coin, &[]).unwrap()).unwrap();
+    assert!(matches!(&q.verdict, pave_board::swap::Verdict::Refuse(e) if e.contains("cash-out")), "{:?}", q.verdict);
+    // Ordinary cash swaps as before.
+    let plain = bob.my_coins()[0].state;
+    let q = town.quote(&bob.quote_request(plain, &[]).unwrap()).unwrap();
+    assert_eq!(q.verdict, pave_board::swap::Verdict::Pay);
 
     // Nor do they in pieces: split to two of the café's own credentials,
     // each piece carries the split in its history.
@@ -134,6 +142,9 @@ fn certified_merchants() {
     cafe.view.apply(&split).unwrap();
     let inv = baker.invoice_for(400, memo).unwrap();
     refused(verdict(&mut cafe, &mut baker, &inv), "OverRespend");
+    let piece = cafe.my_coins().into_iter().find(|c| c.amount == 400).unwrap().state;
+    let q = town.quote(&cafe.quote_request(piece, &[]).unwrap()).unwrap();
+    assert!(matches!(&q.verdict, pave_board::swap::Verdict::Refuse(e) if e.contains("cash-out")), "a piece too: {:?}", q.verdict);
 
     // What a spent state was worth is reckoned from the records that made
     // it: a split's part, a merge's inputs.

@@ -885,6 +885,13 @@ impl CardRamp {
             _ => return Err("not a payment".into()),
         };
         let k = self.swaps.iter().position(|(c, _)| *c == payee).ok_or("no swap waiting on that payment")?;
+        // A coin a respend limit binds isn't reissued fresh, or the swap
+        // would wash the limit off: a merchant's large takings go out by
+        // cash-out. (A wallet checks this before it asks.)
+        let old = rec.op.consumes().first().copied().ok_or("not a payment")?;
+        if pave_protocol::accept::respend_breach(&node.view, &node.know, &old, &rec.signer).is_some() {
+            return Err("a merchant's takings over its respend limit go out by cash-out, not a swap".into());
+        }
         let (_, amount) = self.swaps.remove(k);
         let ack = node.take_payment(rec)?;
         let state = rec.output(0);
