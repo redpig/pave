@@ -14,7 +14,7 @@ use pave_board::pay::{Invoice, PayVerdict};
 use pave_board::transit::{Agency, PassTerms};
 use pave_kernel::hash::Hash;
 use pave_protocol::gossip;
-use pave_ramp::card::{bond_reference, cap_bytes, cashout_bytes, contest_bytes, register_bytes, resolution_bytes, spend_claim, trade, Board, CardEvent, CardRamp, CardTerms, Decision, Resolution, SimPsp};
+use pave_ramp::card::{bond_reference, cap_bytes, cashout_bytes, contest_bytes, register_bytes, rekey_bytes, rekey_reference, resolution_bytes, spend_claim, trade, Board, CardEvent, CardRamp, CardTerms, Decision, Resolution, SimPsp};
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -434,16 +434,26 @@ fn stolen_key() -> Outcome {
     let ev = t.round();
     assert!(ev.contains(&CardEvent::Waiting { business: cafe_id, amount: 1_980 }), "a changed account waits: {ev:?}");
     see("ramp", "a changed payout account waits an epoch: the café's payout waits");
-    let sig = trade(&mut cafe, &register_bytes(&t.schema, "cafe-acct")).unwrap();
-    t.ramp.register(&t.rampn, &sig, "cafe-acct", e).unwrap();
-    see("cafe", "sees its payout waiting, and registers its own account again");
-    t.epoch(&mut [&mut cafe]);
+    // The café, on a new phone, replaces its trade key: its new wallet's
+    // key asks to stand for it, and its bank sends a cent from the account
+    // it had before the change.
+    let mut phone = t.join("cafe-phone");
+    let sig = trade(&mut phone, &rekey_bytes(&t.schema, &cafe_id)).unwrap();
+    t.ramp.request_rekey(&t.rampn, &cafe_id, &sig).unwrap();
+    let new = pave_board::board::contractor(&phone.trade_key().unwrap());
+    t.psp.bank_transfer("cafe-acct", 1, rekey_reference(&t.schema, &cafe_id, &new));
+    let ev = t.round();
+    assert!(ev.contains(&CardEvent::Rekeyed { business: cafe_id, account: "cafe-acct".into() }), "{ev:?}");
+    see("cafe", "on a new phone, replaces its trade key, confirmed by a cent from its own bank account");
+    let sig = trade(&mut copy, &register_bytes(&t.schema, "thief2-acct")).unwrap();
+    assert!(t.ramp.register(&t.rampn, &sig, "thief2-acct", e).unwrap_err().contains("replaced"));
+    see("thief", "the copied key speaks for no one now");
     t.round();
     assert_eq!((t.psp.paid("thief-acct"), t.psp.paid("cafe-acct")), (0, 1_980));
     outcome(
         "A business's wallet is copied and its payouts redirected",
-        "by the business, if it notices within the hold: a changed payout account waits an epoch before it's paid".into(),
-        format!("nothing, this time: the café is paid its {} an epoch late. A café that doesn't notice in time loses its payouts, and the thief can re-register each epoch to stall them: the trade key can't be replaced", dollars(1_980)),
+        "by the business: a changed payout account waits an epoch, and for `trailing` epochs after a change only the account before can confirm a replacement trade key, so the café takes its identity back and the copied key goes dead".into(),
+        format!("nothing: the café is paid its {} to its own account. If it doesn't act within the window, the thief's account could replace the key instead", dollars(1_980)),
         "RP22",
     )
 }

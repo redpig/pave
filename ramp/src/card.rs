@@ -333,6 +333,28 @@ pub fn unbond_bytes(schema: &Hash, epoch: u32) -> Vec<u8> {
     encode(&("pave/ramp/card/unbond/v1", schema, epoch))
 }
 
+/// What a replacement trade key signs to stand for `business`.
+pub fn rekey_bytes(schema: &Hash, business: &Hash) -> Vec<u8> {
+    encode(&("pave/ramp/card/rekey/v1", schema, business))
+}
+
+/// The reference on the bank transfer, from the business's own payout
+/// account, that puts a replacement trade key `new` in force.
+pub fn rekey_reference(schema: &Hash, business: &Hash, new: &Hash) -> [u8; 32] {
+    hash_of("pave/ramp/card/rekey-transfer/v1", &(schema, business, new)).0
+}
+
+/// Trade keys replaced, and their replacements.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Keys {
+    /// A replacement key's id, and the business it stands for.
+    pub alias: BTreeMap<Hash, Hash>,
+    /// Keys that were replaced: they speak for no one.
+    pub retired: BTreeSet<Hash>,
+    /// Replacements asked for, waiting for their bank transfer.
+    pub pending: Vec<(Hash, pave_kernel::Credential)>,
+}
+
 /// What a business signs with its trade key to register its cap.
 pub fn cap_bytes(schema: &Hash, cap: u64) -> Vec<u8> {
     encode(&("pave/ramp/card/cap/v1", schema, cap))
@@ -448,6 +470,11 @@ pub struct Business {
     /// chargeback that reached it that way, up to this.
     #[serde(default)]
     pub cap: u64,
+    /// The account it had before a change, and when that was registered:
+    /// for `trailing` epochs after a change, only this account can replace
+    /// its trade key.
+    #[serde(default)]
+    pub previous: Option<(String, u32)>,
 }
 
 impl Business {
@@ -563,6 +590,9 @@ pub enum CardEvent {
     /// What the reserve paid of a business's share in good faith: it
     /// reached the business through someone else's payment, within its cap.
     GoodFaith { business: Hash, amount: u64 },
+    /// A business's trade key replaced, confirmed by a transfer from this
+    /// account, which is its payout account again.
+    Rekeyed { business: Hash, account: String },
     /// A record a chargeback's trace ran through, between the top-up and
     /// the business: its signer, in the middle, for the town to hold from
     /// new tickets until cleared.
@@ -600,6 +630,8 @@ struct SavedCard {
     spends: Spends,
     #[serde(default)]
     held: Vec<Hash>,
+    #[serde(default)]
+    keys: Keys,
 }
 
 pub struct CardRamp {
@@ -632,6 +664,7 @@ pub struct CardRamp {
     pub spends: Spends,
     /// Records already reported for holding.
     pub held: BTreeSet<Hash>,
+    pub keys: Keys,
     path: PathBuf,
     vault: std::sync::Mutex<Box<dyn Keystore>>,
 }
@@ -645,7 +678,7 @@ impl CardRamp {
         ramp_node.set_retires(true)?;
         let schema = town.issue_ramp_budget(&terms.label, terms.budget, holder.clone())?;
         let info = RampInfo { label: terms.label.clone(), schema, key: holder, fee_bps: terms.fee_bps, treasury, chain: "card".into(), pool: "the ramp's merchant account".into(), min_conf: 0, float: terms.float };
-        let r = CardRamp { info, terms, claims: BTreeMap::new(), businesses: BTreeMap::new(), cashouts: vec![], cases: vec![], reversals: vec![], shares: vec![], transfers: BTreeSet::new(), cards: BTreeMap::new(), losses: vec![], last_refund: 0, board: None, pending: vec![], adopted: 0, swaps: vec![], swapped: vec![], spends: Spends::default(), held: BTreeSet::new(), path: path.into(), vault: std::sync::Mutex::new(Box::new(keystore(path)?)) };
+        let r = CardRamp { info, terms, claims: BTreeMap::new(), businesses: BTreeMap::new(), cashouts: vec![], cases: vec![], reversals: vec![], shares: vec![], transfers: BTreeSet::new(), cards: BTreeMap::new(), losses: vec![], last_refund: 0, board: None, pending: vec![], adopted: 0, swaps: vec![], swapped: vec![], spends: Spends::default(), held: BTreeSet::new(), keys: Keys::default(), path: path.into(), vault: std::sync::Mutex::new(Box::new(keystore(path)?)) };
         r.save()?;
         Ok(r)
     }
@@ -673,6 +706,7 @@ impl CardRamp {
             swapped: s.swapped,
             spends: s.spends,
             held: s.held.into_iter().collect(),
+            keys: s.keys,
             path: path.into(),
             vault: std::sync::Mutex::new(Box::new(vault)),
         })
@@ -699,6 +733,7 @@ impl CardRamp {
             swapped: self.swapped.clone(),
             spends: self.spends.clone(),
             held: self.held.iter().copied().collect(),
+            keys: self.keys.clone(),
         };
         write_sealed(&mut **self.vault.lock().unwrap(), &self.path, &encode(&s))
     }
@@ -817,12 +852,29 @@ impl CardRamp {
         Ok(contractor(&t.key))
     }
 
+    /// The business a signature under a trade key speaks for: its own id,
+    /// or the one a replacement key stands for. A replaced key speaks for
+    /// no one.
+    fn signer(&self, node: &Node, t: &Trade, bytes: &[u8]) -> Result<Hash, String> {
+        let id = Self::signed(node, t, bytes)?;
+        if self.keys.retired.contains(&id) {
+            return Err("that trade key was replaced".into());
+        }
+        Ok(self.keys.alias.get(&id).copied().unwrap_or(id))
+    }
+
     /// A business registers its payout account, signed with its trade key.
     /// A new or changed account waits `new_account_hold` epochs.
     pub fn register(&mut self, node: &Node, t: &Trade, account: &str, epoch: u32) -> Result<Hash, String> {
-        let id = Self::signed(node, t, &register_bytes(&self.info.schema, account))?;
+        let id = self.signer(node, t, &register_bytes(&self.info.schema, account))?;
+        let trailing = self.terms.trailing;
         let b = self.businesses.entry(id).or_insert(Business { account: account.into(), since: epoch, ..Default::default() });
         if b.account != account {
+            // The account before a run of changes stays the one that can
+            // replace the trade key, however often the account changes.
+            if !(b.previous.is_some() && epoch < b.since + trailing) {
+                b.previous = Some((b.account.clone(), b.since));
+            }
             b.account = account.into();
             b.since = epoch;
         }
@@ -835,7 +887,7 @@ impl CardRamp {
     /// through someone else's payment, and so what the reserve covers of a
     /// share that reached it that way. At most the terms' `max_cap`.
     pub fn set_cap(&mut self, node: &Node, t: &Trade, cap: u64) -> Result<Hash, String> {
-        let id = Self::signed(node, t, &cap_bytes(&self.info.schema, cap))?;
+        let id = self.signer(node, t, &cap_bytes(&self.info.schema, cap))?;
         if cap > self.terms.max_cap {
             return Err(format!("a cap of at most {}", self.terms.max_cap));
         }
@@ -844,17 +896,60 @@ impl CardRamp {
         Ok(id)
     }
 
+    /// A business asks to replace its trade key with `t.key`, a new
+    /// wallet's, which signs for it: after a phone is lost or copied. It
+    /// takes effect on a bank transfer from the business's payout account
+    /// naming the new key (`rekey_reference`), or, for `trailing` epochs
+    /// after the account changed, from the account before, so whoever
+    /// changed it with a stolen key can't.
+    pub fn request_rekey(&mut self, node: &Node, business: &Hash, t: &Trade) -> Result<(), String> {
+        let new = Self::signed(node, t, &rekey_bytes(&self.info.schema, business))?;
+        if !self.businesses.contains_key(business) {
+            return Err("no such business".into());
+        }
+        if self.businesses.contains_key(&new) || self.keys.alias.contains_key(&new) || self.keys.retired.contains(&new) {
+            return Err("that key already speaks for a business".into());
+        }
+        self.keys.pending.push((*business, t.key.clone()));
+        self.save()
+    }
+
     /// Take bank transfers in: a bond is one whose reference names a
     /// business and that comes from that business's own payout account.
     /// Any other is sent back where it came from, so a bond can't be paid
     /// from someone else's account.
-    pub fn bonds(&mut self, rails: &mut impl Rails) -> Result<Vec<CardEvent>, String> {
+    pub fn bonds(&mut self, rails: &mut impl Rails, epoch: u32) -> Result<Vec<CardEvent>, String> {
         let mut ev = vec![];
         for t in rails.transfers()? {
             if !self.transfers.insert(t.id.clone()) {
                 continue;
             }
             let schema = self.info.schema;
+            // A transfer confirming a replacement trade key: from the payout
+            // account, or, for `trailing` epochs after the account changed,
+            // only from the account before.
+            if let Some(k) = self.keys.pending.iter().position(|(b, key)| rekey_reference(&schema, b, &contractor(key)) == t.reference) {
+                let (b, key) = self.keys.pending[k].clone();
+                let biz = self.businesses.get_mut(&b).ok_or("a replacement for an unknown business")?;
+                let from_ok = match &biz.previous {
+                    Some((prev, _)) if epoch < biz.since + self.terms.trailing => *prev == t.from,
+                    _ => biz.account == t.from,
+                };
+                if from_ok {
+                    if let Some((prev, since)) = biz.previous.take().filter(|(p, _)| *p == t.from) {
+                        biz.account = prev;
+                        biz.since = since;
+                    }
+                    biz.bond += t.amount;
+                    let new = contractor(&key);
+                    let old: Vec<Hash> = std::iter::once(b).chain(self.keys.alias.iter().filter(|(_, v)| **v == b).map(|(k, _)| *k)).filter(|k| *k != new).collect();
+                    self.keys.retired.extend(old);
+                    self.keys.alias.insert(new, b);
+                    self.keys.pending.retain(|(x, _)| *x != b);
+                    ev.push(CardEvent::Rekeyed { business: b, account: t.from });
+                    continue;
+                }
+            }
             match self.businesses.iter_mut().find(|(id, b)| bond_reference(&schema, id) == t.reference && b.account == t.from) {
                 Some((id, b)) => {
                     b.bond += t.amount;
@@ -874,7 +969,7 @@ impl CardRamp {
     /// it owes nothing, no share of its is in dispute, and no chargeback
     /// has been charged to it for `trailing` epochs.
     pub fn unbond(&mut self, node: &Node, rails: &mut impl Rails, t: &Trade, epoch: u32) -> Result<u64, String> {
-        let id = Self::signed(node, t, &unbond_bytes(&self.info.schema, epoch))?;
+        let id = self.signer(node, t, &unbond_bytes(&self.info.schema, epoch))?;
         let open = self.shares.iter().any(|s| s.business == id && !s.resolved && self.cases.iter().any(|c| c.chargeback == s.chargeback && c.contested.contains(&id)));
         let b = self.businesses.get_mut(&id).ok_or("no such business")?;
         if b.owed > 0 || open || b.charged.is_some_and(|e| epoch < e + self.terms.trailing) {
@@ -892,7 +987,7 @@ impl CardRamp {
     /// A business asks to cash out `amount`, signed with its trade key: an
     /// invoice in the ramp's credit to pay.
     pub fn request_cashout(&mut self, node: &mut Node, t: &Trade, amount: u64, epoch: u32) -> Result<Invoice, String> {
-        let business = Self::signed(node, t, &cashout_bytes(&self.info.schema, amount, epoch))?;
+        let business = self.signer(node, t, &cashout_bytes(&self.info.schema, amount, epoch))?;
         let account = self.businesses.get(&business).ok_or("no payout account registered for this business")?.account.clone();
         let (invoice, _) = node.withdraw_invoice(&self.info, &account, amount)?;
         self.cashouts.push(Cashout { business, amount, invoice: invoice.clone(), state: None, net: 0, due: 0, withheld: 0, claimed: 0 });
@@ -1047,7 +1142,7 @@ impl CardRamp {
     /// owes waits for its next top-up.
     pub fn claim_double_spend(&mut self, node: &mut Node, rails: &mut impl Rails, claim: &SpendClaim) -> Result<Vec<CardEvent>, String> {
         let bytes = spend_claim_bytes(&self.info.schema, &claim.coin);
-        let business = Self::signed(node, &claim.trade, &bytes)?;
+        let business = self.signer(node, &claim.trade, &bytes)?;
         if !self.businesses.contains_key(&business) {
             return Err("not a registered business".into());
         }
@@ -1292,7 +1387,7 @@ impl CardRamp {
     /// its evidence goes to the provider. If the chargeback is lost anyway,
     /// it may dispute its share.
     pub fn contest(&mut self, node: &Node, rails: &mut impl Rails, t: &Trade, chargeback: &str, evidence: &[u8]) -> Result<(), String> {
-        let business = Self::signed(node, t, &contest_bytes(&self.info.schema, chargeback, evidence))?;
+        let business = self.signer(node, t, &contest_bytes(&self.info.schema, chargeback, evidence))?;
         if !self.businesses.contains_key(&business) {
             return Err("not a registered business".into());
         }
@@ -1541,7 +1636,7 @@ impl CardRamp {
         let mut ev = self.in_force(epoch)?;
         ev.extend(self.refuse_barred(node, rails)?);
         ev.extend(self.scan(node, &*rails, epoch)?.iter().map(|r| CardEvent::Credited(r.id())));
-        ev.extend(self.bonds(rails)?);
+        ev.extend(self.bonds(rails, epoch)?);
         ev.extend(self.follow(node, rails, disputes, epoch)?);
         ev.extend(self.release(rails, epoch)?);
         ev.extend(self.patronage(node, rails, epoch)?);

@@ -15,7 +15,7 @@ use pave_board::node::Node;
 use pave_kernel::hash::Hash;
 use pave_protocol::gossip;
 use pave_ramp::card::{
-    bond_reference, cashout_bytes, chargeback_subject, contest_bytes, register_bytes, resolution_bytes, share_subject, spend_claim, spend_claim_bytes, trade, cap_bytes, unbond_bytes, Board, CardEvent, CardRamp, CardTerms, Decision, Resolution, SimPsp, QUESTION, SHARE_QUESTION,
+    bond_reference, cashout_bytes, chargeback_subject, contest_bytes, register_bytes, resolution_bytes, share_subject, spend_claim, spend_claim_bytes, trade, cap_bytes, rekey_bytes, rekey_reference, unbond_bytes, Board, CardEvent, CardRamp, CardTerms, Decision, Resolution, SimPsp, QUESTION, SHARE_QUESTION,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -535,9 +535,9 @@ fn bonds_come_from_the_payout_account() {
     psp.bank_transfer("bakery-acct", 5_000, bond_reference(&schema, &id));
     psp.bank_transfer("someone-else", 9_000, bond_reference(&schema, &id));
     psp.bank_transfer("bakery-acct", 50, [0; 32]);
-    let ev = ramp.bonds(&mut psp).unwrap();
+    let ev = ramp.bonds(&mut psp, 0).unwrap();
     assert_eq!(ev, vec![CardEvent::Bonded { business: id, amount: 5_000 }, CardEvent::Returned { account: "someone-else".into(), amount: 9_000 }, CardEvent::Returned { account: "bakery-acct".into(), amount: 50 }]);
-    assert!(ramp.bonds(&mut psp).unwrap().is_empty(), "each transfer once");
+    assert!(ramp.bonds(&mut psp, 0).unwrap().is_empty(), "each transfer once");
     assert_eq!((psp.paid("someone-else"), ramp.businesses[&id].bond), (9_000, 5_000));
     // The bond raises its allowance at once, as a record would.
     assert_eq!(ramp.allowance(&id, 1), 5_000);
@@ -1149,7 +1149,7 @@ fn paid_on_by_an_uncertified_shop() {
     terms.reserve_bps = 5_000;
     let (dir, mut town, mut rampn, _cafe, mut ramp, mut psp, _) = small_town("passed-on", terms);
     let schema = ramp.info.schema;
-    let mut biz = |name: &str, town: &mut Node, ramp: &mut CardRamp, rampn: &Node| {
+    let biz = |name: &str, town: &mut Node, ramp: &mut CardRamp, rampn: &Node| {
         let mut b = join(town, name, &dir, &[]);
         let acct = format!("{name}-acct");
         let t = trade(&mut b, &register_bytes(&schema, &acct)).unwrap();
@@ -1163,6 +1163,7 @@ fn paid_on_by_an_uncertified_shop() {
     let t = trade(&mut baker, &cap_bytes(&schema, 9_000)).unwrap();
     assert!(ramp.set_cap(&rampn, &t, 9_000).unwrap_err().contains("at most"));
     let t = trade(&mut baker, &cap_bytes(&schema, 3_000)).unwrap();
+    assert!(ramp.set_cap(&rampn, &t, 4_000).unwrap_err().contains("not signed"), "signed for another cap");
     ramp.set_cap(&rampn, &t, 3_000).unwrap();
     baker.set_exposure_cap(&schema, Some(3_000)).unwrap();
     // Gus's top-up, which no one disputes, keeps the reserve healthy.
@@ -1184,6 +1185,9 @@ fn paid_on_by_an_uncertified_shop() {
     let v = vic.my_coins_in(&schema)[0].state;
     assert_eq!(vic.exposure(&schema, &v), 0);
     assert_eq!(pay(&mut vic, &mut popup, 4_000, 1), pave_board::pay::PayVerdict::Accept);
+    // Nor does his change: he kept it.
+    let change = vic.my_coins_in(&schema)[0].state;
+    assert_eq!((vic.view.coin(&change).unwrap().amount, vic.exposure(&schema, &change)), (1_000, 0));
     let p = popup.my_coins_in(&schema)[0].state;
     assert_eq!(popup.exposure(&schema, &p), 4_000, "the pop-up was paid it");
     // The baker refuses 3,500 of it, and takes 2,500.
@@ -1240,4 +1244,63 @@ fn top_up_with(ramp: &mut CardRamp, rampn: &mut Node, psp: &mut SimPsp, town: &m
     round(ramp, rampn, psp, town);
     meet(who, rampn);
     cap
+}
+
+#[test]
+fn a_copied_wallet_loses_its_trade_key() {
+    // A thief copies the café's wallet and points its payouts at its own
+    // accounts, twice. The café, on a new phone, replaces its trade key with
+    // a transfer from the account it had before: the thief's key speaks for
+    // no one, and the payout goes home.
+    let (dir, mut town, mut rampn, mut cafe, mut ramp, mut psp, cafe_id) = small_town("rekey", CardTerms::new("Pine dollars", 1_000_000));
+    let schema = ramp.info.schema;
+    let mut vic = join(&mut town, "vic", &dir, &[]);
+    top_up_with(&mut ramp, &mut rampn, &mut psp, &mut town, &mut vic, "vic's card", 3_000);
+    let inv = cafe.invoice_in(schema, 2_000, Hash([1; 32])).unwrap();
+    meet(&mut vic, &mut cafe);
+    common::pay(&mut vic, &mut cafe, &inv);
+    let mut all: Vec<&mut Node> = vec![&mut rampn, &mut cafe];
+    next_epoch(&mut town, &mut all);
+    meet(&mut cafe, &mut rampn);
+    cash_out(&mut ramp, &mut rampn, &psp, &mut cafe, 2_000);
+    cafe.save().unwrap();
+    let mut thief = Node::load(&dir.join("cafe")).unwrap();
+    let e = rampn.epoch();
+    for acct in ["thief-acct", "thief2-acct"] {
+        let t = trade(&mut thief, &register_bytes(&schema, acct)).unwrap();
+        assert_eq!(ramp.register(&rampn, &t, acct, e).unwrap(), cafe_id);
+    }
+    assert!(round(&mut ramp, &mut rampn, &mut psp, &mut town).iter().any(|e| matches!(e, CardEvent::Waiting { .. })), "a changed account waits");
+    // The thief can't replace the key from its own account: while the
+    // account has just changed, only the one before can.
+    let mut lair = join(&mut town, "lair", &dir, &[]);
+    let t = trade(&mut lair, &rekey_bytes(&schema, &cafe_id)).unwrap();
+    ramp.request_rekey(&rampn, &cafe_id, &t).unwrap();
+    let lair_id = pave_board::board::contractor(&lair.trade_key().unwrap());
+    psp.bank_transfer("thief2-acct", 1, rekey_reference(&schema, &cafe_id, &lair_id));
+    let ev = round(&mut ramp, &mut rampn, &mut psp, &mut town);
+    assert!(!ev.iter().any(|e| matches!(e, CardEvent::Rekeyed { .. })) && ev.contains(&CardEvent::Returned { account: "thief2-acct".into(), amount: 1 }), "{ev:?}");
+    // The café, on a new phone: its new wallet's trade key asks to stand
+    // for the café, and the café's bank sends a cent from its own account.
+    let mut cafe2 = join(&mut town, "cafe2", &dir, &[]);
+    let t = trade(&mut cafe2, &rekey_bytes(&schema, &cafe_id)).unwrap();
+    ramp.request_rekey(&rampn, &cafe_id, &t).unwrap();
+    assert!(ramp.request_rekey(&rampn, &cafe_id, &trade(&mut cafe, &rekey_bytes(&schema, &cafe_id)).unwrap()).unwrap_err().contains("already speaks"));
+    let new_id = pave_board::board::contractor(&cafe2.trade_key().unwrap());
+    psp.bank_transfer("cafe-acct", 1, rekey_reference(&schema, &cafe_id, &new_id));
+    let ev = round(&mut ramp, &mut rampn, &mut psp, &mut town);
+    assert!(ev.contains(&CardEvent::Rekeyed { business: cafe_id, account: "cafe-acct".into() }), "{ev:?}");
+    assert_eq!(ramp.businesses[&cafe_id].account, "cafe-acct", "the account it had before");
+    // The copied key speaks for no one; the new one speaks for the café.
+    let t = trade(&mut thief, &register_bytes(&schema, "thief3-acct")).unwrap();
+    assert!(ramp.register(&rampn, &t, "thief3-acct", e).unwrap_err().contains("replaced"));
+    let t = trade(&mut thief, &cashout_bytes(&schema, 10, e)).unwrap();
+    assert!(ramp.request_cashout(&mut rampn, &t, 10, e).unwrap_err().contains("replaced"));
+    let t = trade(&mut cafe2, &cap_bytes(&schema, 1_000)).unwrap();
+    assert_eq!(ramp.set_cap(&rampn, &t, 1_000).unwrap(), cafe_id);
+    // And its payout goes home, with no new hold: the account is its own.
+    round(&mut ramp, &mut rampn, &mut psp, &mut town);
+    assert_eq!((psp.paid("cafe-acct"), psp.paid("thief-acct"), psp.paid("thief2-acct")), (1_980, 0, 1), "the thief got back only its own cent");
+    assert_eq!(ramp.businesses[&cafe_id].bond, 1, "the café's cent is held as its bond");
+    let _ = std::fs::remove_dir_all(&dir);
 }
