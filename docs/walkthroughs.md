@@ -101,6 +101,30 @@ The transit agency runs buses, sells passes, and takes single fares.
 
 **What the walk shows:** the bus is mostly the pass, and the pass is mostly design from parts pave has.
 
+## Fraudster paths
+
+`cargo run -p pave-ramp --example fraudsters` runs nine attacks on the town above, each in a town of its own on the card ramp's default terms, and says where each was caught, by what, and who paid. `ramp/tests/fraud.rs` runs the same paths and fails if any of them comes out differently.
+
+| Path | Caught | Who pays | Rows |
+|---|---|---|---|
+| 1. A stolen card, cashed out through a shell business | When the cardholder's chargeback lands, traced to the shell's cash-out; what's still due is withheld | The reserve: what the shell was paid before then, which the allowance and the new-account hold keep to the allowance for each epoch the chargeback takes (here $40.00 of $98.00). The shell owes it, from a bank account in someone's name | RP19, RP21 |
+| 2. Friendly fraud: dinner, then a chargeback | At the network, when the business's receipt goes with the ramp's records; if the visitor wins anyway, deterministically, by tracing to the businesses the top-up reached | Won: nothing. Lost: the reserve, up to the business's earned coverage, and the business the rest, which it can dispute so the reserve takes it on | RP19 |
+| 3. A certified scam shop respends a visitor's money | Offline, by the first wallet it tries to pay: its respend limit, across the coin's provenance, whole or split; and the ramp's swap check | Nothing paid out: what it was due is withheld | RP21, RP27, RP29 |
+| 4. An uncertified scam shop pays an honest baker with it | At the baker's cash-out: the reversal follows the money | The baker, beyond its coverage, unless it disputes its share | RP20, RP27 |
+| 5. A bond from a stolen or kited account | At once: a bond counts only from the business's own payout account | Nothing: it goes back | RP25 |
+| 6. A business's wallet copied, its payouts redirected | By the business, if it notices within the hold on a changed account | Nothing if it notices; its payouts if it doesn't | RP22 |
+| 7. Two copies of a wallet spend the same credit offline | Where the two records first meet (here, the ramp): evidence naming the cheat, refused everywhere it reaches | The second business to cash out | K3, RP32 |
+| 8. A transit pass shared between two phones | At once on a bus that saw it ridden; otherwise at the depot, which revokes it | The agency: the copy's rides until the buses sync | TR1, TR7 |
+| 9. One board member changes the fees | At once: only a quorum's resolution changes terms | Nothing | RP28 |
+
+**What the paths show:**
+
+- **Coverage pays only from what the reserve has free.** The reserve kept back from a top-up goes first to that top-up's own chargeback, so in a town with few top-ups a business's coverage pays little or nothing (paths 3 and 4) and the business carries its share until it disputes it. A town's reserve needs volume, or a starting balance, before coverage means much.
+- **The certified merchant is where liability stops.** A certified shop's scam is caught before anything leaves (path 3); an uncertified one's lands on whoever it paid (path 4). A business taking a large payment of fresh card credit can't tell which it is.
+- **What's still open:**
+  - A business's trade key can't be replaced. A thief holding a copy can re-register the payout account every epoch to stall payouts.
+  - A double spend of card credit falls on the second business, though the ramp knows which card topped up the coin. It could charge that card's later top-ups, or refuse them.
+
 ## The gaps, in order
 
 The walks share a short list, most important first:
@@ -111,6 +135,7 @@ The walks share a short list, most important first:
 4. **The swapper for large takings:** the ramp now swaps its credit and carries chargeback claims; what's left is reissuing a merchant's large takings in limited pieces, at a rate set by its record, so a business can spend a big payment in town.
 5. **Recovery:** a lost phone's pass and balance (W9).
 6. **A real provider** behind `Rails`.
+7. **From the fraudster paths:** replacing a business's trade key, and making a double spend of card credit the card's to pay (above).
 
 ## Cost note: circulation
 
