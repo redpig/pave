@@ -874,6 +874,18 @@ impl CardRamp {
         Ok(inv)
     }
 
+    /// Whether the ramp would swap the coin at `state`, held by `holder`:
+    /// asked before the holder signs it to a swap invoice, as the town's
+    /// swapper answers at its quote. A coin a respend limit binds isn't
+    /// reissued fresh, or the swap would wash the limit off: a merchant's
+    /// large takings go out by cash-out.
+    pub fn swap_check(&self, node: &Node, state: &Hash, holder: &pave_kernel::Credential) -> Result<(), String> {
+        if pave_protocol::accept::respend_breach(&node.view, &node.know, state, holder).is_some() {
+            return Err("a merchant's takings over its respend limit go out by cash-out, not a swap".into());
+        }
+        Ok(())
+    }
+
     /// Take a coin paid to a swap invoice: retire it and reissue its worth
     /// to `to`, fresh. Any chargeback's claim on the old coin moves to the
     /// new one, so a swap washes nothing off. Credit past its hard expiry is
@@ -885,13 +897,9 @@ impl CardRamp {
             _ => return Err("not a payment".into()),
         };
         let k = self.swaps.iter().position(|(c, _)| *c == payee).ok_or("no swap waiting on that payment")?;
-        // A coin a respend limit binds isn't reissued fresh, or the swap
-        // would wash the limit off: a merchant's large takings go out by
-        // cash-out. (A wallet checks this before it asks.)
+        // Checked again here, for a wallet that didn't ask first.
         let old = rec.op.consumes().first().copied().ok_or("not a payment")?;
-        if pave_protocol::accept::respend_breach(&node.view, &node.know, &old, &rec.signer).is_some() {
-            return Err("a merchant's takings over its respend limit go out by cash-out, not a swap".into());
-        }
+        self.swap_check(node, &old, &rec.signer)?;
         let (_, amount) = self.swaps.remove(k);
         let ack = node.take_payment(rec)?;
         let state = rec.output(0);

@@ -1009,6 +1009,14 @@ fn a_merchants_takings_arent_swapped() {
     meet(&mut vic, &mut cafe);
     common::pay(&mut vic, &mut cafe, &inv);
     meet(&mut cafe, &mut rampn);
+    // The café's wallet asks before it signs the coin over, and is told no;
+    // Vic's change swaps.
+    let coin = cafe.my_coins_in(&schema).into_iter().find(|c| c.amount == 800).unwrap();
+    assert!(ramp.swap_check(&rampn, &coin.state, &coin.holder).unwrap_err().contains("cash-out"));
+    let change = vic.my_coins_in(&schema)[0].clone();
+    meet(&mut vic, &mut rampn);
+    ramp.swap_check(&rampn, &change.state, &change.holder).unwrap();
+    // A wallet that pays without asking is refused when the ramp takes it.
     let swap = ramp.swap_invoice(&mut rampn, 800).unwrap();
     let rec = pay_record(&mut cafe, &mut rampn, &swap);
     let to = cafe.receive().unwrap();

@@ -149,6 +149,9 @@ fn main() {
     if let pave_board::pay::PayVerdict::Refuse(why) = cafe.judge(&p) {
         see("café", &format!("can't take that coin yet ({why}): it's been through too many hands"));
         let amount = held(&ben);
+        meet(&mut ben, &mut rampn);
+        let coin = ben.my_coins_in(&schema)[0].clone();
+        ramp.swap_check(&rampn, &coin.state, &coin.holder).unwrap();
         let swap = ramp.swap_invoice(&mut rampn, amount).unwrap();
         let rec = pay_record(&mut ben, &mut rampn, &swap);
         let to = ben.receive().unwrap();
