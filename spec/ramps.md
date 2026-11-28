@@ -33,9 +33,18 @@ Each deposit is credited once. A second credit naming the same deposit is visibl
 4. Evidence of a double spend arriving in that window is the challenge:
    - **Bitcoin:** the co-signers refuse.
    - **Ethereum:** the fraud proof.
-5. Once the payout is broadcast, the ramp settles the credit: the town's fee goes to the treasury, and the rest is retired.
+5. Once the payout is broadcast, the ramp settles the credit: the town's fee goes to the treasury, and the rest is retired. It retires the credit as the sats leave, never after, so what's outstanding stays within what the pool holds.
 
 **The co-signers are the town's.** On Bitcoin a withdrawal needs the ramp and a threshold of co-signers. If the ramp disappears, the co-signers alone can move the pool after a long timelock, counted from when each output reached the pool. Briolette's design asks for independent, accountable co-signers. In a co-op that is the auditors or dispute panel the members elect ([elections.md](elections.md)). They each check the withdrawal's payment against their own records before signing, so a ramp can't pay out alone.
+
+**Running on its own.** Someone in town for a day or a night shouldn't wait on a person at the ramp or at a co-signer's keyboard. So the ramp and its co-signers run as services, a round per block, and every check above is one a program makes:
+- **On.** A deposit is credited once it has `min_conf` confirmations, three on the defaults, about half an hour.
+- **Off.** Every withdrawal whose challenge period has passed goes out in one payout. Each pays the town's fee and an equal share of the miners' fee, which is the fee rate times the payout's size. A withdrawal pays at most what it would alone, and the ramp quotes that when it invoices. One the miners' fee would leave under dust waits for a lower fee.
+- **Held.** A withdrawal a co-signer won't sign, such as one paid with a double-spent coin, is set aside, and the rest still go.
+- **Followed.** A payout is written down before it's broadcast, followed until it confirms, and sent again if the chain drops it. Its credit is settled once, even if the ramp stopped in between.
+- **The pool.** The ramp spends only final pool outputs, or the change of its own spends. Before any output gets near the recovery timelock, it folds them all back into one pool output, paying the miners from its own fee address, so the pool keeps every sat. If that address is empty, the ramp says so.
+- **Restarts.** The ramp's keys and state are sealed to disk as a wallet's are. What it has credited is read back from its own records, so a restart doesn't credit a deposit again.
+- **Once each.** Each co-signer keeps a sealed log of the payouts it signed. It won't sign a second payout of a withdrawal unless the two conflict, or the first can no longer confirm. The threshold must be a majority, so two payouts can't each find enough co-signers who haven't seen the other.
 
 The Ethereum route differs. The contract verifies Briolette's fraud proofs on BN254. Pave's credentials are on BLS12-381, so an on-chain proof would go through a SNARK, as Briolette's decentralization notes describe. Until then the Bitcoin-style co-signing is the honest model on either chain.
 
@@ -68,27 +77,48 @@ Exchanging between a ramp's credit and the town's own is a swap at a posted rate
 - **In pave**, a Bitcoin ramp:
   - **The credit** ([`board/src/ramp.rs`](../board/src/ramp.rs)): the ramp's schema and budget; deposit claims and their commitments; crediting a deposit as a mint and a split (the depositor's share and the fee); withdrawal invoices whose memo commits to the payout; settling a payout; and `ramp_ledger`, the audit anyone can run from their records, which finds double credits.
   - **Invoices name their credit.** A town with a ramp has two credits, and a wallet refuses a payment in the wrong one.
-  - **The pool** ([`ramp/src/pool.rs`](../ramp/src/pool.rs)): a Taproot output with an unspendable key path and two leaves. One needs the ramp and `k` of `n` co-signers; the other needs `k` co-signers alone once an output has been in the pool for the recovery timelock. That's a relative timelock (`CHECKSEQUENCEVERIFY`), 4,320 blocks unless `Ramp::open` is given another; the tests use ten. It also has the sighashes and witnesses for spending it, and the `OP_RETURN` formats: `PAV\x02` plus a 32-byte commitment for deposits, and `PAV\x01`, epoch and hash for anchors.
-  - **The chain** ([`ramp/src/chain.rs`](../ramp/src/chain.rs)): an `L1` trait in the shape of Briolette's `L1Client`, and a chain with regtest's rules in memory behind it. It tracks confirmations and unspent outputs, and refuses an unconfirmed or spent input, more out than in, a pool spend that doesn't verify by the leaf it names, a key spend without its key, or an input still under its relative lock time (BIP 68).
-  - **bitcoind** ([`ramp/src/bitcoind.rs`](../ramp/src/bitcoind.rs)): the same traits over bitcoind's JSON-RPC. A watch-only wallet follows the pool and the ramp's fee output, and a faucet wallet pays deposits and mines. The end-to-end test runs on both chains. [`ramp/regtest.sh`](../ramp/regtest.sh) starts a throwaway regtest node and runs it, and it passes on Bitcoin Core v32.1: Bitcoin's own interpreter accepts the pool's co-signed spends and the anchors, and rejects a payout with too few co-signers or altered after signing. It also accepts the co-signers' sweep through the recovery leaf once the pool's outputs are past the timelock, and rejects one before then (`non-BIP68-final`), one with too few co-signers, and one whose inputs' sequence is under the timelock, which only the leaf's `CHECKSEQUENCEVERIFY` catches.
+  - **The pool** ([`ramp/src/pool.rs`](../ramp/src/pool.rs)): a Taproot output with an unspendable key path and two leaves. One needs the ramp and `k` of `n` co-signers; the other needs `k` co-signers alone once an output has been in the pool for the recovery timelock. Both take exactly `k`: they end `<k> NUMEQUAL`, so Bitcoin refuses more signatures as it does fewer. The timelock is relative (`CHECKSEQUENCEVERIFY`), 4,320 blocks unless the ramp's terms say otherwise; the tests use ten and twelve. It also has the sighashes and witnesses for spending it, the most a spend can weigh once signed (what fees are sized by), and the `OP_RETURN` formats: `PAV\x02` plus a 32-byte commitment for deposits, and `PAV\x01`, epoch and hash for anchors.
+  - **The chain** ([`ramp/src/chain.rs`](../ramp/src/chain.rs)): an `L1` trait in the shape of Briolette's `L1Client`, and a chain with regtest's rules in memory behind it. It tracks confirmations, unspent outputs and where a sent transaction stands, and can drop its mempool as a restarted node does. It refuses an unconfirmed or spent input, more out than in, less than regtest's least relay fee, a pool spend that doesn't verify by the leaf it names, a key spend without its key, or an input still under its relative lock time (BIP 68).
+  - **bitcoind** ([`ramp/src/bitcoind.rs`](../ramp/src/bitcoind.rs)): the same traits over bitcoind's JSON-RPC. A watch-only wallet follows the pool and the ramp's fee output, and a faucet wallet pays deposits and mines. The fee rate is the node's `estimatesmartfee`, when it has one. The end-to-end test runs on both chains. [`ramp/regtest.sh`](../ramp/regtest.sh) starts a throwaway regtest node and runs it, and it passes on Bitcoin Core v32.1: Bitcoin's own interpreter accepts the pool's co-signed spends and the anchors, and rejects a payout with too few co-signers or altered after signing. It also accepts the co-signers' sweep through the recovery leaf once the pool's outputs are past the timelock, and rejects one before then (`non-BIP68-final`), one with too few co-signers, and one whose inputs' sequence is under the timelock, which only the leaf's `CHECKSEQUENCEVERIFY` catches.
   - **The roles** ([`ramp/src/lib.rs`](../ramp/src/lib.rs)):
-    - `Ramp` scans for and credits deposits, invoices and takes withdrawals, builds and broadcasts payouts, and anchors epochs, paying for them from its own fee output.
-    - `Cosigner` reviews a payout against its own view before signing it. It checks:
+    - `Ramp`, opened with its `Terms` and sealed to disk:
+      - scans for and credits deposits;
+      - quotes, invoices and takes withdrawals;
+      - builds batched payouts, sends them and follows them until they confirm;
+      - refreshes the pool;
+      - anchors epochs.
+
+      It pays for refreshes and anchors from its own fee output.
+    - `Cosigner` reviews a payout against its own view and chain before signing it, and keeps a sealed log of what it signed. For each withdrawal it checks:
       - the challenge period;
       - the memo's address and amount;
       - that the payment was in the ramp's credit;
       - for a double spend;
-      - that the outputs pay the recipient its share, with change back to the pool.
+      - that it's in the payout once, and not in another payout this co-signer signed that this one doesn't conflict with;
+      - that its output pays the recipient its share.
 
-      It also reviews a sweep through the recovery leaf: every input is the pool's, and every output pays where the town agreed the pool goes, such as a new ramp's pool.
+      For the payout as a whole it checks that every input is the pool's, that the change goes back to it, that the miners get exactly the withdrawals' shares, and that the fee rate is within its own cap. It signs a refresh only if the refresh puts back in the pool what it takes out. It signs a sweep through the recovery leaf only if every input is the pool's and every output pays where the town agreed the pool goes, such as a new ramp's pool.
     - `Sweep` is the co-signers moving the pool without the ramp: the pool's outputs past the timelock in, each with the timelock as its sequence, and one output out, less the miners' fee.
-  - **Tests**: [`ramp/tests/ramp.rs`](../ramp/tests/ramp.rs) runs sats in, credit around, and sats out end to end, then the audit, the anchor and each refusal, and last the co-signers sweeping the pool to a new ramp's pool after the timelock, but not before it, not with one co-signer and not with a short sequence; [`ramp/tests/pool.rs`](../ramp/tests/pool.rs) covers the spending rules, including the recovery leaf's and BIP 68's, at the block either side of the timelock. Each check has a mutation that the tests catch.
+  - **Running on its own** ([`ramp/src/auto.rs`](../ramp/src/auto.rs)): `Ramp::tick` is a round. It credits deposits, follows what was sent, then refreshes the pool if that's due, or else pays out every ready withdrawal, setting aside any a co-signer holds. Its `Event`s say what it did, and what it couldn't do alone. A co-signer is a `Signer`; `AutoCosigner` runs one over its own pave wallet, synced from the ramp's records by the usual bundle.
+  - **Tests**:
+    - [`ramp/tests/ramp.rs`](../ramp/tests/ramp.rs) runs sats in, credit around, and sats out end to end, then the audit, the anchor and each refusal. Along the way: a restart, a forged credit receipt, a second payout of one withdrawal, a refresh and its tampering, and three signatures where the leaf takes two. Last, the co-signers sweep the pool to a new ramp's pool after the timelock, but not before it, not with one co-signer and not with a short sequence.
+    - A night of visitors runs with no one at a keyboard. Three visitors deposit, are credited, buy dinner and cash out in one payout, and one who double-spent is held. The ramp and a co-signer restart, the fee address is funded only once the ramp asks, and a dropped payout is sent again. No pool output reaches the recovery timelock.
+    - A third test raises the fee rate until a withdrawal would be left under dust, and lowers it again; the withdrawal is paid exactly what it was quoted.
+
+    All of these run in memory, and the first two on bitcoind too.     - [`ramp/tests/pool.rs`](../ramp/tests/pool.rs) covers the spending rules, including the recovery leaf's and BIP 68's at the block either side of the timelock, and coin selection.
+
+    Each check has a mutation that the tests catch.
 
 Not yet built:
 - **Signet, testnet or mainnet.** The bitcoind client drives regtest only. Reading a chain it doesn't mine needs only `L1`, but the addresses are regtest's throughout.
-- **Reorgs.**
-- **Refreshing old pool outputs.** Any output left in the pool past the timelock can be moved by `k` co-signers without the ramp, while the ramp is still there. A ramp that wants the co-signed leaf to stay the only way out has to move each output back to the pool before then, which needs the co-signers too.
-- **Fee estimation.** The miners' share is a fixed 500 sats.
+- **Reorgs.** Payouts spend only final outputs, but nothing handles a reorg deeper than `min_conf`.
+- **Bumping a payout's fee.** A payout stuck under a rising fee rate is sent again as it is; replacing it needs the co-signers to sign again.
+- **Co-signers over the network.** `Signer` is the seam, and `AutoCosigner` runs in the ramp's process, as do the tests. A co-signer elsewhere would answer the same calls.
+- **Releasing a hold.** A held withdrawal waits for a ruling, which isn't wired to the ramp.
+- **Leftovers under dust.** Credit worth less than a payout's fees, at today's rate, can't leave as sats. A visitor can spend it in town or give it away.
+- **Unclaimed deposits.** A deposit whose claim never reaches the ramp stays in the pool, beyond what's outstanding. There's no refund.
+- **Faster deposits.** Three confirmations take about half an hour. Lightning is an open question below.
+- **A ramp daemon.** The rounds run from tests; nothing runs them against a node on a timer yet.
 - **The co-signers' keys from the town's election.** Today they are given to `Ramp::open`.
 - **Posting the keys and the pool's address on the board.** The anchor commits to the tick head and the ledger, but not yet to the boards' roots.
 - **An Ethereum or bank `L1`.**

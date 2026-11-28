@@ -616,18 +616,22 @@ impl Ramp {
         Ok(txid)
     }
 
-    /// Settle the credit a sent payout paid, once: the town's fee to the
-    /// treasury, the rest retired. A coin already gone from the wallet was
-    /// settled before the ramp last saved.
-    fn settle(&mut self, node: &mut Node, txid: &Txid) -> Result<(), String> {
-        let Some(k) = self.sent.iter().position(|s| s.tx.compute_txid() == *txid) else { return Ok(()) };
-        for i in self.sent[k].withdrawals.clone() {
-            let state = self.withdrawals[i].paid.as_ref().ok_or("a payout of an unpaid withdrawal")?.0.output(0);
-            if node.view.coin(&state).is_some() {
-                node.settle_withdrawal(&self.info, &state)?;
+    /// Settle the credit every sent payout paid, but those in `except`,
+    /// once: the town's fee to the treasury, the rest retired. A coin
+    /// already gone from the wallet was settled before the ramp last saved.
+    fn settle(&mut self, node: &mut Node, except: &[Txid]) -> Result<(), String> {
+        for k in 0..self.sent.len() {
+            if self.sent[k].settled || except.contains(&self.sent[k].tx.compute_txid()) {
+                continue;
             }
+            for i in self.sent[k].withdrawals.clone() {
+                let state = self.withdrawals[i].paid.as_ref().ok_or("a payout of an unpaid withdrawal")?.0.output(0);
+                if node.view.coin(&state).is_some() {
+                    node.settle_withdrawal(&self.info, &state)?;
+                }
+            }
+            self.sent[k].settled = true;
         }
-        self.sent[k].settled = true;
         self.save()
     }
 
@@ -643,7 +647,7 @@ impl Ramp {
     ) -> Result<Txid, String> {
         self.witness(&mut r.tx, &r.prevouts, cosigned);
         let txid = self.send(chain, r.tx, r.items.iter().map(|it| it.withdrawal).collect())?;
-        self.settle(node, &txid)?;
+        self.settle(node, &[])?;
         Ok(txid)
     }
 
@@ -661,10 +665,9 @@ impl Ramp {
                     Err(e) => refused.push((txid, e)),
                 },
             }
-            if !s.settled && !refused.iter().any(|(t, _)| *t == txid) {
-                self.settle(node, &txid)?;
-            }
         }
+        // Not those the chain refuses: their sats haven't left.
+        self.settle(node, &refused.iter().map(|(t, _)| *t).collect::<Vec<_>>())?;
         self.sent.retain(|s| !confirmed.contains(&s.tx.compute_txid()));
         self.save()?;
         Ok(Followed { confirmed, again, lost: refused })

@@ -256,6 +256,14 @@ fn the_chain_refuses() {
         tx
     };
     assert_eq!(s.chain.broadcast(tx).unwrap_err(), "outputs exceed inputs");
+    // Ten sats to the miners: under a sat a vbyte, regtest's least relay fee.
+    let mut cheap = s.tx.clone();
+    cheap.output[0].value = Amount::from_sat(100_000 - 10);
+    for i in 0..cheap.input.len() {
+        let m = s.pool.sighash(&cheap, &s.prevouts, i);
+        cheap.input[i].witness = s.pool.witness(&sign(&s.ramp, &m), &[Some(sign(c0, &m)), Some(sign(c1, &m))]);
+    }
+    assert_eq!(s.chain.broadcast(cheap).unwrap_err(), "min relay fee not met");
 
     // An unconfirmed output can't be spent yet; a key-path one needs its key.
     let k = keys(1).remove(0);

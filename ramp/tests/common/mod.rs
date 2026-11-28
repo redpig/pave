@@ -768,6 +768,8 @@ pub fn visitors<C: Faucet>(name: &str, chain: &mut C) {
     let (txid, withdrawals) = paid.expect("paid out once the challenge period passed");
     assert_eq!(withdrawals, vec![0, 1], "both in one payout");
     assert_eq!(chain.height().unwrap(), ramp.withdrawals[0].paid.as_ref().unwrap().1 + ramp.terms.challenge, "as soon as it passed");
+    // In the mempool: nothing to do but wait.
+    assert_eq!(round(&mut ramp, &mut rampn, chain, &mut auto, false), vec![]);
     // A node that drops its mempool: the ramp sends the payout again.
     if chain.drop_mempool().unwrap() {
         assert_eq!(round(&mut ramp, &mut rampn, chain, &mut auto, false), vec![Event::SentAgain(txid)]);
@@ -829,11 +831,13 @@ pub fn fees(chain: &mut pave_ramp::chain::SimChain) {
     let inv = ramp.request_withdrawal(&mut rampn, &*chain, &a.to_string(), least).unwrap();
     let rec = pay_record(&mut vic, &mut rampn, &inv);
     ramp.take_payment(&mut rampn, &rec, chain.height().unwrap()).unwrap();
-    // Fees rise: at 10 sats a vbyte it would get under dust, so it waits.
-    chain.fee_rate = Some(10);
+    // Fees rise: at 3 sats a vbyte it would get something, but under dust,
+    // so the ramp holds it back rather than offer it.
+    chain.fee_rate = Some(3);
+    assert!((1..330).contains(&ramp.quote(&*chain, &a.to_string(), least).unwrap()));
     for _ in 0..ramp.terms.challenge + 2 {
         let ev = round(&mut ramp, &mut rampn, chain, &mut auto, true);
-        assert!(!ev.iter().any(|e| matches!(e, Event::PaidOut { .. })), "{ev:?}");
+        assert!(ev.is_empty(), "waits, not refused: {ev:?}");
     }
     assert!(ramp.withdrawals[0].done.is_none() && ramp.withdrawals[0].held.is_none());
     // They fall back: paid out, exactly what was quoted.
