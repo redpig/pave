@@ -251,3 +251,34 @@ fn the_bundle_travels_by_gossip() {
     assert!(!carol.know.bundles.contains_key(&TrustBundle::default().hash()));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn services_and_access_keys_rotate() {
+    // The bundle says where the town's services are, and a class's access
+    // issuer is replaced: members on the old group keep requesting tickets
+    // for a grace period, new ones join on the new, and after the grace the
+    // old group is refused.
+    let dir = std::env::temp_dir().join(format!("pave-trust-access-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut town = Node::init_town(&dir.join("town"), "test").unwrap();
+    let mut alice = join(&mut town, "alice", &dir);
+    town.set_service("swap", "https://swap.example").unwrap();
+    assert!(town.rotate_access("nonesuch", 2).is_err());
+    let old = town.town.classes["hardware"].group_public_key.clone();
+    town.rotate_access("hardware", 2).unwrap();
+    assert_ne!(town.town.classes["hardware"].group_public_key, old);
+    town.roll_epoch(BTreeSet::new(), BTreeSet::new()).unwrap();
+    meet(&mut alice, &mut town);
+    assert_eq!(alice.service("swap").as_deref(), Some("https://swap.example"));
+    // Alice, on the old group, still refills in the grace period.
+    refill(&mut town, &mut alice);
+    // Dee joins on the new group.
+    let mut dee = join(&mut town, "dee", &dir);
+    assert_eq!(dee.town.classes["hardware"].group_public_key, town.town.classes["hardware"].group_public_key);
+    // After the grace, the old group is refused: Alice enrolls again.
+    town.roll_epoch(BTreeSet::new(), BTreeSet::new()).unwrap();
+    let terms = town.refill_terms().unwrap();
+    assert!(town.answer_refill(&alice.refill_request(&terms, 2).unwrap()).is_err(), "past the grace");
+    refill(&mut town, &mut dee);
+    let _ = std::fs::remove_dir_all(&dir);
+}

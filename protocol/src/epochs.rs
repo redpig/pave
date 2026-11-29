@@ -82,6 +82,22 @@ pub struct TrustBundle {
     /// expiry: what its tickets carry, published so anyone can see it.
     #[serde(default)]
     pub classes: Vec<ClassPolicy>,
+    /// Classes' access-credential groups replaced but still accepted until
+    /// the epoch given, so members have time to enroll again.
+    #[serde(default)]
+    pub old_access: Vec<AccessKey>,
+    /// Where the town's services are, by name.
+    #[serde(default)]
+    pub services: Vec<(String, String)>,
+}
+
+/// A class's access-credential group key, accepted until an epoch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccessKey {
+    pub class: String,
+    #[serde(with = "serde_bytes")]
+    pub group_public_key: Vec<u8>,
+    pub until: u32,
 }
 
 /// A class's ticket policy, as Briolette's per-group policies are.

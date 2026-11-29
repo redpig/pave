@@ -470,7 +470,7 @@ impl Node {
             dispatches: BTreeMap::new(),
             held: vec![],
             holds: vec![],
-            trust: TrustBundle { mints: vec![MintKey { schema: cash_schema().id(), holder: mc.clone(), until: None }], clerks: vec![ClerkKey { clerk: cc.clone(), sequence: seq.output(0), until: None }], classes: vec![] },
+            trust: TrustBundle { mints: vec![MintKey { schema: cash_schema().id(), holder: mc.clone(), until: None }], clerks: vec![ClerkKey { clerk: cc.clone(), sequence: seq.output(0), until: None }], classes: vec![], old_access: vec![], services: vec![] },
             attest: Default::default(),
             root,
             root_cred: rc,
@@ -988,6 +988,46 @@ impl Node {
         }
     }
 
+    /// The access-credential groups whose requests this town takes, by
+    /// class: each class's current group, and any replaced one still in its
+    /// grace period.
+    pub fn access_groups(&self) -> Vec<(String, Vec<u8>)> {
+        let now = head(&self.view, &self.town.sequence).map_or(0, |h| h.number);
+        let mut g: Vec<(String, Vec<u8>)> = self.town.classes.iter().map(|(n, c)| (n.clone(), c.group_public_key.clone())).collect();
+        let old = self.operator.as_ref().map(|op| op.trust.old_access.clone()).or_else(|| self.know.trust().map(|b| b.old_access.clone())).unwrap_or_default();
+        g.extend(old.into_iter().filter(|k| now < k.until).map(|k| (k.class, k.group_public_key)));
+        g
+    }
+
+    /// Operator: replace a class's access-credential issuer, as Briolette
+    /// rotates network-credential groups. New enrollments get the new
+    /// group; requests under the old one are taken for `grace` more epochs.
+    pub fn rotate_access(&mut self, class: &str, grace: u32) -> Result<(), String> {
+        let now = head(&self.view, &self.town.sequence).map_or(0, |h| h.number);
+        let old = self.town.classes.get(class).ok_or_else(|| format!("unknown class {class}"))?.group_public_key.clone();
+        let op = self.operator.as_mut().ok_or("only the town operator rotates access keys")?;
+        let issuer = Issuer::new();
+        let gpk = issuer.group_public_key.clone();
+        op.access.insert(class.into(), issuer);
+        op.trust.old_access.push(AccessKey { class: class.into(), group_public_key: old, until: now + grace });
+        self.town.classes.get_mut(class).unwrap().group_public_key = gpk;
+        self.save()
+    }
+
+    /// Operator: say where a service is, in the next epoch's trust bundle.
+    pub fn set_service(&mut self, name: &str, address: &str) -> Result<(), String> {
+        let op = self.operator.as_mut().ok_or("only the town operator names its services")?;
+        op.trust.services.retain(|(n, _)| n != name);
+        op.trust.services.push((name.into(), address.into()));
+        op.trust.services.sort();
+        self.save()
+    }
+
+    /// Where the town says a service is, from its newest trust bundle.
+    pub fn service(&self, name: &str) -> Option<String> {
+        self.know.trust()?.services.iter().find(|(n, _)| n == name).map(|(_, a)| a.clone())
+    }
+
     /// Whether a ticket from `clerk` dated `epoch` is one of this town's.
     pub fn trusts_clerk(&self, clerk: &Credential, epoch: u32) -> bool {
         self.clerk_keys().iter().any(|c| c.clerk == *clerk && c.until.is_none_or(|u| epoch < u))
@@ -1110,8 +1150,8 @@ impl Node {
         if b.creds.is_empty() || b.creds.len() > MAX_BATCH || b.standing.len() != b.creds.len() {
             return Err(format!("ask for 1 to {MAX_BATCH} tickets, each with standing"));
         }
-        let groups = self.town.classes.iter().map(|(n, c)| (n, &c.group_public_key));
-        let v = self.refill_spec().verify(req, groups, &[], &[])?;
+        let groups = self.access_groups();
+        let v = self.refill_spec().verify(req, groups.iter().map(|(n, g)| (n, g)), &[], &[])?;
         let (class, nym) = (v.group, v.nym);
         let s = self.view.scheme().clone();
         for (c, st) in b.creds.iter().zip(&b.standing) {

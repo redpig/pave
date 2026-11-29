@@ -578,9 +578,9 @@ impl Node {
         if b.creds.is_empty() || b.creds.len() > MAX_TOKENS || b.standing.len() != b.creds.len() {
             return Err(format!("ask for 1 to {MAX_TOKENS} tokens, each with standing"));
         }
-        let groups = self.town.classes.iter().map(|(n, c)| (n, &c.group_public_key));
+        let groups = self.access_groups();
         let expect: Vec<crate::request::Expect> = b.purpose.iter().map(|p| crate::request::Expect::Basename(count_basename(p))).collect();
-        let v = self.token_spec().verify(req, groups, &terms.ruled, &expect)?;
+        let v = self.token_spec().verify(req, groups.iter().map(|(n, g)| (n, g)), &terms.ruled, &expect)?;
         let (class, nym) = (v.group, v.nym);
         let s = self.view.scheme().clone();
         for (c, st) in b.creds.iter().zip(&b.standing) {

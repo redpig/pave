@@ -66,8 +66,8 @@ impl Node {
 
     /// The class and pseudonym a merchant request shows.
     fn merchant_nym(&self, req: &MerchantRequest) -> Result<(String, Vec<u8>), String> {
-        let groups = self.town.classes.iter().map(|(n, c)| (n, &c.group_public_key));
-        let v = self.merchant_spec().verify(req, groups, &[], &[])?;
+        let groups = self.access_groups();
+        let v = self.merchant_spec().verify(req, groups.iter().map(|(n, g)| (n, g)), &[], &[])?;
         Ok((v.group, v.nym))
     }
 

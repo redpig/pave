@@ -103,10 +103,8 @@ impl Node {
     ) -> Result<Admitted, String> {
         let msg = signed(service, c);
         let bsn = basename(service, c.epoch);
-        let admitted = self.town.classes.iter().find_map(|(name, class)| {
-            let a = BrioletteV1 {
-                group_public_key: class.group_public_key.clone(),
-            };
+        let admitted = self.access_groups().into_iter().find_map(|(name, group_public_key)| {
+            let a = BrioletteV1 { group_public_key };
             (a.verify(&p.access, &msg, Some(&bsn), &p.sig))
                 .then(|| a.nym(&p.sig))
                 .flatten()
