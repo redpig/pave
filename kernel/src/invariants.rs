@@ -25,8 +25,8 @@ pub fn conservation<S: Scheme>(v: &View<S>) -> Result<(), String> {
         let t = v.totals(&s);
         let val = value.get(&s).copied().unwrap_or(0);
         let bud = budget.get(&s).copied().unwrap_or(0);
-        if val + t.retired_value != t.minted {
-            return Err(format!("schema {s:?}: outstanding {val} + retired {} != minted {}", t.retired_value, t.minted));
+        if val + t.retired_value != t.minted + t.trusted {
+            return Err(format!("schema {s:?}: outstanding {val} + retired {} != minted {} + trusted {}", t.retired_value, t.minted, t.trusted));
         }
         if bud + t.minted + t.retired_budget != t.issued {
             return Err(format!("schema {s:?}: budget {bud} + minted {} + retired {} != issued {}", t.minted, t.retired_budget, t.issued));
@@ -43,7 +43,11 @@ pub fn consent<S: Scheme + Clone>(v: &View<S>) -> Result<(), String> {
     let mut fresh = View::new(v.scheme().clone(), v.genesis().clone());
     fresh.trusted_mints = v.trusted_mints.clone();
     for rec in v.records() {
-        match fresh.apply(rec) {
+        let replayed = match v.taken.get(&rec.id()) {
+            Some((coin, schema)) => fresh.trust_state(coin.clone(), schema.clone(), rec),
+            None => fresh.apply(rec),
+        };
+        match replayed {
             Ok(Applied::Accepted) => {}
             other => return Err(format!("record {:?} replays as {other:?}", rec.id())),
         }

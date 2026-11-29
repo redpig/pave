@@ -234,6 +234,8 @@ pub fn absorb<S: Scheme>(view: &mut View<S>, know: &mut Knowledge, proofs: Vec<P
             Proof::Bundle(b) => bundles.push(*b),
         }
     }
+    // Epochs this view can't chain to, on their clerks' signatures.
+    crate::epochs::take_epochs(view, know.trust(), None, &records, &data);
     for d in data {
         know.add_epoch_data(view, d);
     }

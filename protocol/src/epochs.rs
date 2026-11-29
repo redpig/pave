@@ -187,6 +187,50 @@ pub fn roll<S: Scheme>(
     sign(scheme, key, holder, Op::Transfer { state: current.state, to: next.clone(), receipt: data.hash() })
 }
 
+/// Take the epoch `data` from the roll that commits to it, without the
+/// sequence behind it, as Briolette's wallet takes the epoch its state key
+/// signed. The roll must be signed by `clerk`, the clerk this wallet trusts
+/// for the sequence; the epoch's sequence and number come from the data it
+/// commits to. Later rolls follow from it the usual way.
+pub fn take_epoch<S: Scheme>(view: &mut View<S>, roll: &Record, data: &EpochData, clerk: &Credential, schema: Schema) -> Result<(), String> {
+    let Op::Transfer { to, receipt, .. } = &roll.op else { return Err("not a roll".into()) };
+    if *receipt != data.hash() {
+        return Err("the roll doesn't commit to that epoch data".into());
+    }
+    if roll.signer != *clerk {
+        return Err("not rolled by the sequence's clerk".into());
+    }
+    let coin = Coin { state: roll.output(0), origin: data.sequence, kind: pave_kernel::Kind::Value, schema: schema.id(), amount: 1, holder: to.clone(), hops: data.number, history: vec![to.clone()] };
+    view.trust_state(coin, schema, roll).map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// Take, from `records`, each roll of a sequence this wallet can't chain
+/// to but whose clerk it trusts for that sequence, committing to one of
+/// `data`: an epoch update verified by its signer, as Briolette's wallets
+/// verify the state key's, whoever passes it on. The clerks are the newest
+/// trust bundle's (a replaced one counts for the epochs up to its
+/// replacement) and `own`, the clerk and sequence of the wallet's own town
+/// record. Only epochs later than this view's head. Returns how many it took.
+pub fn take_epochs<S: Scheme>(view: &mut View<S>, bundle: Option<&TrustBundle>, own: Option<(&Credential, &Hash)>, records: &[Record], data: &[EpochData]) -> usize {
+    let trusted = |c: &Credential, seq: &Hash, number: u32| {
+        own.is_some_and(|(o, s)| o == c && s == seq) || bundle.is_some_and(|b| b.clerks.iter().any(|k| k.clerk == *c && k.sequence == *seq && k.until.is_none_or(|u| number <= u)))
+    };
+    let mut n = 0;
+    for r in records {
+        let Op::Transfer { receipt, .. } = &r.op else { continue };
+        let Some(d) = data.iter().find(|d| d.hash() == *receipt) else { continue };
+        if view.creator(&r.output(0)).is_some() || head(view, &d.sequence).is_some_and(|h| h.number >= d.number) {
+            continue;
+        }
+        if !trusted(&r.signer, &d.sequence, d.number) {
+            continue;
+        }
+        let Some(schema) = head(view, &d.sequence).and_then(|h| view.coin(&h.state)).and_then(|c| view.schema(&c.schema)).cloned() else { continue };
+        n += take_epoch(view, r, d, &r.signer.clone(), schema).is_ok() as usize;
+    }
+    n
+}
+
 /// The latest epoch of a sequence a view knows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Head {
@@ -198,9 +242,11 @@ pub struct Head {
     pub data: Option<Hash>,
 }
 
-/// The head of `sequence` in `view`, from signed records only.
+/// The head of `sequence` in `view`, from signed records only: its deepest
+/// epoch (a wallet that took a later one on its clerk's signature may still
+/// hold an earlier one it never saw rolled on).
 pub fn head<S: Scheme>(view: &View<S>, sequence: &Hash) -> Option<Head> {
-    let coin = view.unspent().find(|c| &c.origin == sequence)?;
+    let coin = view.unspent().filter(|c| &c.origin == sequence).max_by_key(|c| c.hops)?;
     let data = match &view.creator(&coin.state)?.op {
         Op::Transfer { receipt, .. } => Some(*receipt),
         _ => None,

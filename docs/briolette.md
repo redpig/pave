@@ -57,7 +57,7 @@ Everything else pave takes from Briolette is design, not code, mapped below.
 
 | Area | Briolette | Pave | Status |
 |---|---|---|---|
-| **Root of trust** | The state signing key, installed out of band | The town's genesis and its `Town` record, handed over at enrollment; the epoch sequence's holder signs each epoch and its bundle | Same role. The clerk holding the sequence rotates through the bundle |
+| **Root of trust** | The state signing key, installed out of band | The town's genesis and its `Town` record, handed over at enrollment; the epoch sequence's holder signs each epoch and its bundle; a wallet takes the current epoch on that signature, with no chain behind it | Same role. The clerk holding the sequence rotates through the bundle |
 | **Trust bundle** | `ExtendedEpochData`, committed by hash in each signed epoch: group, epoch, ticket and mint keys, class policies, epoch length, services | `TrustBundle`, committed by hash in each epoch's data and carried by sync and gossip proofs: mint keys by schema, clerks with the epoch each was replaced, class ticket lifetimes, transfer groups, replaced access groups in their grace, service addresses | Built. A ramp's anchor commits to its hash |
 | **Mint trust** | By key, in the bundle; revocable by dropping the key; a token's base needs nothing older | By key, in the bundle, for the gated schemas (cash, ramp credit), with their definitions; a wallet takes the mint on the key, without the budget chain, so provenance starts at the mint; a dropped key's later mints are refused. Mints issue only to floats (`board/src/float.rs`) | Same |
 | **Treasury and pools** | Mint to a treasury on a long ticket; swappers and recovery hold pools | Floats: a mint issues only to its issuer's float, and everyone is paid from one | Same model, arrived at separately |
@@ -68,7 +68,7 @@ Everything else pave takes from Briolette is design, not code, mapped below.
 | **Transfers** | Basename = previous signature | Basename = the state spent (kernel) | Same idea |
 | **Splits and proof of means** | Split tag, change on the payer's ticket; zero-value splits prove possession | Kernel `Split`; change kept by its holder isn't a hop; zero-value splits prove possession | Same |
 | **The payment protocol** | Initiate (epochs), Gossip, Transact (propose), Transfer, with mint keys per item | Invoice, offer, lacks, propose with standing, judge, pay, ack | Same shape; pave adds standing to the proposal |
-| **Gossip** | The epoch update, exchanged on every handshake | Two tiers: hints and proofs (`protocol/src/gossip.rs`); the trust bundle is a proof | Pave's is richer |
+| **Gossip** | The epoch update, exchanged on every handshake | Two tiers: hints and proofs (`protocol/src/gossip.rs`); the trust bundle is a proof; a wallet behind takes the newest epoch on its clerk's signature | Pave's is richer |
 | **Revocation** | Group bitfield; a window for history; pseudonyms challenged at the clerk and registrar | Revoked groups with their epoch and a window; standing proofs against the cheat list at refills and payments | Same aims. Pave proves non-revocation rather than being challenged, and keeps no map from pseudonym to device (principle 13) |
 | **Detection** | Tokenmap and validator, operator-run | A tokenmap is optional; any view makes evidence; a validator is a gap (V1) | Differs: pave detects at every meeting, not centrally |
 | **Eviction bound** | Detection + epoch + diameter + ticket lifetime, tested | Detection, then the earlier of the evidence reaching every counterparty, or reaching the clerk plus the cheat's ticket life ([protocol.md](../spec/protocol.md), "The eviction bound") | Stated. Pave's standing stops a cheat at once wherever the evidence is, with no epoch needed |
@@ -95,9 +95,10 @@ Taken:
 5. **Recovery** of town cash, from the float.
 6. **Retiring a rotated registrar's group.** Its credentials are ticketed only until a last epoch in the bundle, by which members rejoin the new group once each, and the town's own key moves at rotation (`board/src/rejoin.rs`).
 7. **Mints trusted by key alone.** A coin's provenance starts at its mint, as a token's base does; the bundle carries the gated schemas' definitions with their keys.
+8. **Epochs taken on the clerk's signature.** A new member starts from the epoch its enrollment hands over, and a wallet behind takes a later one from any peer: at epoch 30 a new member checks one roll, not thirty.
 
 Next:
-1. **Dropping a replaced group outright.** Coins no longer need the old group's signatures, but the epoch sequence and the board scopes, signed at genesis, still reach back to it; a newcomer could start from the epoch and scopes its enrollment hands over, as Briolette's wallet starts from its installed state key.
+1. **Dropping a replaced group outright.** Coins and epochs no longer need the old group's signatures; the board scopes, made by the root at genesis, still do, and so would anything else the root signs.
 2. **More than one trust bundle on a wallet:** mint keys a wallet adds itself, such as another issuer's, as Briolette lets a wallet trust a mint the operator doesn't.
 3. Recovery for ramp credit, whose expired backing goes to the reserve today.
 

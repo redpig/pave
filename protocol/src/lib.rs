@@ -11,6 +11,6 @@ pub mod gossip;
 pub mod tickets;
 
 pub use accept::{check, cheat_list, Knowledge, Policy, Refusal, Standing};
-pub use epochs::{epoch_schema, head, roll, EpochData, Head, AccessKey, ClassPolicy, ClerkKey, GroupKey, MintKey, TrustBundle};
+pub use epochs::{epoch_schema, head, roll, take_epoch, EpochData, Head, AccessKey, ClassPolicy, ClerkKey, GroupKey, MintKey, TrustBundle};
 pub use gossip::{Hint, Proof, Want};
 pub use tickets::{SignedTicket, Tag, Ticket};

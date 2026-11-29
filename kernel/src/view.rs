@@ -75,6 +75,9 @@ pub struct Totals {
     pub minted: u64,
     pub retired_value: u64,
     pub retired_budget: u64,
+    /// Value this view holds of states taken on trust (`trust_state`),
+    /// whose history it hasn't seen.
+    pub trusted: u64,
 }
 
 #[derive(Clone)]
@@ -103,6 +106,12 @@ pub struct View<S: Scheme> {
     /// Budget states spent by mints taken on trust, while this view hasn't
     /// seen the budget itself. What they minted counts as issued on trust.
     on_trust: BTreeSet<Hash>,
+    /// States spent by a record whose output was taken on trust, while this
+    /// view hasn't seen them: the schema and value they handed on.
+    before_trust: BTreeMap<Hash, (Hash, u64)>,
+    /// States taken on trust, by the record that made them, so a replay
+    /// takes them the same way.
+    pub(crate) taken: BTreeMap<Hash, (Coin, Schema)>,
 }
 
 impl<S: Scheme> View<S> {
@@ -129,6 +138,8 @@ impl<S: Scheme> View<S> {
             messages: Vec::new(),
             trusted_mints: BTreeMap::new(),
             on_trust: BTreeSet::new(),
+            before_trust: BTreeMap::new(),
+            taken: BTreeMap::new(),
             evidence: BTreeMap::new(),
             created: BTreeMap::new(),
             known: BTreeSet::new(),
@@ -210,16 +221,11 @@ impl<S: Scheme> View<S> {
         }
     }
 
-    /// Apply one signed record.
-    pub fn apply(&mut self, rec: &Record) -> Result<Applied, Reject> {
-        let id = rec.id();
-        if self.known.contains(&id) {
-            return Ok(Applied::Duplicate);
-        }
+    /// Check a record's signatures: one plain signature, or one per state
+    /// it consumes under that state as basename. Returns those pseudonyms.
+    fn signatures(&self, rec: &Record) -> Result<Vec<Vec<u8>>, Reject> {
         let consumes = rec.op.consumes();
         let msg = rec.op.signing_bytes();
-
-        // Signatures first: nothing unsigned can count as evidence or input.
         let mut nyms = Vec::with_capacity(consumes.len());
         if consumes.is_empty() {
             if rec.sigs.len() != 1 {
@@ -228,21 +234,70 @@ impl<S: Scheme> View<S> {
             if !self.scheme.verify(&rec.signer, &msg, None, &rec.sigs[0]) {
                 return Err(Reject::BadSignature);
             }
-        } else {
-            if rec.sigs.len() != consumes.len() {
-                return Err(Reject::SignatureCount);
-            }
-            let distinct: BTreeSet<_> = consumes.iter().collect();
-            if distinct.len() != consumes.len() {
-                return Err(Reject::Malformed);
-            }
-            for (state, sig) in consumes.iter().zip(&rec.sigs) {
-                if !self.scheme.verify(&rec.signer, &msg, Some(state.as_bytes()), sig) {
-                    return Err(Reject::BadSignature);
-                }
-                nyms.push(self.scheme.nym(sig).ok_or(Reject::BadSignature)?);
-            }
+            return Ok(nyms);
         }
+        if rec.sigs.len() != consumes.len() {
+            return Err(Reject::SignatureCount);
+        }
+        let distinct: BTreeSet<_> = consumes.iter().collect();
+        if distinct.len() != consumes.len() {
+            return Err(Reject::Malformed);
+        }
+        for (state, sig) in consumes.iter().zip(&rec.sigs) {
+            if !self.scheme.verify(&rec.signer, &msg, Some(state.as_bytes()), sig) {
+                return Err(Reject::BadSignature);
+            }
+            nyms.push(self.scheme.nym(sig).ok_or(Reject::BadSignature)?);
+        }
+        Ok(nyms)
+    }
+
+    /// Take `coin`, of `schema`, as the state the transfer `creator` made,
+    /// without the state it spent: on the caller's word for what the record
+    /// doesn't show (where the coin came from, how deep it is), as
+    /// Briolette's wallet takes the epoch its state key signed with no chain
+    /// behind it. The record's signature is checked, and the state it spent
+    /// is marked spent by it, so another record spending that state is
+    /// evidence. If that state turns up later, it's history and nothing
+    /// changes. If it's already known, the record is applied the usual way.
+    pub fn trust_state(&mut self, coin: Coin, schema: Schema, creator: &Record) -> Result<Applied, Reject> {
+        if self.known.contains(&creator.id()) {
+            return Ok(Applied::Duplicate);
+        }
+        let Op::Transfer { state: prev, to, .. } = &creator.op else { return Err(Reject::WrongKind) };
+        if coin.state != creator.output(0) || coin.holder != *to || coin.schema != schema.id() {
+            return Err(Reject::Malformed);
+        }
+        if self.unspent.contains_key(prev) || self.spent.contains_key(prev) {
+            return self.apply(creator);
+        }
+        // A state this view already has spent is history: it comes the usual
+        // way, behind what spent it, never back as unspent.
+        if self.spent.contains_key(&coin.state) {
+            return Err(Reject::UnknownState(*prev));
+        }
+        let nym = self.signatures(creator)?.remove(0);
+        self.spent.insert(*prev, Spent { record: creator.clone(), nym });
+        self.before_trust.insert(*prev, (coin.schema, coin.amount));
+        self.taken.insert(creator.id(), (coin.clone(), schema.clone()));
+        self.schemas.entry(coin.schema).or_insert(schema);
+        self.totals.entry(coin.schema).or_default().trusted += coin.amount;
+        self.known.insert(creator.id());
+        self.created.insert(coin.state, self.records.len());
+        self.unspent.insert(coin.state, coin);
+        self.records.push(creator.clone());
+        Ok(Applied::Accepted)
+    }
+
+    /// Apply one signed record.
+    pub fn apply(&mut self, rec: &Record) -> Result<Applied, Reject> {
+        let id = rec.id();
+        if self.known.contains(&id) {
+            return Ok(Applied::Duplicate);
+        }
+        let consumes = rec.op.consumes();
+        // Signatures first: nothing unsigned can count as evidence or input.
+        let mut nyms = self.signatures(rec)?;
 
         // A reused state: first seen wins, the second becomes evidence.
         for (i, state) in consumes.iter().enumerate() {
@@ -348,6 +403,12 @@ impl<S: Scheme> View<S> {
                 self.unspent.insert(c.state, c);
                 continue;
             };
+            // History behind a state taken on trust: its value is accounted
+            // for now, not on trust.
+            if let Some((schema, amount)) = self.before_trust.remove(&c.state) {
+                self.totals.entry(schema).or_default().trusted -= amount;
+                continue;
+            }
             if !self.on_trust.remove(&c.state) {
                 continue;
             }

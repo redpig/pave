@@ -351,3 +351,59 @@ fn a_mint_is_taken_on_its_key() {
     assert_eq!(late.apply(&m3), Ok(Applied::Accepted));
     check_all(&late).unwrap();
 }
+
+#[test]
+fn a_state_is_taken_with_the_record_that_made_it() {
+    // As a wallet takes the epoch its clerk signed: the transfer that made
+    // a state, without the state it spent.
+    let mut full = world();
+    let (minter, a, b, c) = (person(), person(), person(), person());
+    let s = cash(true);
+    let v = mint_to(&mut full, s.clone(), 100, 10, &minter, &a.cred);
+    let t1 = op(&a, Op::Transfer { state: v, to: b.cred.clone(), receipt: Hash([0; 32]) });
+    let t2 = op(&b, Op::Transfer { state: t1.output(0), to: c.cred.clone(), receipt: Hash([0; 32]) });
+    for r in [&t1, &t2] {
+        assert_eq!(full.view.apply(r), Ok(Applied::Accepted));
+    }
+    let coin = full.view.coin(&t2.output(0)).unwrap().clone();
+
+    let mut w = View::new(DevScheme, full.view.genesis().clone());
+    assert_eq!(w.apply(&t2), Err(Reject::UnknownState(t1.output(0))));
+    // The coin must be what the record made, for whom it made it.
+    let mut wrong = coin.clone();
+    wrong.holder = a.cred.clone();
+    assert_eq!(w.trust_state(wrong, s.clone(), &t2), Err(Reject::Malformed));
+    let mut wrong = coin.clone();
+    wrong.state = Hash([9; 32]);
+    assert_eq!(w.trust_state(wrong, s.clone(), &t2), Err(Reject::Malformed));
+    assert_eq!(w.trust_state(coin.clone(), cash(false), &t2), Err(Reject::Malformed), "another schema");
+    let mint = full.view.creator(&v).unwrap().clone();
+    assert_eq!(w.trust_state(coin.clone(), s.clone(), &mint), Err(Reject::WrongKind));
+    // A forged signature isn't taken.
+    let mut forged = t2.clone();
+    forged.sigs = t1.sigs.clone();
+    let mut claimed = coin.clone();
+    claimed.state = forged.output(0);
+    assert_eq!(w.trust_state(claimed, s.clone(), &forged), Err(Reject::BadSignature));
+    assert_eq!(w.trust_state(coin.clone(), s.clone(), &t2), Ok(Applied::Accepted));
+    assert_eq!(w.coin(&t2.output(0)).map(|c| c.amount), Some(10));
+    check_all(&w).unwrap();
+    // What it spent, taken on trust too, isn't brought back: it's history.
+    let spent = Coin { state: t1.output(0), origin: coin.origin, kind: coin.kind.clone(), schema: s.id(), amount: 10, holder: b.cred.clone(), hops: 1, history: vec![b.cred.clone()] };
+    assert_eq!(w.trust_state(spent, s.clone(), &t1), Err(Reject::UnknownState(v)));
+    assert_eq!(w.coin(&t1.output(0)), None);
+    check_all(&w).unwrap();
+    // Another transfer of the state it spent is evidence.
+    let fork = op(&b, Op::Transfer { state: t1.output(0), to: a.cred.clone(), receipt: Hash([1; 32]) });
+    assert_eq!(w.apply(&fork), Ok(Applied::Conflict(t1.output(0))));
+    // The history behind it arriving later changes nothing it holds.
+    let mut late = View::new(DevScheme, full.view.genesis().clone());
+    assert_eq!(late.trust_state(coin.clone(), s.clone(), &t2), Ok(Applied::Accepted));
+    let history: Vec<Record> = full.view.records().iter().filter(|r| r.id() != t2.id()).cloned().collect();
+    for r in &history {
+        assert_eq!(late.apply(r), Ok(Applied::Accepted));
+    }
+    check_all(&late).unwrap();
+    assert_eq!(late.coin(&t1.output(0)), None, "spent by the transfer taken on trust");
+    assert_eq!(late.totals(&s.id()).trusted, 0, "accounted for by its history now");
+}

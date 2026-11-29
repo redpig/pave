@@ -203,6 +203,11 @@ pub struct Enrollment {
     /// from anonymous refills, so the town can't tie them to this enrollment.
     pub creds: Vec<Credential>,
     pub bundle: Bundle,
+    /// The town's current epoch, by the roll that made it and the data it
+    /// commits to: the new member starts there, not from the sequence's
+    /// first epoch.
+    #[serde(default)]
+    pub epoch: Option<(Record, EpochData)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -640,8 +645,16 @@ impl Node {
         // sequence and the board scope. Never the rest of the town's view.
         let mut keep: std::collections::BTreeMap<Hash, Record> = BTreeMap::new();
         let mut roots: Vec<Hash> = (0..credits.len()).filter_map(|i| self.view.coins_held_by(&creds[i]).next().map(|c| c.state)).collect();
+        // The current epoch, which the new member takes on the clerk's
+        // signature. Just after a clerk rotation the head was rolled by the
+        // old clerk: then the whole sequence, until the next roll.
+        let mut epoch = None;
         if let Some(h) = head(&self.view, &self.town.sequence) {
-            roots.push(h.state);
+            let roll = self.view.creator(&h.state).filter(|r| r.signer == self.town.clerk).cloned();
+            match (roll, h.data.and_then(|d| self.know.epoch_data.get(&d)).cloned()) {
+                (Some(r), Some(d)) => epoch = Some((r, d)),
+                _ => roots.push(h.state),
+            }
         }
         for st in roots {
             for r in self.provenance(&st) {
@@ -658,7 +671,7 @@ impl Node {
         // provenance names (the float's).
         let named: BTreeSet<&Credential> = keep.values().flat_map(|r| std::iter::once(&r.signer).chain(op_recipients(&r.op))).collect();
         bundle.tickets = self.know.tickets.values().filter(|t| creds.contains(&t.ticket.credential) || named.contains(&t.ticket.credential)).cloned().collect();
-        Ok(Enrollment { town: self.town.clone(), transfer, access, class: class.into(), group, creds, bundle })
+        Ok(Enrollment { town: self.town.clone(), transfer, access, class: class.into(), group, creds, bundle, epoch })
     }
 
     /// Wallet: finish enrolling with the town's answer to this wallet's join
@@ -724,6 +737,9 @@ impl Node {
             if !s.verify(c, b"pave/enroll-check", None, &sig) {
                 return Err("enrollment credential is not ours".into());
             }
+        }
+        if let Some((roll, data)) = &e.epoch {
+            pave_protocol::take_epoch(&mut person.view, roll, data, &e.town.clerk, epoch_schema(&e.town.genesis.label))?;
         }
         person.absorb_bundle(&e.bundle);
         person.open_boards()?;
@@ -955,6 +971,8 @@ impl Node {
                 self.know.add_ticket(&s, t.clone());
             }
         }
+        // Epochs this view can't chain to, on their clerks' signatures.
+        pave_protocol::epochs::take_epochs(&mut self.view, self.know.trust(), Some((&self.town.clerk, &self.town.sequence)), &b.records, &b.epoch_data);
         for d in &b.epoch_data {
             if !self.know.epoch_data.contains_key(&d.hash()) {
                 self.know.add_epoch_data(&self.view, d.clone());

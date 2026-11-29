@@ -414,3 +414,111 @@ fn a_coin_carries_its_mint_and_nothing_older() {
     assert!(matches!(dee.view.apply(&twice), Ok(pave_kernel::Applied::Conflict(b)) if b == budget));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_new_member_starts_at_the_current_epoch() {
+    // As Briolette's wallet takes the epoch its state key signed, a new
+    // member takes the town's current epoch on its clerk's signature, not
+    // the sequence from the first epoch; and a wallet behind takes a later
+    // epoch from any peer, on the same signature.
+    let dir = std::env::temp_dir().join(format!("pave-trust-epoch-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut town = Node::init_town(&dir.join("town"), "test").unwrap();
+    let enroll = |town: &mut Node, name: &str| {
+        let (pending, req) = PendingJoin::generate();
+        let e = town.enroll(&req, "hardware", &[500]).unwrap();
+        let mut n = Node::finish_enrollment(pending, &e, name, &dir.join(name)).unwrap();
+        refill(town, &mut n);
+        (n, e.epoch.is_some())
+    };
+    for _ in 0..30 {
+        town.roll_epoch(BTreeSet::new(), BTreeSet::new()).unwrap();
+    }
+    let (mut dee, handed) = enroll(&mut town, "dee");
+    assert!(handed);
+    let seq = town.town.sequence;
+    let rolls = |n: &Node| n.view.records().iter().filter(|r| matches!(&r.op, pave_kernel::Op::Transfer { receipt, .. } if n.know.epoch_data.contains_key(receipt))).count();
+    assert_eq!(rolls(&dee), 1, "the current epoch's roll, not thirty");
+    assert_eq!(pave_protocol::head(&dee.view, &seq).unwrap().number, 30);
+    assert_eq!(dee.check(&dee.my_coins()[0].state), Ok(()));
+
+    // The town moves on; Alice hears it, Dee doesn't. Meeting Alice, Dee
+    // takes the newer epoch on the clerk's signature, though Alice can't
+    // give her the rolls between.
+    let (mut alice, _) = enroll(&mut town, "alice");
+    for _ in 0..3 {
+        town.roll_epoch(BTreeSet::new(), BTreeSet::new()).unwrap();
+    }
+    meet(&mut alice, &mut town);
+    meet(&mut dee, &mut alice);
+    assert_eq!(pave_protocol::head(&dee.view, &seq).unwrap().number, 33);
+    assert_eq!(dee.check(&dee.my_coins()[0].state), Ok(()));
+    // And by gossip: the newest roll and its data, nothing between.
+    town.roll_epoch(BTreeSet::new(), BTreeSet::new()).unwrap();
+    let h = pave_protocol::head(&town.view, &seq).unwrap();
+    let roll = town.view.creator(&h.state).unwrap().clone();
+    let data = town.know.epoch_data[&h.data.unwrap()].clone();
+    pave_protocol::gossip::absorb(&mut dee.view, &mut dee.know, vec![pave_protocol::Proof::Records(vec![roll]), pave_protocol::Proof::EpochData(data)]);
+    assert_eq!(pave_protocol::head(&dee.view, &seq).unwrap().number, 34);
+    // Hearing only every other epoch, each time on the clerk's signature
+    // alone: the head is the deepest, though the ones skipped stay unspent.
+    for k in 1..=5u32 {
+        town.roll_epoch(BTreeSet::new(), BTreeSet::new()).unwrap();
+        town.roll_epoch(BTreeSet::new(), BTreeSet::new()).unwrap();
+        let h = pave_protocol::head(&town.view, &seq).unwrap();
+        let roll = town.view.creator(&h.state).unwrap().clone();
+        let data = town.know.epoch_data[&h.data.unwrap()].clone();
+        pave_protocol::gossip::absorb(&mut dee.view, &mut dee.know, vec![pave_protocol::Proof::Records(vec![roll]), pave_protocol::Proof::EpochData(data)]);
+        assert_eq!(pave_protocol::head(&dee.view, &seq).unwrap().number, 34 + 2 * k);
+    }
+    assert_eq!(dee.view.unspent().filter(|c| c.origin == seq).count(), 6);
+
+    // A roll signed by anyone but a clerk the wallet trusts isn't taken.
+    let fake = |n: u32| pave_protocol::EpochData { sequence: seq, number: n, revoked: Default::default(), bundle: None };
+    let me = alice.receive().unwrap();
+    let d = fake(40);
+    let forged = pave_kernel::sign(alice.view.scheme(), &alice.key, &me, pave_kernel::Op::Transfer { state: pave_kernel::hash::Hash([3; 32]), to: me.clone(), receipt: d.hash() });
+    let mut b = dee.bundle_for(&dee.have());
+    b.records = vec![forged];
+    b.epoch_data = vec![d];
+    dee.absorb_bundle(&b);
+    assert_eq!(pave_protocol::head(&dee.view, &seq).unwrap().number, 44);
+
+    // The clerk rotates. Just after, the head was rolled by the old clerk,
+    // and a new member gets the whole sequence; after the next roll, the
+    // current epoch again.
+    let op = town.operator.as_ref().unwrap();
+    let (old_key, old_clerk) = (op.clerk.clone(), town.town.clerk.clone());
+    town.rotate_clerk().unwrap();
+    let until = pave_protocol::head(&town.view, &seq).unwrap().number;
+    let (erin, handed) = enroll(&mut town, "erin");
+    assert!(!handed, "rolled by the old clerk");
+    assert_eq!(pave_protocol::head(&erin.view, &seq).unwrap().number, until);
+    town.roll_epoch(BTreeSet::new(), BTreeSet::new()).unwrap();
+    let (mut fay, handed) = enroll(&mut town, "fay");
+    assert!(handed);
+    // An enrollment whose epoch isn't the town record's clerk's is refused.
+    let (pending, req) = PendingJoin::generate();
+    let mut e = town.enroll(&req, "hardware", &[]).unwrap();
+    let (_, d) = e.epoch.clone().unwrap();
+    let me = alice.receive().unwrap();
+    let other = pave_kernel::sign(alice.view.scheme(), &alice.key, &me, pave_kernel::Op::Transfer { state: pave_kernel::hash::Hash([5; 32]), to: me.clone(), receipt: d.hash() });
+    e.epoch = Some((other, d));
+    assert!(Node::finish_enrollment(pending, &e, "gil", &dir.join("gil")).is_err());
+    // Nor one whose epoch data isn't what the roll commits to: a later number, say.
+    let (pending, req) = PendingJoin::generate();
+    let mut e = town.enroll(&req, "hardware", &[]).unwrap();
+    let (roll, mut d) = e.epoch.clone().unwrap();
+    d.number += 10;
+    e.epoch = Some((roll, d));
+    assert!(Node::finish_enrollment(pending, &e, "hal", &dir.join("hal")).is_err());
+    // The old clerk's key, stolen, rolls an epoch past its replacement: no one takes it.
+    let d = fake(until + 5);
+    let late = pave_kernel::sign(town.view.scheme(), &old_key, &old_clerk, pave_kernel::Op::Transfer { state: pave_kernel::hash::Hash([4; 32]), to: old_clerk.clone(), receipt: d.hash() });
+    let mut b = fay.bundle_for(&fay.have());
+    b.records = vec![late];
+    b.epoch_data = vec![d];
+    fay.absorb_bundle(&b);
+    assert_eq!(pave_protocol::head(&fay.view, &seq).unwrap().number, until + 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
