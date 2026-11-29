@@ -99,7 +99,7 @@ impl Node {
             .cloned()
             .ok_or("the agency's pass budget is spent")?;
         let me = self.fresh()?;
-        let mint = self.signed(&budget.holder, Op::Mint { budget: budget.state, amount: 1, to: me.clone(), change_to: budget.holder.clone() })?;
+        let mint = self.signed(&budget.holder, Op::Mint { budget: budget.state, schema: budget.schema, amount: 1, to: me.clone(), change_to: budget.holder.clone() })?;
         apply_ok(&mut self.view, &mint)?;
         let give = self.signed(&me, Op::Transfer { state: mint.output(0), to, receipt: pass_receipt(&terms) })?;
         apply_ok(&mut self.view, &give)?;

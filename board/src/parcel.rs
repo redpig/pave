@@ -241,7 +241,7 @@ impl Node {
         let budget = self.parcel_budget().ok_or("no parcel budget: ask the town for one")?;
         // The change stays with the budget's key: it links nothing new.
         let me = self.fresh()?;
-        let rec = self.signed(&budget.holder, Op::Mint { budget: budget.state, amount: 1, to: me, change_to: budget.holder.clone() })?;
+        let rec = self.signed(&budget.holder, Op::Mint { budget: budget.state, schema: budget.schema, amount: 1, to: me, change_to: budget.holder.clone() })?;
         apply_ok(&mut self.view, &rec)?;
         Ok(rec.output(0))
     }

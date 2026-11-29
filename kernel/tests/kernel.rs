@@ -53,7 +53,7 @@ fn mint_to(w: &mut World, schema: Schema, budget: u64, amount: u64, minter: &Per
     let issue = op(&w.root, Op::IssueBudget { authority: auth, schema, amount: budget, to: minter.cred.clone() });
     assert_eq!(w.view.apply(&issue), Ok(Applied::Accepted));
     let b = issue.output(0);
-    let m = op(minter, Op::Mint { budget: b, amount, to: to.clone(), change_to: minter.cred.clone() });
+    let m = op(minter, Op::Mint { budget: b, schema: issue.op.issued_schema().unwrap(), amount, to: to.clone(), change_to: minter.cred.clone() });
     assert_eq!(w.view.apply(&m), Ok(Applied::Accepted));
     m.output(0)
 }
@@ -96,7 +96,7 @@ fn minting_never_exceeds_budget() {
     let auth = w.view.genesis().rooting_capability();
     let issue = op(&w.root, Op::IssueBudget { authority: auth, schema: cash(true), amount: 5, to: minter.cred.clone() });
     w.view.apply(&issue).unwrap();
-    let too_much = op(&minter, Op::Mint { budget: issue.output(0), amount: 6, to: minter.cred.clone(), change_to: minter.cred.clone() });
+    let too_much = op(&minter, Op::Mint { budget: issue.output(0), schema: issue.op.issued_schema().unwrap(), amount: 6, to: minter.cred.clone(), change_to: minter.cred.clone() });
     assert_eq!(w.view.apply(&too_much), Err(Reject::Unbalanced));
     // Only the rooting capability (or one derived with "issue") can issue.
     let rogue = op(&minter, Op::IssueBudget { authority: auth, schema: cash(true), amount: 5, to: minter.cred.clone() });
@@ -148,7 +148,7 @@ fn per_holder_limit() {
     let auth = w.view.genesis().rooting_capability();
     let issue = op(&w.root, Op::IssueBudget { authority: auth, schema: cash(true), amount: 5_000, to: minter.cred.clone() });
     w.view.apply(&issue).unwrap();
-    let big = op(&minter, Op::Mint { budget: issue.output(0), amount: 1_001, to: a.cred.clone(), change_to: minter.cred.clone() });
+    let big = op(&minter, Op::Mint { budget: issue.output(0), schema: issue.op.issued_schema().unwrap(), amount: 1_001, to: a.cred.clone(), change_to: minter.cred.clone() });
     assert_eq!(w.view.apply(&big), Err(Reject::OverPerHolder));
 }
 
@@ -222,8 +222,8 @@ fn double_mint_offline_is_detected() {
     let issue = op(&w.root, Op::IssueBudget { authority: auth, schema: cash(true), amount: 10, to: minter.cred.clone() });
     w.view.apply(&issue).unwrap();
     let (mut x, mut y) = (w.view.clone(), w.view.clone());
-    x.apply(&op(&minter, Op::Mint { budget: issue.output(0), amount: 10, to: a.cred.clone(), change_to: minter.cred.clone() })).unwrap();
-    y.apply(&op(&minter, Op::Mint { budget: issue.output(0), amount: 10, to: b.cred.clone(), change_to: minter.cred.clone() })).unwrap();
+    x.apply(&op(&minter, Op::Mint { budget: issue.output(0), schema: issue.op.issued_schema().unwrap(), amount: 10, to: a.cred.clone(), change_to: minter.cred.clone() })).unwrap();
+    y.apply(&op(&minter, Op::Mint { budget: issue.output(0), schema: issue.op.issued_schema().unwrap(), amount: 10, to: b.cred.clone(), change_to: minter.cred.clone() })).unwrap();
     x.merge_from(&y);
     assert_eq!(x.flagged(), [minter.cred.clone()].into_iter().collect());
     conservation(&x).unwrap();
@@ -301,4 +301,53 @@ fn replay_is_idempotent() {
     assert_eq!(w.view.apply(&t), Ok(Applied::Accepted));
     assert_eq!(w.view.apply(&t), Ok(Applied::Duplicate));
     check_all(&w.view).unwrap();
+}
+
+#[test]
+fn a_mint_is_taken_on_its_key() {
+    // A view trusts a key to mint a schema, as a town's trust bundle names
+    // mint keys: it takes that key's mint without the budget behind it.
+    let mut full = world();
+    let (minter, a, b) = (person(), person(), person());
+    let auth = full.view.genesis().rooting_capability();
+    let s = cash(true);
+    let issue = op(&full.root, Op::IssueBudget { authority: auth, schema: s.clone(), amount: 100, to: minter.cred.clone() });
+    let m1 = op(&minter, Op::Mint { budget: issue.output(0), schema: s.id(), amount: 10, to: a.cred.clone(), change_to: minter.cred.clone() });
+    let m2 = op(&minter, Op::Mint { budget: m1.output(1), schema: s.id(), amount: 20, to: b.cred.clone(), change_to: minter.cred.clone() });
+    for r in [&issue, &m1, &m2] {
+        assert_eq!(full.view.apply(r), Ok(Applied::Accepted));
+    }
+    // A mint naming another schema than its budget's is refused.
+    let mixed = op(&minter, Op::Mint { budget: m2.output(1), schema: cash(false).id(), amount: 1, to: a.cred.clone(), change_to: minter.cred.clone() });
+    assert_eq!(full.view.apply(&mixed), Err(Reject::WrongSchema));
+
+    // A wallet with only the second mint: refused until it trusts the key.
+    let mut w = View::new(DevScheme, full.view.genesis().clone());
+    assert_eq!(w.apply(&m2), Err(Reject::UnknownState(m1.output(1))));
+    w.trust_mints(s.clone(), [a.cred.clone()].into_iter().collect());
+    assert_eq!(w.apply(&m2), Err(Reject::UnknownState(m1.output(1))), "another key");
+    w.trust_mints(cash(false), [minter.cred.clone()].into_iter().collect());
+    assert_eq!(w.apply(&m2), Err(Reject::UnknownState(m1.output(1))), "trusted for another schema");
+    w.trust_mints(s.clone(), [minter.cred.clone()].into_iter().collect());
+    assert_eq!(w.apply(&m2), Ok(Applied::Accepted));
+    assert_eq!(w.coin(&m2.output(0)).map(|c| c.amount), Some(20));
+    check_all(&w).unwrap();
+    // A second mint from the same budget state is evidence.
+    let again = op(&minter, Op::Mint { budget: m1.output(1), schema: s.id(), amount: 5, to: a.cred.clone(), change_to: minter.cred.clone() });
+    assert_eq!(w.apply(&again), Ok(Applied::Conflict(m1.output(1))));
+    check_all(&w).unwrap();
+
+    // Learning the chain behind it later, the budget stands, and the
+    // trusted mint's change is a budget again: it mints in the usual way.
+    let mut late = View::new(DevScheme, full.view.genesis().clone());
+    late.trust_mints(s.clone(), [minter.cred.clone()].into_iter().collect());
+    for r in [&m2, &issue, &m1] {
+        assert_eq!(late.apply(r), Ok(Applied::Accepted));
+    }
+    check_all(&late).unwrap();
+    assert_eq!(late.coin(&m2.output(1)).map(|c| (c.kind.clone(), c.amount)), Some((Kind::MintBudget, 70)));
+    assert_eq!(late.coin(&m1.output(1)), None, "spent by the second mint");
+    let m3 = op(&minter, Op::Mint { budget: m2.output(1), schema: s.id(), amount: 5, to: a.cred.clone(), change_to: minter.cred.clone() });
+    assert_eq!(late.apply(&m3), Ok(Applied::Accepted));
+    check_all(&late).unwrap();
 }

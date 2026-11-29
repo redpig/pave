@@ -21,7 +21,6 @@
 
 use crate::node::{apply_ok, Node};
 use pave_kernel::{Credential, Hash, Op, Record, Scheme, Sig};
-use pave_protocol::accept::ancestry;
 use pave_protocol::{check, cheat_list, head, SignedTicket, Standing};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -158,7 +157,10 @@ impl Node {
     /// Every record in a coin's provenance.
     pub fn provenance(&self, state: &Hash) -> Vec<Record> {
         // In the view's order, so a receiver can apply them one by one.
-        let ids: BTreeSet<Hash> = ancestry(&self.view, state).iter().filter_map(|s| self.view.creator(s)).map(|r| r.id()).collect();
+        // Back to a mint the newest published trust bundle vouches for, and
+        // nothing older. Before one does, the whole chain.
+        let vouched = |r: &Record| self.know.trust().is_some_and(|b| b.vouches(r));
+        let ids: BTreeSet<Hash> = pave_protocol::accept::ancestry_until(&self.view, state, vouched).iter().filter_map(|s| self.view.creator(s)).map(|r| r.id()).collect();
         self.view.records().iter().filter(|r| ids.contains(&r.id())).cloned().collect()
     }
 

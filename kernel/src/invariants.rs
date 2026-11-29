@@ -41,6 +41,7 @@ pub fn conservation<S: Scheme>(v: &View<S>) -> Result<(), String> {
 /// the outstanding states must come out the same.
 pub fn consent<S: Scheme + Clone>(v: &View<S>) -> Result<(), String> {
     let mut fresh = View::new(v.scheme().clone(), v.genesis().clone());
+    fresh.trusted_mints = v.trusted_mints.clone();
     for rec in v.records() {
         match fresh.apply(rec) {
             Ok(Applied::Accepted) => {}

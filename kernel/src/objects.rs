@@ -140,8 +140,10 @@ pub enum Op {
     Derive { parent: Hash, rights: BTreeSet<String>, to: Credential },
     /// Create a mint right (a budget) for a new schema, under `issue`.
     IssueBudget { authority: Hash, schema: Schema, amount: u64, to: Credential },
-    /// Mint value by spending a budget state; any remainder stays a budget.
-    Mint { budget: Hash, amount: u64, to: Credential, change_to: Credential },
+    /// Mint value of `schema` by spending a budget state; any remainder
+    /// stays a budget. The signature covers the schema, as Briolette's
+    /// token base covers what the token is.
+    Mint { budget: Hash, schema: Hash, amount: u64, to: Credential, change_to: Credential },
     /// Move an exclusive capability to be held under another credential.
     Transfer { state: Hash, to: Credential, receipt: Hash },
     /// Divide one state into parts; zero-value parts prove possession.
@@ -164,6 +166,14 @@ impl Op {
             }
             Op::Merge { states, .. } => states.clone(),
             _ => vec![],
+        }
+    }
+
+    /// The schema an `IssueBudget` issues, for a mint drawing on it.
+    pub fn issued_schema(&self) -> Option<Hash> {
+        match self {
+            Op::IssueBudget { schema, .. } => Some(schema.id()),
+            _ => None,
         }
     }
 

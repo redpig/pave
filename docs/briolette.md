@@ -59,7 +59,7 @@ Everything else pave takes from Briolette is design, not code, mapped below.
 |---|---|---|---|
 | **Root of trust** | The state signing key, installed out of band | The town's genesis and its `Town` record, handed over at enrollment; the epoch sequence's holder signs each epoch and its bundle | Same role. The clerk holding the sequence rotates through the bundle |
 | **Trust bundle** | `ExtendedEpochData`, committed by hash in each signed epoch: group, epoch, ticket and mint keys, class policies, epoch length, services | `TrustBundle`, committed by hash in each epoch's data and carried by sync and gossip proofs: mint keys by schema, clerks with the epoch each was replaced, class ticket lifetimes, transfer groups, replaced access groups in their grace, service addresses | Built. A ramp's anchor commits to its hash |
-| **Mint trust** | By key, in the bundle; revocable by dropping the key | By key, in the bundle, for the gated schemas (cash, ramp credit); a dropped key's later mints are refused. Mints issue only to floats (`board/src/float.rs`) | Same |
+| **Mint trust** | By key, in the bundle; revocable by dropping the key; a token's base needs nothing older | By key, in the bundle, for the gated schemas (cash, ramp credit), with their definitions; a wallet takes the mint on the key, without the budget chain, so provenance starts at the mint; a dropped key's later mints are refused. Mints issue only to floats (`board/src/float.rs`) | Same |
 | **Treasury and pools** | Mint to a treasury on a long ticket; swappers and recovery hold pools | Floats: a mint issues only to its issuer's float, and everyone is paid from one | Same model, arrived at separately |
 | **Token lifetime** | `valid_until`, set by the mint in the base; historical tickets' expiry not checked | Soft expiry on the last hop; hard expiry from the first ticket's epoch | Differs: pave dates a coin by its first holder's ticket, so a float holding coins must rotate (`FLOAT_LIFE`) |
 | **Tickets** | Group, lifetime, created-on; clerk-signed; per-class lifetimes; refresh keeps the credential | Group, epoch, `max_spend`, `respend`, tag, and a lifetime by class from the bundle; refresh keeps the credential and group | Same |
@@ -93,10 +93,13 @@ Taken:
 3. **The rest of the bundle:** the registrar's groups and classes' access keys rotate, service addresses are named, bundles travel in gossip proofs, and a ramp's anchor commits to the bundle.
 4. **An eviction bound** ([protocol.md](../spec/protocol.md), "The eviction bound").
 5. **Recovery** of town cash, from the float.
-6. **Retiring a rotated registrar's group.** Its credentials are ticketed only until a last epoch in the bundle, by which members rejoin the new group once each, and the town's own key moves at rotation (`board/src/rejoin.rs`). The group stays trusted for signatures already made, since genesis's role keys are in it.
+6. **Retiring a rotated registrar's group.** Its credentials are ticketed only until a last epoch in the bundle, by which members rejoin the new group once each, and the town's own key moves at rotation (`board/src/rejoin.rs`).
+7. **Mints trusted by key alone.** A coin's provenance starts at its mint, as a token's base does; the bundle carries the gated schemas' definitions with their keys.
 
 Next:
-1. Recovery for ramp credit, whose expired backing goes to the reserve today.
+1. **Dropping a replaced group outright.** Coins no longer need the old group's signatures, but the epoch sequence and the board scopes, signed at genesis, still reach back to it; a newcomer could start from the epoch and scopes its enrollment hands over, as Briolette's wallet starts from its installed state key.
+2. **More than one trust bundle on a wallet:** mint keys a wallet adds itself, such as another issuer's, as Briolette lets a wallet trust a mint the operator doesn't.
+3. Recovery for ramp credit, whose expired backing goes to the reserve today.
 
 ## What else the fork has
 

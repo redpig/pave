@@ -437,7 +437,7 @@ impl Node {
 
         let seq_budget = sign(&s, &root, &rc, Op::IssueBudget { authority: auth, schema: epoch_schema(label), amount: 1, to: cc.clone() });
         apply_ok(&mut view, &seq_budget)?;
-        let seq = sign(&s, &clerk, &cc, Op::Mint { budget: seq_budget.output(0), amount: 1, to: cc.clone(), change_to: cc.clone() });
+        let seq = sign(&s, &clerk, &cc, Op::Mint { budget: seq_budget.output(0), schema: seq_budget.op.issued_schema().ok_or("not a budget")?, amount: 1, to: cc.clone(), change_to: cc.clone() });
         apply_ok(&mut view, &seq)?;
         let cash = sign(&s, &root, &rc, Op::IssueBudget { authority: auth, schema: cash_schema(), amount: 1_000_000, to: mc.clone() });
         apply_ok(&mut view, &cash)?;
@@ -489,7 +489,7 @@ impl Node {
             holds: vec![],
             recovery: Default::default(),
             rejoined: BTreeSet::new(),
-            trust: TrustBundle { mints: vec![MintKey { schema: cash_schema().id(), holder: mc.clone(), until: None }], clerks: vec![ClerkKey { clerk: cc.clone(), sequence: seq.output(0), until: None }], classes: vec![], old_access: vec![], services: vec![], groups: vec![town.group_public_key.clone()], old_groups: vec![] },
+            trust: TrustBundle { mints: vec![MintKey { schema: cash_schema().id(), holder: mc.clone(), until: None }], clerks: vec![ClerkKey { clerk: cc.clone(), sequence: seq.output(0), until: None }], classes: vec![], old_access: vec![], services: vec![], groups: vec![town.group_public_key.clone()], old_groups: vec![], schemas: vec![cash_schema()] },
             attest: Default::default(),
             root,
             root_cred: rc,
@@ -969,6 +969,13 @@ impl Node {
         if learned {
             self.refresh_clerks();
             self.refresh_groups();
+            // A new bundle may vouch for mints that came with it: take them now.
+            pave_protocol::accept::refresh_mints(&mut self.view, &self.know);
+            for r in &b.records {
+                if !self.post_record(r) && !matches!(&r.op, Op::Send { scope, .. } if boards.contains(scope)) {
+                    let _ = self.view.apply(r);
+                }
+            }
         }
         self.view.evidence().map(|e| e.basename).filter(|h| !before.contains(h)).collect()
     }
@@ -1053,6 +1060,12 @@ impl Node {
     /// Where the town says a service is, from its newest trust bundle.
     pub fn service(&self, name: &str) -> Option<String> {
         self.know.trust()?.services.iter().find(|(n, _)| n == name).map(|(_, a)| a.clone())
+    }
+
+    /// The trust bundle this node goes by: the town's own, or the newest
+    /// it has.
+    pub fn trust_now(&self) -> Option<&TrustBundle> {
+        self.operator.as_ref().map(|o| &o.trust).or(self.know.trust())
     }
 
     /// Whether a ticket from `clerk` dated `epoch` is one of this town's.

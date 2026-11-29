@@ -191,7 +191,7 @@ impl Node {
         let clerk = s.credential(&op.clerk);
         let derive = sign(&s, &op.root, &op.root_cred, Op::Derive { parent: auth, rights: [rights::ISSUE.to_string()].into_iter().collect(), to: op.minter_cred.clone() });
         let budget = sign(&s, &op.root, &op.root_cred, Op::IssueBudget { authority: auth, schema: epoch_schema(&format!("election {label}")), amount: 1, to: clerk.clone() });
-        let first = sign(&s, &op.clerk, &clerk, Op::Mint { budget: budget.output(0), amount: 1, to: clerk.clone(), change_to: clerk.clone() });
+        let first = sign(&s, &op.clerk, &clerk, Op::Mint { budget: budget.output(0), schema: budget.op.issued_schema().ok_or("not a budget")?, amount: 1, to: clerk.clone(), change_to: clerk.clone() });
         for r in [&derive, &budget, &first] {
             apply_ok(&mut self.view, r)?;
         }
@@ -281,7 +281,7 @@ impl Node {
         let (minter, me) = (op.minter.clone(), op.minter_cred.clone());
         let budget = sign(&sch, &minter, &me, Op::IssueBudget { authority: e.id, schema: vote_schema(&e.label), amount: 1, to: me.clone() });
         apply_ok(&mut self.view, &budget)?;
-        let coin = self.guard(sign(&sch, &minter, &me, Op::Mint { budget: budget.output(0), amount: 1, to: req.body.cred.clone(), change_to: me.clone() }))?;
+        let coin = self.guard(sign(&sch, &minter, &me, Op::Mint { budget: budget.output(0), schema: budget.op.issued_schema().ok_or("not a budget")?, amount: 1, to: req.body.cred.clone(), change_to: me.clone() }))?;
         apply_ok(&mut self.view, &coin)?;
         self.know.add_ticket(&sch, ticket.clone());
         self.authority_mut(&e.id)?.issued.insert(nym, Issued { group, credential: req.body.cred.clone(), at: req.at, cast: false });

@@ -97,6 +97,11 @@ pub struct TrustBundle {
     /// only before the epoch given, so they must rejoin the new group by then.
     #[serde(default)]
     pub old_groups: Vec<GroupKey>,
+    /// The gated schemas' definitions, so a wallet can take a mint by a
+    /// trusted key without the budget behind it, as Briolette's bundle
+    /// carries what each token is.
+    #[serde(default)]
+    pub schemas: Vec<Schema>,
 }
 
 /// A replaced registrar's transfer-credential group, ticketed until an epoch.
@@ -142,6 +147,13 @@ impl TrustBundle {
     /// Whether a credential in transfer group `group` may hold a ticket dated `epoch`.
     pub fn tickets_group(&self, group: &[u8], epoch: u32) -> bool {
         self.old_groups.iter().all(|g| g.group != group || epoch < g.until)
+    }
+
+    /// Whether this bundle names `rec`'s signer as a mint key for the schema
+    /// it mints, and defines that schema: the mint stands on that, not on
+    /// the budget behind it.
+    pub fn vouches(&self, rec: &Record) -> bool {
+        matches!(&rec.op, Op::Mint { schema, .. } if self.mints.iter().any(|m| m.schema == *schema && m.holder == rec.signer) && self.schemas.iter().any(|s| s.id() == *schema))
     }
 
     /// Whether `holder` was trusted to mint `schema` at epoch `at`.

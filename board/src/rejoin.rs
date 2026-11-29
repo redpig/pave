@@ -1,7 +1,8 @@
 //! Rejoining after the town rotates its registrar (docs/briolette.md;
 //! Briolette rotates transfer-credential groups). The old group stays
-//! trusted for the signatures already made under it, since the town's own
-//! role keys from genesis are in it, but its members' credentials get
+//! trusted for the signatures already made under it: coins no longer need
+//! it, but the epoch sequence and board scopes signed at genesis still do.
+//! Its members' credentials get
 //! tickets only before the epoch the trust bundle names
 //! ([`pave_protocol::GroupKey`]). So a registrar key that leaks after its
 //! rotation can make members that never get a ticket, and can't rejoin them
@@ -59,8 +60,7 @@ impl Node {
     /// Whether `cred` may hold a ticket dated `epoch`: not if it's in a
     /// replaced registrar's group past its last epoch.
     pub fn ticketable(&self, cred: &Credential, epoch: u32) -> bool {
-        let bundle = self.operator.as_ref().map(|o| &o.trust).or(self.know.trust());
-        match (bundle, self.view.scheme().group_of(&cred.0)) {
+        match (self.trust_now(), self.view.scheme().group_of(&cred.0)) {
             (Some(b), Some(g)) => b.tickets_group(g, epoch),
             _ => true,
         }

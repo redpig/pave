@@ -341,3 +341,76 @@ fn the_registrar_is_rotated() {
     assert!(pave_kernel::Scheme::verify(carol.view.scheme(), &cred, b"hello", None, &sig2));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_coin_carries_its_mint_and_nothing_older() {
+    // Once the town's bundle names its mint key, as Briolette's names a
+    // token's mint key, a coin's provenance starts at its mint into the
+    // float: however many refills came before, a new member checks two
+    // records, and none of them the root's.
+    let dir = std::env::temp_dir().join(format!("pave-trust-provenance-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut town = Node::init_town(&dir.join("town"), "test").unwrap();
+    let cash = town.town.cash;
+    town.roll_epoch(BTreeSet::new(), BTreeSet::new()).unwrap();
+    let enroll = |town: &mut Node, name: &str| {
+        let (pending, req) = PendingJoin::generate();
+        // More than a float holds: each enrollment refills it.
+        let e = town.enroll(&req, "hardware", &[20_000]).unwrap();
+        let mut n = Node::finish_enrollment(pending, &e, name, &dir.join(name)).unwrap();
+        refill(town, &mut n);
+        n
+    };
+    let mut members: Vec<Node> = ["a", "b", "c", "d"].iter().map(|n| enroll(&mut town, n)).collect();
+    let mut dee = members.pop().unwrap();
+    let mut cy = members.pop().unwrap();
+    let coin = dee.my_coins_in(&cash)[0].state;
+    let recs = dee.provenance(&coin);
+    assert_eq!(recs.len(), 2, "the mint into the float and its payout");
+    assert!(matches!(recs[0].op, pave_kernel::Op::Mint { .. }));
+    assert!(recs.iter().all(|r| r.signer != town.town.genesis.rooting));
+    assert!(!dee.view.records().iter().any(|r| matches!(r.op, pave_kernel::Op::IssueBudget { .. }) && r.output(0) == town.operator.as_ref().unwrap().cash_budget), "nor the budget");
+    assert_eq!(dee.check(&coin), Ok(()));
+    // Dee pays Cy on it, through every check.
+    meet(&mut dee, &mut cy);
+    let inv = cy.invoice_for(500, pave_kernel::hash::Hash([1; 32])).unwrap();
+    dee.check_invoice(&inv).unwrap();
+    let offer = dee.offer(&inv).unwrap();
+    let p = dee.propose(&offer, &cy.lacks(&offer), &pave_protocol::cheat_list(&dee.view)).unwrap();
+    assert!(matches!(cy.judge(&p), pave_board::pay::PayVerdict::Accept));
+
+    // A mint the bundle doesn't vouch for: Cy's own key, minting cash from a
+    // budget no one has seen. Refused, not taken on trust.
+    let me = cy.receive().unwrap();
+    let forged = pave_kernel::sign(cy.view.scheme(), &cy.key, &me, pave_kernel::Op::Mint { budget: pave_kernel::hash::Hash([7; 32]), schema: cash, amount: 1_000, to: me.clone(), change_to: me.clone() });
+    assert!(dee.view.apply(&forged).is_err());
+    // Nor a key the bundle trusts for something else: a ramp's, minting cash.
+    let rk = cy.receive().unwrap();
+    let ramp_credit = town.issue_ramp_budget("R", 1_000, rk.clone()).unwrap();
+    town.roll_epoch(BTreeSet::new(), BTreeSet::new()).unwrap();
+    meet(&mut dee, &mut town);
+    let b = dee.know.trust().unwrap();
+    assert!(b.gates(&ramp_credit) && b.schemas.iter().any(|s| s.id() == ramp_credit), "its key, and what the credit is");
+    let crossed = pave_kernel::sign(cy.view.scheme(), &cy.key, &rk, pave_kernel::Op::Mint { budget: pave_kernel::hash::Hash([8; 32]), schema: cash, amount: 1_000, to: rk.clone(), change_to: rk.clone() });
+    assert!(dee.view.apply(&crossed).is_err(), "trusted for the ramp's credit, not cash");
+    // By gossip alone: a wallet hearing the epochs, the newest bundle and
+    // the coin in one exchange takes the mint once it has the bundle.
+    let h = pave_protocol::head(&town.view, &town.town.sequence).unwrap();
+    let mut heard = town.provenance(&h.state);
+    heard.extend(dee.provenance(&coin));
+    let data = town.know.epoch_data.values().max_by_key(|d| d.number).cloned().unwrap();
+    let bundle = town.know.trust().cloned().unwrap();
+    let mut view = pave_kernel::View::new(dee.view.scheme().clone(), town.town.genesis.clone());
+    let mut know = pave_protocol::Knowledge::default();
+    pave_protocol::gossip::absorb(&mut view, &mut know, vec![pave_protocol::Proof::Records(heard), pave_protocol::Proof::EpochData(data), pave_protocol::Proof::Bundle(Box::new(bundle))]);
+    assert!(know.trust().is_some());
+    assert!(view.coin(&coin).is_some(), "the mint, taken on the bundle's key");
+    // The town's minter minting twice from one budget state is evidence,
+    // even to a wallet that never saw the budget.
+    let first = dee.view.creator(&recs[1].op.consumes()[0]).unwrap().clone();
+    let pave_kernel::Op::Mint { budget, .. } = first.op else { panic!() };
+    let op = town.operator.as_ref().unwrap();
+    let twice = pave_kernel::sign(town.view.scheme(), &op.minter, &op.minter_cred, pave_kernel::Op::Mint { budget, schema: cash, amount: 1, to: me.clone(), change_to: op.minter_cred.clone() });
+    assert!(matches!(dee.view.apply(&twice), Ok(pave_kernel::Applied::Conflict(b)) if b == budget));
+    let _ = std::fs::remove_dir_all(&dir);
+}

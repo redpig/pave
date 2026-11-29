@@ -361,7 +361,7 @@ impl Node {
         let op = match &a.op {
             OpDesc::Transfer { to, receipt } => Op::Transfer { state: coin.state, to: target(self, to)?, receipt: p.receipt(receipt, &cx)? },
             OpDesc::Retire => Op::Retire { state: coin.state },
-            OpDesc::Mint { to } => Op::Mint { budget: coin.state, amount: 1, to: target(self, to)?, change_to: coin.holder.clone() },
+            OpDesc::Mint { to } => Op::Mint { budget: coin.state, schema: coin.schema, amount: 1, to: target(self, to)?, change_to: coin.holder.clone() },
         };
         let rec = self.signed(&coin.holder, op)?;
         apply_ok(&mut self.view, &rec)?;

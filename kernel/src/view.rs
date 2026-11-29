@@ -41,6 +41,8 @@ pub enum Reject {
     WrongKind,
     #[error("mixed schemas")]
     MixedSchemas,
+    #[error("a mint names another schema than its budget's")]
+    WrongSchema,
     #[error("sender lacks a required capability")]
     NotAllowedToSend,
     #[error("malformed operation")]
@@ -94,6 +96,13 @@ pub struct View<S: Scheme> {
     /// Which applied record created each state, as an index into `records`.
     created: BTreeMap<Hash, usize>,
     known: BTreeSet<Hash>,
+    /// Mints taken on trust, as Briolette trusts a token's base by its mint
+    /// key: for each schema, its definition and the keys trusted to mint
+    /// it. A mint by one of them is applied without the budget it draws on.
+    pub(crate) trusted_mints: BTreeMap<Hash, (Schema, BTreeSet<Credential>)>,
+    /// Budget states spent by mints taken on trust, while this view hasn't
+    /// seen the budget itself. What they minted counts as issued on trust.
+    on_trust: BTreeSet<Hash>,
 }
 
 impl<S: Scheme> View<S> {
@@ -118,6 +127,8 @@ impl<S: Scheme> View<S> {
             records: Vec::new(),
             conflicts: Vec::new(),
             messages: Vec::new(),
+            trusted_mints: BTreeMap::new(),
+            on_trust: BTreeSet::new(),
             evidence: BTreeMap::new(),
             created: BTreeMap::new(),
             known: BTreeSet::new(),
@@ -187,6 +198,18 @@ impl<S: Scheme> View<S> {
         self.evidence.values().map(|e| e.signer.clone()).collect()
     }
 
+    /// Trust `keys` to mint `schema`, defined by `def`, replacing whatever
+    /// was trusted for it: a mint by one of them is applied without the
+    /// budget it draws on. Mints already applied stay.
+    pub fn trust_mints(&mut self, def: Schema, keys: BTreeSet<Credential>) {
+        let id = def.id();
+        if keys.is_empty() {
+            self.trusted_mints.remove(&id);
+        } else {
+            self.trusted_mints.insert(id, (def, keys));
+        }
+    }
+
     /// Apply one signed record.
     pub fn apply(&mut self, rec: &Record) -> Result<Applied, Reject> {
         let id = rec.id();
@@ -242,6 +265,32 @@ impl<S: Scheme> View<S> {
             }
         }
 
+        // A mint by a key trusted for its schema, from a budget this view
+        // hasn't seen: its value is taken on that trust, and the budget
+        // state marked spent by it, so a second mint from it is evidence.
+        if let Op::Mint { budget, schema, amount, to, .. } = &rec.op {
+            if !self.unspent.contains_key(budget) {
+                if let Some(def) = self.trusted_mints.get(schema).filter(|(_, k)| k.contains(&rec.signer)).map(|(d, _)| d.clone()) {
+                    if *amount == 0 {
+                        return Err(Reject::Unbalanced);
+                    }
+                    self.schemas.entry(*schema).or_insert(def);
+                    self.check_per_holder(schema, *amount)?;
+                    let coin = Coin { state: rec.output(0), origin: rec.output(0), kind: Kind::Value, schema: *schema, amount: *amount, holder: to.clone(), hops: 0, history: vec![to.clone()] };
+                    self.spent.insert(*budget, Spent { record: rec.clone(), nym: nyms.remove(0) });
+                    self.on_trust.insert(*budget);
+                    self.created.insert(coin.state, self.records.len());
+                    self.unspent.insert(coin.state, coin);
+                    let t = self.totals.entry(*schema).or_default();
+                    t.minted += amount;
+                    t.issued += amount;
+                    self.known.insert(id);
+                    self.records.push(rec.clone());
+                    return Ok(Applied::Accepted);
+                }
+            }
+        }
+
         let inputs: Vec<Coin> = consumes
             .iter()
             .map(|s| {
@@ -260,9 +309,9 @@ impl<S: Scheme> View<S> {
             self.unspent.remove(state);
             self.spent.insert(*state, Spent { record: rec.clone(), nym });
         }
+        let at = self.records.len();
         for coin in effect.coins {
-            self.created.insert(coin.state, self.records.len());
-            self.unspent.insert(coin.state, coin);
+            self.create(coin, at);
         }
         if let Some(s) = effect.scope {
             self.scopes.insert(s.id, s);
@@ -286,6 +335,32 @@ impl<S: Scheme> View<S> {
         self.known.insert(id);
         self.records.push(rec.clone());
         Ok(Applied::Accepted)
+    }
+
+    /// Add a state created by the record at `at`. A budget state a mint
+    /// taken on trust already spent is now known: that mint stands on it,
+    /// not on trust, and its change is a budget again.
+    fn create(&mut self, coin: Coin, at: usize) {
+        let mut todo = vec![(coin, at)];
+        while let Some((c, at)) = todo.pop() {
+            let Some(sp) = self.spent.get(&c.state) else {
+                self.created.insert(c.state, at);
+                self.unspent.insert(c.state, c);
+                continue;
+            };
+            if !self.on_trust.remove(&c.state) {
+                continue;
+            }
+            let rec = sp.record.clone();
+            let Op::Mint { amount, change_to, .. } = &rec.op else { continue };
+            let t = self.totals.entry(c.schema).or_default();
+            t.issued -= amount;
+            if c.amount > *amount {
+                let by = self.created.get(&rec.output(0)).copied().unwrap_or(at);
+                let change = Coin { state: rec.output(1), origin: c.origin, kind: Kind::MintBudget, schema: c.schema, amount: c.amount - amount, holder: change_to.clone(), hops: 0, history: vec![change_to.clone()] };
+                todo.push((change, by));
+            }
+        }
     }
 
     /// Validate a record against its inputs and compute what it creates.
@@ -336,10 +411,13 @@ impl<S: Scheme> View<S> {
                 e.schema = Some(schema.clone());
                 e.totals = Some((sid, Totals { issued: *amount, ..Default::default() }));
             }
-            Op::Mint { amount, to, change_to, .. } => {
+            Op::Mint { schema, amount, to, change_to, .. } => {
                 let b = &inputs[0];
                 if b.kind != Kind::MintBudget {
                     return Err(Reject::WrongKind);
+                }
+                if b.schema != *schema {
+                    return Err(Reject::WrongSchema);
                 }
                 if *amount == 0 || *amount > b.amount {
                     return Err(Reject::Unbalanced);

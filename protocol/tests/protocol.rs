@@ -57,7 +57,7 @@ fn start_sequence(site: &mut Site, root: &P, clerk: &P, label: &str) -> Hash {
     let auth = site.view.genesis().rooting_capability();
     let issue = sign(&DevScheme, &root.key, &root.cred, Op::IssueBudget { authority: auth, schema: epoch_schema(label), amount: 1, to: clerk.cred.clone() });
     apply(site, &issue);
-    let mint = sign(&DevScheme, &clerk.key, &clerk.cred, Op::Mint { budget: issue.output(0), amount: 1, to: clerk.cred.clone(), change_to: clerk.cred.clone() });
+    let mint = sign(&DevScheme, &clerk.key, &clerk.cred, Op::Mint { budget: issue.output(0), schema: issue.op.issued_schema().unwrap(), amount: 1, to: clerk.cred.clone(), change_to: clerk.cred.clone() });
     apply(site, &mint);
     mint.output(0)
 }
@@ -89,7 +89,7 @@ impl World {
         assert!(self.site.know.add_ticket(&DevScheme, t));
     }
     fn mint_to(&mut self, p: &P, amount: u64) -> Hash {
-        let m = sign(&DevScheme, &self.minter.key, &self.minter.cred, Op::Mint { budget: self.cash_budget, amount, to: p.cred.clone(), change_to: self.minter.cred.clone() });
+        let m = sign(&DevScheme, &self.minter.key, &self.minter.cred, Op::Mint { budget: self.cash_budget, schema: self.site.view.coin(&self.cash_budget).unwrap().schema, amount, to: p.cred.clone(), change_to: self.minter.cred.clone() });
         apply(&mut self.site, &m);
         self.cash_budget = m.output(1);
         m.output(0)

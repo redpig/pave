@@ -58,7 +58,7 @@ fn offline_double_spend_with_ecdaa() {
     let schema = Schema { label: "test credit".into(), divisible: true, soft_expiry: Some(4), hard_expiry: Some(8), offline_transfers: Some(3), max_per_holder: None, sequence: None };
     let issue = sign(&scheme, &root.key, &root.cred, Op::IssueBudget { authority: base.genesis().rooting_capability(), schema, amount: 10, to: minter.cred.clone() });
     assert_eq!(base.apply(&issue), Ok(Applied::Accepted));
-    let mint = sign(&scheme, &minter.key, &minter.cred, Op::Mint { budget: issue.output(0), amount: 10, to: m.cred.clone(), change_to: minter.cred.clone() });
+    let mint = sign(&scheme, &minter.key, &minter.cred, Op::Mint { budget: issue.output(0), schema: issue.op.issued_schema().unwrap(), amount: 10, to: m.cred.clone(), change_to: minter.cred.clone() });
     assert_eq!(base.apply(&mint), Ok(Applied::Accepted));
     let coin = mint.output(0);
 

@@ -218,12 +218,14 @@ pub fn serve<S: Scheme>(view: &View<S>, know: &Knowledge, carries: &BTreeSet<Has
 pub fn absorb<S: Scheme>(view: &mut View<S>, know: &mut Knowledge, proofs: Vec<Proof>) {
     let mut data = Vec::new();
     let mut bundles = Vec::new();
+    let mut records = Vec::new();
     for p in proofs {
         match p {
             Proof::Records(recs) => {
                 for r in &recs {
                     let _ = view.apply(r);
                 }
+                records.extend(recs);
             }
             Proof::EpochData(d) => data.push(d),
             Proof::Evidence(e) => {
@@ -236,8 +238,16 @@ pub fn absorb<S: Scheme>(view: &mut View<S>, know: &mut Knowledge, proofs: Vec<P
         know.add_epoch_data(view, d);
     }
     // Kept only if epoch data now known commits to it.
+    let mut learned = false;
     for b in bundles {
-        know.add_bundle(b);
+        learned |= know.add_bundle(b);
+    }
+    // A new bundle may vouch for mints that came with it: take them now.
+    if learned {
+        crate::accept::refresh_mints(view, know);
+        for r in &records {
+            let _ = view.apply(r);
+        }
     }
 }
 

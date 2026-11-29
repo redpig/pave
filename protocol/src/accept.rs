@@ -222,17 +222,33 @@ pub fn worth<S: Scheme>(view: &View<S>, state: &Hash) -> Option<u64> {
 
 /// Every state in a coin's provenance, from its current state back to mint.
 pub fn ancestry<S: Scheme>(view: &View<S>, state: &Hash) -> BTreeSet<Hash> {
+    ancestry_until(view, state, |_| false)
+}
+
+/// As [`ancestry`], not going behind a record `stop` holds: a mint the
+/// trust bundle vouches for needs nothing older.
+pub fn ancestry_until<S: Scheme>(view: &View<S>, state: &Hash, stop: impl Fn(&pave_kernel::Record) -> bool) -> BTreeSet<Hash> {
     let mut out = BTreeSet::new();
     let mut todo = vec![*state];
     while let Some(s) = todo.pop() {
         if !out.insert(s) {
             continue;
         }
-        if let Some(rec) = view.creator(&s) {
+        if let Some(rec) = view.creator(&s).filter(|r| !stop(r)) {
             todo.extend(rec.op.consumes());
         }
     }
     out
+}
+
+/// Have `view` take mints of the gated schemas on the newest trust
+/// bundle's mint keys, without the budgets behind them.
+pub fn refresh_mints<S: Scheme>(view: &mut View<S>, know: &Knowledge) {
+    let Some(b) = know.trust() else { return };
+    for def in &b.schemas {
+        let keys = b.mints.iter().filter(|m| m.schema == def.id()).map(|m| m.holder.clone()).collect();
+        view.trust_mints(def.clone(), keys);
+    }
 }
 
 /// Should the holder of `state` be accepted as payment from `sender`?

@@ -42,9 +42,9 @@ proptest! {
         let schema = Schema { label: "credit".into(), divisible: true, soft_expiry: None, hard_expiry: None, offline_transfers: None, max_per_holder: None, sequence: None };
         let issue = sign(&DevScheme, &root_key, &root, Op::IssueBudget { authority: base.genesis().rooting_capability(), schema, amount: 100, to: root.clone() });
         base.apply(&issue).unwrap();
-        let m1 = sign(&DevScheme, &root_key, &root, Op::Mint { budget: issue.output(0), amount: 4, to: creds[0].clone(), change_to: root.clone() });
+        let m1 = sign(&DevScheme, &root_key, &root, Op::Mint { budget: issue.output(0), schema: issue.op.issued_schema().unwrap(), amount: 4, to: creds[0].clone(), change_to: root.clone() });
         base.apply(&m1).unwrap();
-        let m2 = sign(&DevScheme, &root_key, &root, Op::Mint { budget: m1.output(1), amount: 2, to: creds[1].clone(), change_to: root.clone() });
+        let m2 = sign(&DevScheme, &root_key, &root, Op::Mint { budget: m1.output(1), schema: issue.op.issued_schema().unwrap(), amount: 2, to: creds[1].clone(), change_to: root.clone() });
         base.apply(&m2).unwrap();
 
         let mut sites = [base.clone(), base];

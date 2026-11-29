@@ -210,7 +210,7 @@ impl Node {
         let s = self.view.scheme().clone();
         let clerk = s.credential(&op.clerk);
         let budget = sign(&s, &op.root, &op.root_cred, Op::IssueBudget { authority: self.town.genesis.rooting_capability(), schema: epoch_schema(&format!("dispatch {label}")), amount: 1, to: clerk.clone() });
-        let first = sign(&s, &op.clerk, &clerk, Op::Mint { budget: budget.output(0), amount: 1, to: clerk.clone(), change_to: clerk.clone() });
+        let first = sign(&s, &op.clerk, &clerk, Op::Mint { budget: budget.output(0), schema: budget.op.issued_schema().ok_or("not a budget")?, amount: 1, to: clerk.clone(), change_to: clerk.clone() });
         apply_ok(&mut self.view, &budget)?;
         apply_ok(&mut self.view, &first)?;
         let roll = Issuer::new();

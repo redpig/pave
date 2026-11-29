@@ -179,7 +179,7 @@ fn reports() {
     let op = town.operator.clone().unwrap();
     let s = town.view.scheme().clone();
     let rogue = pave_kernel::sign(&s, &op.root, &op.root_cred, Op::IssueBudget { authority: town.town.genesis.rooting_capability(), schema: pave_board::bulletin::post_schema(), amount: 1, to: op.root_cred.clone() });
-    let token = pave_kernel::sign(&s, &op.root, &op.root_cred, Op::Mint { budget: rogue.output(0), amount: 1, to: fresh.clone(), change_to: op.root_cred.clone() });
+    let token = pave_kernel::sign(&s, &op.root, &op.root_cred, Op::Mint { budget: rogue.output(0), schema: rogue.op.issued_schema().unwrap(), amount: 1, to: fresh.clone(), change_to: op.root_cred.clone() });
     alice.view.apply(&rogue).unwrap();
     alice.view.apply(&token).unwrap();
     alice.compose(&scope_r, &fresh, "reply", Some(issue), b"rogue".to_vec(), None).unwrap();

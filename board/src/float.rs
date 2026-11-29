@@ -13,9 +13,13 @@
 //!
 //! A float coin's hard expiry counts from its credential's ticket, and so
 //! does everything paid from it, so a float lives [`FLOAT_LIFE`] epochs:
-//! what's left then is retired, and the next payment refills. A coin's
-//! provenance carries its float's payouts since that refill, not every
-//! mint since the budget was issued.
+//! what's left then is retired, and the next payment refills.
+//!
+//! Once the town's published trust bundle names the mint key, a coin's
+//! provenance starts at the refill it was paid from: the mint and the
+//! float's payouts since. A wallet takes the mint on the bundle's key, as
+//! Briolette takes a token's base, without the budget chain behind it
+//! (`View::trust_mints`). Before the first bundle, it's the whole chain.
 
 use crate::node::{apply_ok, Node};
 use pave_kernel::hash::Hash;
@@ -35,8 +39,12 @@ impl Node {
     /// Town: trust `holder` to mint `schema`, in the trust bundle the next
     /// epoch publishes.
     pub fn trust_mint(&mut self, schema: &Hash, holder: &Credential) -> Result<(), String> {
+        let def = self.view.schema(schema).cloned().ok_or("an unknown schema")?;
         let op = self.operator.as_mut().ok_or("only the town sets what it trusts")?;
         op.trust.mints.push(MintKey { schema: *schema, holder: holder.clone(), until: None });
+        if !op.trust.schemas.iter().any(|s| s.id() == *schema) {
+            op.trust.schemas.push(def);
+        }
         self.save()
     }
 
@@ -120,7 +128,7 @@ impl Node {
             self.mine.insert(cred.clone());
             let s = self.view.scheme().clone();
             let op = self.operator.as_ref().unwrap();
-            let mint = pave_kernel::sign(&s, &op.minter, &op.minter_cred, Op::Mint { budget: op.cash_budget, amount, to: cred, change_to: op.minter_cred.clone() });
+            let mint = pave_kernel::sign(&s, &op.minter, &op.minter_cred, Op::Mint { budget: op.cash_budget, schema: *schema, amount, to: cred, change_to: op.minter_cred.clone() });
             let mint = self.guard(mint)?;
             apply_ok(&mut self.view, &mint)?;
             self.operator.as_mut().unwrap().cash_budget = mint.output(1);
@@ -133,7 +141,7 @@ impl Node {
                 .cloned()
                 .ok_or("the budget can't cover a refill")?;
             let cred = self.fresh()?;
-            let mint = self.signed(&budget.holder, Op::Mint { budget: budget.state, amount, to: cred, change_to: budget.holder.clone() })?;
+            let mint = self.signed(&budget.holder, Op::Mint { budget: budget.state, schema: budget.schema, amount, to: cred, change_to: budget.holder.clone() })?;
             apply_ok(&mut self.view, &mint)?;
             mint
         };

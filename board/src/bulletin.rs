@@ -612,7 +612,7 @@ impl Node {
         let mut records = vec![budget.clone()];
         let mut state = budget.output(0);
         for c in creds {
-            let m = self.guard(pave_kernel::sign(&s, &key, &me, Op::Mint { budget: state, amount: 1, to: c.clone(), change_to: me.clone() }))?;
+            let m = self.guard(pave_kernel::sign(&s, &key, &me, Op::Mint { budget: state, schema: post_schema().id(), amount: 1, to: c.clone(), change_to: me.clone() }))?;
             apply_ok(&mut self.view, &m)?;
             state = m.output(1);
             records.push(m);

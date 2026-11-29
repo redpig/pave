@@ -22,7 +22,7 @@ From [`kernel/`](../kernel) and [kernel.md](kernel.md).
 | **Basename signatures** | A signature with a basename yields a pseudonym: the same for one holder and one basename, unrelated across basenames. Two uses of one basename by one holder are linkable. |
 | **Scopes** | Places records are sent to, created under a shared capability with `create-scope`, with rules: who may send (`senders`: a capability to present), which schemas count, and a lifetime reference. A child is never looser than its parent. |
 | **Shared capabilities** | Rights held by a credential, narrowed with `Derive` and presented when sending. |
-| **Schemas and budgets** | A schema says how a kind of value behaves (divisible, expiry references, transfer limits). `IssueBudget` creates a mint right for one; `Mint` spends it. |
+| **Schemas and budgets** | A schema says how a kind of value behaves (divisible, expiry references, transfer limits). `IssueBudget` creates a mint right for one; `Mint` spends it and names the schema. A view can trust keys to mint a schema (`trust_mints`) and take their mints without the budget behind them. |
 | **Exclusive states** | Coins: `Transfer`, `Split` (zero-value parts prove possession), `Merge`, `Retire`. Each use of a state is a basename signature on that state, so using it twice is a conflict. |
 | **Conflicts and evidence** | Two records using one state are evidence against the signer, linkable to the signer's group, from the records alone. |
 | **Receipts** | The hash every `Transfer`, `Split`, `Merge` and `Send` commits to. Whatever the receipt commits to (terms, a statement, a content hash) is fixed by the signature. |
