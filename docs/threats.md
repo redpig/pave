@@ -121,7 +121,7 @@ We do not assume that any role behaves well (principle 10), that devices are tam
 | W6 | An agent driving a node exceeds its authority | A spending cap the node enforces, below the agent | Spend history in receipts | n/a (no agents) | Gap: per-session caps, or a sub-wallet funded with only what the agent may spend |
 | W7 | Running out of tickets offline, so the holder can't receive | Prefetched pool | Refill when online | Same | Built |
 | W8 | Reusing a credential, which links holdings | A fresh credential per holding, change and role | n/a | Same | Built |
-| W9 | A lost or destroyed wallet | n/a | Recovery (section 11) | Opt-in recovery binding | Gap |
+| W9 | A lost or destroyed wallet | n/a | Recovery (section 11) | Opt-in recovery binding | Built for town cash; Gap: ramp credit, whose expired backing goes to the reserve |
 | W10 | An interrupted payment: signed but never delivered | The payer keeps the signed record pending until the payee's signed acknowledgment; `resume` resends the same record and the payee acknowledges it again; the signing log refuses any other use of the coin | Evidence if the holder later re-signs | Deferred payments mark tokens `PENDING_SEND` | Built |
 | W11 | An app's keystore keeps old keys, so a stale copy of the state still opens | The app reports whether its keystore is rollback-resistant, and the wallet's class sets its terms ([phone-keys.md](phone-keys.md)); the library seals under a fresh key each save and asks for the old ones to be retired | Evidence, as W2 | n/a | Built (the C check: a stale copy is refused by a keystore that retires keys); Gap: an app's keystore isn't attested |
 | W12 | A malformed command or a bug panics inside an app | Every `pave_call` is caught: a panic becomes an error reply, not a crash across the C boundary | n/a | n/a | Built |
@@ -264,18 +264,18 @@ Specified roles, not yet built
 
 ## 11. Recovery
 
-Specified as a holder-created capability (spec C9), not yet built
+Built for the town's cash ([`board/src/recovery.rs`](../board/src/recovery.rs)), after Briolette's design. Nothing acts as the holder: the old coins are never spent for it, and their worth is paid afresh from the float
 
 **Attack surface:** recovery bindings; claims; the recovery pool; the old wallet if it comes back.
 
 | # | Attack | Prevent | React | Briolette | Status |
 |---|---|---|---|---|---|
-| RC1 | False loss claim against a live wallet | Recovery only after the coin and its ticket have expired, plus a cooling-off period | The live wallet revokes its binding during the cooling-off period | Same | Gap |
-| RC2 | Recover coins already spent | Expiry plus cooling-off gives honest holders time to swap | A spend after recovery conflicts with the recovery record, which is evidence | Fork detection; `RevokedCannotRecover` | Gap |
-| RC3 | Recover twice | A binding is consumed; a small list of recovered states | n/a | `NoDoubleRecovery` | Gap |
-| RC4 | The lost wallet comes back and spends | Its tickets are revoked after recovery | Evidence | Old wallet's group revoked | Gap |
-| RC5 | Binding spam | One binding per pseudonym per epoch | n/a | NAC epoch basename | Gap |
-| RC6 | The recovery service steals or mints | It holds no mint keys; it pays from a pool; it needs the delegate's proof | Its payouts are transfers, so they're public | Same | Gap |
+| RC1 | False loss claim against a live wallet | Recovery only after the coin is past its hard expiry plus a cooling-off period (`COOLING_OFF`), and only by the delegate the holder bound beforehand | The live wallet cancels its binding under the binding's pseudonym; only its holder can (`cancel_binding`) | Same | Built (`board/tests/recovery.rs`) |
+| RC2 | Recover coins already spent | A coin recovers only if still unspent in the town's view: swapped or paid on, it isn't the holder's | A dead coin can't be spent to wallets that honor expiry | Fork detection; `RevokedCannotRecover` | Built: the cooling-off gives an honest holder time to swap, which stops recovery |
+| RC3 | Recover twice | Recovered states are kept, and each is paid once; the swapper refuses them | n/a | `NoDoubleRecovery` | Built |
+| RC4 | The lost wallet comes back and spends | After a recovery the binding's pseudonym is held: no new tickets, and no swaps at the town's swapper, which needs standing against it | Evidence | Old wallet's group revoked | Built; Gap: holds stop new tickets and swaps, not offline payments from tickets still in date, though the recovered coins are already dead |
+| RC5 | Binding spam | One registration per binding id; holdings only under the binding's own pseudonym | n/a | NAC epoch basename | Partial: Gap: rate limits per access pseudonym |
+| RC6 | The recovery service steals or mints | It holds no mint keys; it pays from the town's float; it needs the delegate's signature | Its payouts are payments from the float, so they're public | Same | Built |
 | RC7 | Recovery acts as the holder | Nothing signs as a holder (principle 11); the binding is set up by the holder in advance | n/a | Opt-in binding | Modeled |
 | RC8 | Escrowed or disputed coins recovered out from under a counterparty | Coins under a pending claim are ineligible | n/a | Escrow tag | Gap |
 

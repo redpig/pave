@@ -117,7 +117,13 @@ impl Node {
 
     fn verdict(&mut self, state: &Hash, sender: &Credential) -> Verdict {
         let Ok(now) = self.epoch_now() else { return Verdict::Refuse("no epoch".into()) };
-        let cheats = cheat_list(&self.view);
+        // A coin recovered for its holder's new wallet is dead twice over.
+        if self.recovered(state) {
+            return Verdict::Refuse("recovered: its worth was paid to the holder's new wallet".into());
+        }
+        // Standing against known cheats, and against the pseudonyms the
+        // town holds (a recovered wallet's, those a chargeback ran through).
+        let cheats = self.refill_terms().map(|t| t.cheats).unwrap_or_else(|_| cheat_list(&self.view));
         if self.view.flagged().contains(sender) {
             return Verdict::Refuse("a known cheat".into());
         }

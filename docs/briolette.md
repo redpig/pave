@@ -58,7 +58,7 @@ Everything else pave takes from Briolette is design, not code, mapped below.
 | Area | Briolette | Pave | Status |
 |---|---|---|---|
 | **Root of trust** | The state signing key, installed out of band | The town's genesis and its `Town` record, handed over at enrollment; the epoch sequence's holder signs each epoch and its bundle | Same role. The clerk holding the sequence rotates through the bundle |
-| **Trust bundle** | `ExtendedEpochData`, committed by hash in each signed epoch: group, epoch, ticket and mint keys, class policies, epoch length, services | `TrustBundle`, committed by hash in each epoch's data: mint keys by schema, clerks with the epoch each was replaced, class ticket lifetimes | Built in part. Not yet: the registrar's groups, service addresses, carrying bundles in gossip proofs (sync carries them) |
+| **Trust bundle** | `ExtendedEpochData`, committed by hash in each signed epoch: group, epoch, ticket and mint keys, class policies, epoch length, services | `TrustBundle`, committed by hash in each epoch's data and carried by sync and gossip proofs: mint keys by schema, clerks with the epoch each was replaced, class ticket lifetimes, transfer groups, replaced access groups in their grace, service addresses | Built. A ramp's anchor commits to its hash |
 | **Mint trust** | By key, in the bundle; revocable by dropping the key | By key, in the bundle, for the gated schemas (cash, ramp credit); a dropped key's later mints are refused. Mints issue only to floats (`board/src/float.rs`) | Same |
 | **Treasury and pools** | Mint to a treasury on a long ticket; swappers and recovery hold pools | Floats: a mint issues only to its issuer's float, and everyone is paid from one | Same model, arrived at separately |
 | **Token lifetime** | `valid_until`, set by the mint in the base; historical tickets' expiry not checked | Soft expiry on the last hop; hard expiry from the first ticket's epoch | Differs: pave dates a coin by its first holder's ticket, so a float holding coins must rotate (`FLOAT_LIFE`) |
@@ -71,11 +71,11 @@ Everything else pave takes from Briolette is design, not code, mapped below.
 | **Gossip** | The epoch update, exchanged on every handshake | Two tiers: hints and proofs (`protocol/src/gossip.rs`) | Pave's is richer; it has no trust bundle to carry |
 | **Revocation** | Group bitfield; a window for history; pseudonyms challenged at the clerk and registrar | Revoked groups with their epoch and a window; standing proofs against the cheat list at refills and payments | Same aims. Pave proves non-revocation rather than being challenged, and keeps no map from pseudonym to device (principle 13) |
 | **Detection** | Tokenmap and validator, operator-run | A tokenmap is optional; any view makes evidence; a validator is a gap (V1) | Differs: pave detects at every meeting, not centrally |
-| **Eviction bound** | Detection + epoch + diameter + ticket lifetime, tested | Not stated. Pave's formal models cover gossip and revocation | **Missing as a stated bound** |
+| **Eviction bound** | Detection + epoch + diameter + ticket lifetime, tested | Detection, then the earlier of the evidence reaching every counterparty, or reaching the clerk plus the cheat's ticket life ([protocol.md](../spec/protocol.md), "The eviction bound") | Stated. Pave's standing stops a cheat at once wherever the evidence is, with no epoch needed |
 | **Merchant identity** | A fixed ticket certified with a tax id | Merchant tickets tagged with a licence, under a certified stable pseudonym (A7) | Same, plus a respend limit |
 | **KYC tags** | Tickets tagged with an out-of-band assertion | A per-purpose pseudonym tag on tickets | Same idea |
 | **Escrow** | An escrow tag, settled through the swapper | An escrow holder both parties choose (disputes) | Differs in mechanism |
-| **Recovery** | Opt-in binding; after expiry; paid from a pool | Gap (W9) | **Missing** |
+| **Recovery** | Opt-in binding; after expiry; paid from a pool | Opt-in binding under a pseudonym of its own; holdings registered under it; a delegate's claim pays dead coins' worth from the float; the pseudonym is then held (`board/src/recovery.rs`) | Same, without a tokenmap: the holder registers its holdings |
 | **Bridge** | Deposit to the depositor's ticket; federation co-signs; key registry anchored | Ramps: deposit to a fresh credential via the float; co-signers; the anchor commits to the ledger only | Differs: pave's anchor lacks the keys |
 | **Attestation** | Registrar checks a hardware chain | `board/src/attest.rs`, stricter (below) | Built |
 | **Decentralization** | Epoch contract, revocation registry, regional swaps with bonded pools | Activity-driven epochs; floats | Regional swaps missing |
@@ -90,15 +90,13 @@ Taken:
 
    See [protocol.md](../spec/protocol.md), "The trust bundle", and `board/tests/trust.rs`.
 2. **Ticket refresh,** keeping a ticket's credential and group.
+3. **The rest of the bundle:** the registrar's groups and classes' access keys rotate, service addresses are named, bundles travel in gossip proofs, and a ramp's anchor commits to the bundle.
+4. **An eviction bound** ([protocol.md](../spec/protocol.md), "The eviction bound").
+5. **Recovery** of town cash, from the float.
 
 Next:
-1. **The rest of the bundle:**
-   - the registrar's groups and the classes' access keys;
-   - service addresses;
-   - bundles carried in gossip proofs, not only in sync;
-   - a ramp's anchor committing to the bundle's hash, as the fork's bridge anchors its key registry.
-2. **A stated eviction bound,** from pave's own parameters: soft expiry and class lifetimes, the revocation window, the gossip tiers.
-3. **Recovery.** Briolette's design fits pave's floats directly: an opt-in binding registered before loss, recovery after the lost wallet's holdings expire, paid from a pool.
+1. **Retiring a rotated registrar's group,** once no record signed under it can still circulate, and moving the town's own role keys onto the new group.
+2. Recovery for ramp credit, whose expired backing goes to the reserve today.
 
 ## What else the fork has
 
