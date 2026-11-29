@@ -38,13 +38,14 @@ Ben is visiting for a long weekend. At the airport station he buys a three-day t
 | Several purchases | Taps to pay all weekend | Each payment's change is one more hop for his coin; after a few, his wallet swaps it with the ramp for a fresh one, online, in a moment | Built (`CardRamp::swap`); the wallet must be online now and then |
 | Café | "Pay $4.50 to Bean There, licence 2209" from the same wallet | An ordinary payment in the ramp's credit to a merchant invoice | Built |
 | Dinner | Pays a restaurant; tips the server | Two payments; the tip to the server's own key | Built |
+| Pay by card at checkout | Buys a pie to take home: "Pay $12.00 to licence 4471, by card $12.87" | A top-up that pays one purchase: the card payment's reference commits to the invoice, and the ramp pays the merchant straight from its float, keeping back the reserve and a service fee for the card payment. His balance isn't touched, and a chargeback names this purchase | Built (`CardRamp::claim_purchase`); the fee's fixed part makes it costly for a coffee (`sim/ramp_cost_sim.py`) |
 | Leaving | Sees "$11.20 left, expires in 7 days. Give it to a cause?" | What's left stays town credit. Visitors don't cash out. Expired, its backing goes to the reserve and back to the businesses as patronage | Expiry built; Gap: the wallet's warning, and giving a balance away |
 | Lost phone | "My phone died" at the agency counter | The agency revokes the old pass's serial and issues another on the same terms; the balance needs recovery | Pass built (`reissue_pass`); Gap: the balance's recovery (W9 in [threats.md](threats.md)) |
 | Card stolen? | If someone else loaded money with Ben's card, Ben charges it back with his bank as usual | The chargeback is traced to wherever the money went; a scam shop pays its own, an honest café's coverage pays for normal noise | Built |
 
 **Ben's whole experience** is a card payment, a green beep, and taps to pay. He never learns what an epoch is.
 
-**Run it:** `cargo run -p pave-ramp --example three_days` tells Ben's weekend as it runs: the card payment, the pass, two rides, coffee and dinner, the swap before brunch, what's left, and the businesses cashing out with a patronage refund.
+**Run it:** `cargo run -p pave-ramp --example three_days` tells Ben's weekend as it runs: the card payment, the pass, two rides, coffee and dinner, a pie paid by card at checkout, the swap before brunch, what's left, and the businesses cashing out with a patronage refund.
 
 **What the walk showed:**
 - **The pass** was the one piece the visitor relies on most and the one not built; it is now.

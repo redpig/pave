@@ -104,6 +104,7 @@ A town whose visitors pay by card has a ramp over a payment service provider ins
   The chargeback is traced from the depositor's credit. The part of a top-up kept back as reserve, and the town's fee, were never the depositor's to spend, so the reserve pays those. Value still in circulation is collected when a business cashes it out; credit nobody cashes out is never paid. What a business owes doesn't count as held until it's netted: a shop that took a scam's money and left may never pay.
 - **Counterclaims.** While a chargeback is open, a business can contest it under its trade key, and the ramp passes its evidence to the provider beside its own records. If the network finds for the cardholder anyway, that business can dispute its share ([disputes.md](disputes.md)). Ruled for it, the reserve takes the share on: what it owes is forgiven, and what it paid comes back as far as the reserve is free. The other way, a cardholder can name the payment it disputes (it must come from the charged-back top-up) and dispute it as a scam. Ruled so, that payment is its business's to pay, whatever its coverage. The ramp waits a few epochs (`dispute_window`) for the filing.
 
+- **Top-ups at checkout.** A payer can also pay one purchase by card as it checks out, as app and game stores do. Its wallet commits the card payment's reference to the merchant's invoice (its credential, memo and amount), and the ramp pays that invoice straight from its float. The card is charged the purchase plus the reserve and a service fee for the card payment (`purchase_bps` and `purchase_fixed`, the provider's own rate by default); what's left beyond the purchase goes to the treasury. Nothing is credited to the payer. The purchase is read back from the ramp's records, so it's paid once across a restart, and a card payment too small to pay its invoice goes back. A chargeback of it names its purchase as it opens, so the dispute is about that purchase, at a pop-up or anywhere, with no tracing through change. The fixed part of the fee makes checkout costly for small purchases; a preloaded balance pays it once.
 - **Funding the reserve.** What a top-up keeps back goes first to its own chargeback, so a young town's reserve has little free to cover anyone. The board lists accounts that may fund it (`funders`: the treasury's, an insurer's). A bank transfer from one, with the reserve's reference, is first-loss money: free to cover businesses, and never refunded to them as patronage, which refunds only what's beyond the target and the funding. A transfer from any other account goes back.
 - **Credit paid on.** A payee's wallet sees how card credit has travelled since a float paid it out: kept by its depositor (the credit and its change), paid on once, or more (`Node::travelled`). What its payer was itself paid is the payee's exposure: a chargeback would follow it there. A business sets a cap on that per payment, which its wallet enforces, and registers the same cap with the ramp. A share of a chargeback that reached it through someone else's payment is covered by the reserve in good faith, after its earned coverage and as far as the reserve is free, up to that cap; above it, the share is the business's own. The ramp reports the records of the people in the middle, the payers who passed on what they'd been paid. The town holds their pseudonyms: a refill needs standing against each, which only that wallet can't show, until the town clears it. Chargebacks land late, so this finds whoever is still around rather than stopping anything live.
 - **Double spends.** Two copies of a wallet can spend one coin offline at two businesses; the first to reach the ramp is paid, and the other holds a coin no one will take. That business claims for it, signed with its trade key and as the coin's holder. The ramp follows the coin back through the records it's given to the state spent twice, which it holds evidence of, finds whose card credit that was, and charges the card for the business, under the terms the cardholder accepted. The card is barred: its later top-ups aren't credited. If the charge is declined, the card owes the business, and its next top-up pays that, the rest going back to the card. A chargeback of the ramp's own charge is the reserve's.
@@ -119,6 +120,37 @@ The trust model is weaker than Bitcoin's. Co-signers can't co-sign a bank accoun
   - **Checked across the provenance.** A cap on one payment is beaten by splitting: five 1,000 coins sent to the merchant's own credentials each look fine at the next hop. So recipients check, from the records every payment carries, that nothing signed under a limited ticket spent more than its limit. The breach stays visible however many hops later, as revoked groups taint earlier hops.
   - **Large takings** go to a ramp or the town's swapper. Both retire what they take, so the limit doesn't bind them.
   - **Many small payments** are bounded by how many merchant tickets a shop holds, and those are rationed per epoch by its pseudonym. In a partition, what a shop can move offline is at most its limit times the tickets it got beforehand.
+
+## Design: mints that cite their backing
+
+*Not built: a direction, for discussion.*
+
+Floats bound what an online key can lose, but a ramp's budget key can still mint anything up to its budget, and the audit that catches it is after the fact. The aim is to make a ramp's minting deterministic. It wouldn't need a fixed pool, as Bitcoin's is; a mint compromise would stop being a worry because a mint can only do what an inflow already did.
+
+**The rule: every mint cites its backing.** A mint of a ramp's credit names what backs it, and only that:
+- **A deposit,** with an attestation anyone can check:
+  - for Bitcoin, an SPV proof (the block headers and a Merkle path) that the transaction paid the pool, with the deposit's commitment in its `OP_RETURN`;
+  - for a card or a bank, the provider's signature over the capture or transfer: its id, amount and reference.
+- **A retire record,** for a swap: the coin it replaces.
+
+Three checks then make the mint deterministic:
+1. **Exactly what came in:** the mint's amount is the backing's amount, less the reserve and the fee by the posted terms.
+2. **To whom it committed:** the deposit's commitment names the depositor's credential, or for a checkout top-up the merchant's invoice, so a mint paying anyone else is invalid on its face.
+3. **Once:** the backing's id is used up by the mint. A second mint citing it is a double use, made by the same signer, so the kernel's evidence catches it as it catches a double spend, with no new cryptography.
+
+A compromised mint key could then mint only what was really paid in, once, to whoever paid it. At worst it mints a deposit before the ramp does, which credits the same depositor. The town's budget stays as a second bound, but it's no longer the only one.
+
+**What it changes:**
+- **The kernel:** `Mint` consumes only its budget state today, so a deposit's id can't be the thing used up. The smallest change is an optional `backing` on `Mint`, used up like a state it consumes: never before seen, and usable once. That is a nullifier, and it extends invariant 6 (detectable conflict) from states to backings. The kernel needs no domain words: it treats the backing as opaque bytes.
+- **Acceptance:** checking an attestation is the recipient's choice, as expiry is. A wallet that can, such as a swapper, a co-signer, a ramp taking a cash-out, or an online wallet, verifies it. An offline wallet trusts the citation, which is safe enough because a mint citing a backing that doesn't check out is signed evidence against its key.
+- **Floats:** a backed mint needn't go through a float. It can pay the committed credential directly, so provenance is the mint alone again. Floats remain for credit created from nothing: enrollment grants, and the town's own issuance.
+- **Swaps:** the retire record must travel with the new coin for anyone to check it, which links the old coin's history to the new one. Swaps cut that link today, so this is a real tradeoff. Alternatives are a validator's signature over the retire, or checking only where value leaves.
+
+**Open questions:**
+- **Headers for Bitcoin:** where an offline wallet gets them. They could be checkpoints carried in the town's epoch data, which trusts the town's anchor, or the check could happen only online.
+- **Reorgs:** a reorg deeper than `min_conf` removes a backing after its credit is out, as today (RP2); the difference is that it's provable.
+- **The provider's signing key:** its rotation, and how a card network's chargeback, which reverses an attested capture, sits with a mint that was valid when made. The reversal machinery stays.
+- **Outflows:** whether the same rule should bind them, so that every payout cites the retire records it pays out. On Bitcoin the co-signers already check this.
 
 ## What's built and what isn't
 

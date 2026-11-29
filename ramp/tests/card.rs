@@ -1388,6 +1388,11 @@ fn a_purchase_tops_up_at_checkout() {
     let quote = ramp.purchase_quote("vic's card", 450);
     assert_eq!(quote, 502);
     assert_eq!((ramp.purchase_credit("vic's card", 502), ramp.purchase_credit("vic's card", 501)), (450, 449));
+    // And it's the least that pays, for any purchase.
+    for amount in [1, 99, 450, 1_234, 10_000, 99_999] {
+        let q = ramp.purchase_quote("vic's card", amount);
+        assert!(ramp.purchase_credit("vic's card", q) >= amount && ramp.purchase_credit("vic's card", q - 1) < amount, "{amount}");
+    }
     let cap = psp.top_up_with("vic's card", quote, c.0);
     ramp.claim_purchase(c, claim).unwrap();
     let ev = round(&mut ramp, &mut rampn, &mut psp, &mut town);
@@ -1397,6 +1402,13 @@ fn a_purchase_tops_up_at_checkout() {
     cafe.take_payment(&rec).unwrap();
     assert_eq!((common::held(&cafe, &schema), common::held(&vic, &schema)), (450, 0));
     assert_eq!(ramp.credited(&rampn, &psp, &cap).unwrap(), Some(payment), "the top-up's credit is the purchase");
+    // A second card payment for the same invoice goes back: one pays it.
+    let (claim, c) = vic.purchase_claim(&schema, &inv).unwrap();
+    let twice = psp.top_up_with("vic's card", quote, c.0);
+    ramp.claim_purchase(c, claim).unwrap();
+    let ev = round(&mut ramp, &mut rampn, &mut psp, &mut town);
+    assert!(ev.contains(&CardEvent::PurchaseRefunded { capture: twice.clone(), amount: quote }), "{ev:?}");
+    assert_eq!(ramp.credited(&rampn, &psp, &twice).unwrap(), None);
     // Once, across a restart: it's read from the ramp's records.
     drop(ramp);
     let mut ramp = CardRamp::load(&dir.join("card.state")).unwrap();

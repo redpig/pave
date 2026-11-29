@@ -858,12 +858,11 @@ impl CardRamp {
     /// What a payer's card is charged at checkout for a purchase of
     /// `amount`: the least that leaves `amount` to pay with.
     pub fn purchase_quote(&self, card: &str, amount: u64) -> u64 {
+        // Each unit charged adds at most a unit of credit, so stepping up
+        // by the shortfall never passes the least charge that pays.
         let mut c = amount + self.terms.purchase_fixed;
         while self.purchase_credit(card, c) < amount {
-            c += (amount - self.purchase_credit(card, c)).max(1);
-        }
-        while c > 0 && self.purchase_credit(card, c - 1) >= amount {
-            c -= 1;
+            c += amount - self.purchase_credit(card, c);
         }
         c
     }
@@ -886,19 +885,31 @@ impl CardRamp {
     /// to the card.
     fn purchase(&mut self, node: &mut Node, rails: &mut impl Rails, epoch: u32) -> Result<Vec<CardEvent>, String> {
         let mut ev = vec![];
-        for c in rails.captures()? {
-            let Some(claim) = self.purchases.get(&Hash(c.reference)).cloned() else { continue };
-            if self.purchased(node, &claim).is_some() || self.spends.refused.contains(&c.id) {
-                continue;
+        let captures = rails.captures()?;
+        // One card payment pays an invoice: the provider's first that
+        // leaves enough. Worked out afresh each time, so a restart agrees.
+        let mut payer: BTreeMap<pave_kernel::Credential, String> = BTreeMap::new();
+        for c in &captures {
+            if let Some(claim) = self.purchases.get(&Hash(c.reference)) {
+                if !self.spends.barred.contains(&c.card) && self.purchase_credit(&c.card, c.amount) >= claim.amount {
+                    payer.entry(claim.to.clone()).or_insert(c.id.clone());
+                }
             }
-            if self.spends.barred.contains(&c.card) {
+        }
+        for c in captures {
+            let Some(claim) = self.purchases.get(&Hash(c.reference)).cloned() else { continue };
+            if self.spends.refused.contains(&c.id) || self.spends.barred.contains(&c.card) {
                 continue;
             }
             let credit = self.purchase_credit(&c.card, c.amount);
-            if credit < claim.amount {
+            if credit < claim.amount || payer.get(&claim.to) != Some(&c.id) {
+                // Too little, or another card payment already pays it.
                 rails.refund(&c.id, c.amount)?;
                 self.spends.refused.insert(c.id.clone());
                 ev.push(CardEvent::PurchaseRefunded { capture: c.id, amount: c.amount });
+                continue;
+            }
+            if self.purchased(node, &claim).is_some() {
                 continue;
             }
             let mut parts = vec![(claim.amount, claim.to.clone())];
@@ -953,7 +964,8 @@ impl CardRamp {
     pub fn credited(&self, node: &Node, rails: &impl Rails, capture: &str) -> Result<Option<Hash>, String> {
         let Some(c) = rails.captures()?.into_iter().find(|c| c.id == capture) else { return Ok(None) };
         if let Some(claim) = self.purchases.get(&Hash(c.reference)) {
-            return Ok(self.purchased(node, claim));
+            // Only the card payment that paid it: one given back credited nothing.
+            return Ok(if self.spends.refused.contains(&c.id) { None } else { self.purchased(node, claim) });
         }
         Ok(node.ramp_credit(&self.info.schema, &deposit_receipt(&self.deposit(&c))))
     }

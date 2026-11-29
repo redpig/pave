@@ -16,6 +16,7 @@ Decisions behind the current [kernel](../spec/kernel.md) and [protocol](../spec/
 - **No conditionals or hashed timelocks.** They need agreed time and countersigning, and they can be attacked when the internet is down but the local network is up. The protocol uses proof of means (a zero-value split) and nested, salted receipt hashes instead. Escrow is just a holder both parties choose.
 - **A schema never says who accepts it.** It holds operation rules only, and each recipient chooses which schemas and roots it accepts. This keeps the system open.
 - **Holding is one level.** Every capability is held under a credential, itself a capability: a fresh randomized one (unlinkable) or a stable one the holder chooses to keep. Nothing nests deeper.
+- **Mints issue only to floats.** A mint pays nobody directly: it refills its issuer's float in bounded amounts, and everyone is paid from a float, as a swapper must be. An online key that pays people can lose at most its float, and a split's change kept by its holder isn't a hop, so floats don't deepen coins. Before this, swappers and ramps minted to holders, which the protocol said a swapper must never do.
 - **No roles in the axioms.** Registrars, ticket and epoch issuers, mints, swappers, validators and revokers are holders of particular capabilities. Whatever must hold goes into the presentation, so nothing depends on a role behaving well. Swappers are optional, a convenience so mints don't have to swap.
 - **Nothing acts as you.** Recovery is a capability each holder mints for itself. The kernel never becomes an identity provider.
 
@@ -61,6 +62,8 @@ Decisions behind the current [kernel](../spec/kernel.md) and [protocol](../spec/
 - **Known before the job.** Replies stay anonymous; the accepted worker shows its stable pseudonym (its trade key), and for a job that needs one, a roster's badge on that key. A pseudonym is the worker's own and carries reputation; a badge is a certification on it, so a bad record can't be shed. Which a job needs is the poster's choice: pave carries guilds and their absence alike, and doesn't decide what is regulated.
 
 ## Design notes not yet in the spec
+
+- **Mints that cite their backing.** A direction for making a ramp's minting deterministic: every mint names the attested deposit or retire record behind it, used up once like a state, so a compromised mint key can mint only what was paid in, to whoever paid it. It needs an optional nullifier on `Mint` in the kernel. See [ramps.md](../spec/ramps.md), "Design: mints that cite their backing".
 
 - **Roots of trust.** Enrollment can come from a government mobile ID (zero-knowledge proofs over ISO mdocs, for example Longfellow), a community (threshold issuance by mesh nodes, presence attestations, staked vouching), attested hardware, or a bonded provider account (low assurance). A one-time enrollment records a document-derived nullifier and binds a member secret, from which pseudonyms are derived per scope. Low-entropy document numbers are never hashed directly.
 - **Agents.** A delegated agent holds capabilities derived from its principal's and is bounded by them. A sovereign agent needs an attested hardware-backed key and earns its limits through a bond or task reputation. Attestation sources are accountable groups. Physical jobs need a human, and votes are one per person.
