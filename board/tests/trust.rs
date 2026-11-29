@@ -80,6 +80,11 @@ fn a_dropped_mint_key_mints_nothing_new() {
     assert!(matches!(bob.check(&after), Err(Refusal::UntrustedMint { holder, .. }) if holder == key), "{:?}", bob.check(&after));
     // What it minted before it was dropped stays good.
     assert_eq!(bob.check(&before), Ok(()));
+    // And a wallet that restarts still has the bundle.
+    bob.save().unwrap();
+    let bob2 = Node::load(&dir.join("bob")).unwrap();
+    assert_eq!(bob2.know.trust(), bob.know.trust());
+    assert!(matches!(bob2.check(&after), Err(Refusal::UntrustedMint { .. })));
     // The town's own cash is untouched.
     let mut carol = {
         let (pending, req) = PendingJoin::generate();

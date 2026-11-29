@@ -123,7 +123,7 @@ The trust model is weaker than Bitcoin's. Co-signers can't co-sign a bank accoun
 
 ## Design: the treasury enforces the backing
 
-*Partly built: mints go only to floats. The rest is a direction, for discussion.*
+*Partly built: mints go only to floats, and the trust bundle names the keys that may mint. The rest is a direction.*
 
 The aim is a ramp whose minting is deterministic. It wouldn't need a fixed pool, as Bitcoin's is, and a mint compromise would stop being a worry. That takes no kernel change. A mint already issues only to a float (`board/src/float.rs`), so the treasury holding it is every coin's first hop. The treasury is where the backing is enforced, and the records are where it's audited.
 
@@ -136,10 +136,10 @@ The aim is a ramp whose minting is deterministic. It wouldn't need a fixed pool,
    Each payout's receipt names its backing: a deposit's receipt does today, and a ramp swap's names the retired state. The treasury keeps a sealed log, as a co-signer does, and reads its own records, so a backing is never paid twice across a restart.
 3. **Wallets** take a ramp's credit only if its first hop is a treasury the town recognizes.
 
-**Recognizing the treasury.** A float is any mint's first holder, so a stolen budget key could mint to itself and pose as a treasury. The treasury's credentials must therefore be certified by the town, not by the mint key:
-- The treasury's tickets are tagged as the treasury of its ramp. The town's clerk issues them to a pseudonym the registrar certified, as it does merchant tickets.
-- A wallet checks that tag on the first holder after the mint, offline.
-- Coins minted anywhere else are refused, so a stolen mint key alone can only fill the treasury's float. The surplus sits there, unpaid and visible.
+**Trusting the mint: the trust bundle.** As in Briolette, mints are trusted by key ([`docs/briolette.md`](../docs/briolette.md)). Each epoch's data commits by hash to the town's trust bundle, which travels with the epoch and names the keys trusted to mint each gated schema: the town's cash minter and each ramp's budget key. A wallet refuses a coin of a gated schema minted by a key the bundle doesn't trust for a mint that late, dated by the float's ticket (`Refusal::UntrustedMint`). That's built. So:
+- **The budget key is the one to guard.** It signs only refills, rarely, so it can be kept cold.
+- **Its refills are public.** A refill is a mint record anyone can see, so one that wasn't asked for, or whose float pays out without backings, shows up on audit.
+- **The answer is to drop the key.** The town drops it from the bundle (`untrust_mint`), and from the next epoch every wallet that has the bundle refuses what it mints. Coins it minted before stay good.
 
 **The audit.** Anyone holding the records can check four things:
 - No backing was paid twice (`ramp_ledger`'s double credits, already).
@@ -148,15 +148,17 @@ The aim is a ramp whose minting is deterministic. It wouldn't need a fixed pool,
 - A swap is one-for-one against its retire record. The record stays with the treasury and the auditors, so no history travels with the new coin, and swaps keep cutting it.
 
 **What a compromise costs:**
-- **The mint key alone:** nothing. It can only add unpaid float.
-- **The treasury's key:** at most its float, paid against backings that don't check out. The records and the posted attestations prove it. The town revokes the treasury's certification, and wallets refuse coins from its tickets from then on, within the revocation window, as for any revoked group.
+- **The budget key:** what it mints until the town notices and drops it, which every refill makes visible.
+  - A thief who stockpiled tickets before the drop can date mints within their soft expiry, which caps how far back.
+  - After that, nothing new.
+- **The treasury's key:** at most its float, paid against backings that don't check out. The records and the posted attestations prove it.
 
-Compared with a nullifier on `Mint` in the kernel, a double payout here is an auditor's finding, with the records as proof, rather than kernel evidence that strips the key's standing everywhere at once. The answer is the town's: revoking the treasury's certification. That fits a certified, accountable role, and the kernel stays as it is.
+Compared with a nullifier on `Mint` in the kernel, a double payout here is an auditor's finding, with the records as proof, rather than kernel evidence that strips the key's standing everywhere at once. The answer is the town's: dropping the key from its trust bundle, as Briolette drops a mint key. That fits an accountable role, and the kernel stays as it is.
 
 **To build:**
-- tickets tagged as the treasury's, and the acceptance check on a coin's first hop;
 - the treasury's backing log;
-- attestations posted on the board, and an auditor's check against them.
+- attestations posted on the board, and an auditor's check against them;
+- the ramp's anchor committing to the trust bundle's hash, as the fork's bridge anchors its key registry.
 
 **Open questions:**
 - **Headers for Bitcoin,** so an auditor or a swapper can check SPV proofs: checkpoints in the town's epoch data, or a node of its own.
