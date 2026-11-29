@@ -123,7 +123,7 @@ The trust model is weaker than Bitcoin's. Co-signers can't co-sign a bank accoun
 
 ## Design: the treasury enforces the backing
 
-*Partly built: mints go only to floats, and the trust bundle names the keys that may mint. The rest is a direction.*
+*Built for the card ramp: mints go only to floats, the trust bundle names the keys that may mint, and the float is audited against the provider's attestations.*
 
 The aim is a ramp whose minting is deterministic. It wouldn't need a fixed pool, as Bitcoin's is, and a mint compromise would stop being a worry. That takes no kernel change. A mint already issues only to a float (`board/src/float.rs`), so the treasury holding it is every coin's first hop. The treasury is where the backing is enforced, and the records are where it's audited.
 
@@ -155,10 +155,13 @@ The aim is a ramp whose minting is deterministic. It wouldn't need a fixed pool,
 
 Compared with a nullifier on `Mint` in the kernel, a double payout here is an auditor's finding, with the records as proof, rather than kernel evidence that strips the key's standing everywhere at once. The answer is the town's: dropping the key from its trust bundle, as Briolette drops a mint key. That fits an accountable role, and the kernel stays as it is.
 
-**To build:**
-- the treasury's backing log;
-- attestations posted on the board, and an auditor's check against them;
-- the ramp's anchor committing to the trust bundle's hash, as the fork's bridge anchors its key registry.
+**Built:**
+- **The backing log** is the ramp's own records: a top-up or purchase is credited once, read back from them, as RP1 and RP13 already require.
+- **Attestations:** the provider signs each capture (`Rails::attest`), and the ramp publishes one per capture it credited (`CardRamp::attestations`), with a checkout top-up's claim.
+- **The audit:** `card::audit` checks every payment from the float, which must be either a top-up's credit or a purchase backed by a signed capture, or a swap backed by the retire of the coin it replaced, worth as much. Anything else is unbacked, such as a stolen key paying itself, as is an attestation the provider didn't sign.
+- **The anchor** commits to the trust bundle's hash.
+
+The auditor takes the reserve share an attestation states, so it checks that against the terms in force, which board resolutions make public. Posting attestations to a board, and the same audit for the Bitcoin ramp against SPV proofs, are still to build.
 
 **Open questions:**
 - **Headers for Bitcoin,** so an auditor or a swapper can check SPV proofs: checkpoints in the town's epoch data, or a node of its own.

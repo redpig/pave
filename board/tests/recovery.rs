@@ -44,6 +44,13 @@ fn a_lost_wallet_is_recovered() {
     // Bob can't slip his own coin in under her binding: it's not her key.
     assert_eq!(town.register_holdings(&bob.recovery_holdings(&binding, &cash)).unwrap(), 0);
 
+    // Before she loses it, she pays the 200 coin on to Bob: that one's
+    // his now, and the town sees it.
+    let c200 = alice.my_coins().into_iter().find(|c| c.amount == 200).unwrap().state;
+    let paid = alice.spend(c200, bob.receive().unwrap()).unwrap();
+    meet(&mut alice, &mut bob);
+    meet(&mut bob, &mut town);
+    assert!(town.view.coin(&paid).is_some());
     // Alice loses her phone. She enrolls a new wallet; Bob claims for it.
     let mut alice2 = join(&mut town, "alice2", &dir, &[]);
     let to = alice2.receive().unwrap();
@@ -55,12 +62,16 @@ fn a_lost_wallet_is_recovered() {
     assert!(town.recover(&eve.recovery_claim(&binding, &eves, &to)).unwrap_err().contains("delegate"));
     // Past hard expiry and the cooling-off, the coins are dead and recovered.
     let hard = town.view.schema(&cash).unwrap().hard_expiry.unwrap();
-    for _ in 0..hard + COOLING_OFF {
+    for _ in 0..hard {
+        town.roll_epoch(BTreeSet::new(), BTreeSet::new()).unwrap();
+    }
+    assert!(town.recover(&claim).unwrap_err().contains("not yet"), "dead, but in the cooling-off: time for an honest holder to swap");
+    for _ in 0..COOLING_OFF {
         town.roll_epoch(BTreeSet::new(), BTreeSet::new()).unwrap();
     }
     let pay = town.recover(&claim).unwrap();
     meet(&mut alice2, &mut town);
-    assert_eq!(alice2.view.coin(&pay.output(0)).map(|c| c.amount), Some(500));
+    assert_eq!(alice2.view.coin(&pay.output(0)).map(|c| c.amount), Some(300), "not the 200 she paid on");
     assert!(town.recover(&claim).unwrap_err().contains("nothing to recover"), "once");
 
     // Her old phone turns up. It can't swap the dead coins back, nor get

@@ -15,7 +15,7 @@ use pave_board::node::Node;
 use pave_kernel::hash::Hash;
 use pave_protocol::gossip;
 use pave_ramp::card::{
-    bond_reference, cashout_bytes, chargeback_subject, contest_bytes, register_bytes, resolution_bytes, share_subject, spend_claim, spend_claim_bytes, trade, cap_bytes, rekey_bytes, rekey_reference, reserve_reference, unbond_bytes, Board, CardEvent, CardRamp, CardTerms, Decision, Resolution, SimPsp, QUESTION, SHARE_QUESTION,
+    bond_reference, cashout_bytes, chargeback_subject, contest_bytes, register_bytes, resolution_bytes, share_subject, spend_claim, spend_claim_bytes, trade, cap_bytes, rekey_bytes, rekey_reference, reserve_reference, audit, unbond_bytes, Board, CardEvent, CardRamp, CardTerms, Decision, Resolution, SimPsp, QUESTION, SHARE_QUESTION,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1439,5 +1439,46 @@ fn a_purchase_tops_up_at_checkout() {
     // café's coin; the reserve and the fees were never credit.
     assert!(ev.contains(&CardEvent::Reversed { chargeback: cb.clone(), source: payment, amount: 450, scam: false }), "{ev:?}");
     assert!(ev.contains(&CardEvent::FromReserve { chargeback: cb, amount: 52 }), "{ev:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_float_is_audited_against_attestations() {
+    // Every payment from the ramp's float is backed: top-ups and a checkout
+    // purchase by captures the provider signed, a swap by the retire of the
+    // coin it replaced. A payment the ramp's key makes to itself, with no
+    // backing, shows up, as does an attestation the provider didn't sign.
+    let (dir, mut town, mut rampn, mut cafe, mut ramp, mut psp, _) = small_town("audit", CardTerms::new("Pine dollars", 1_000_000));
+    let schema = ramp.info.schema;
+    let mut vic = join(&mut town, "vic", &dir, &[]);
+    top_up_with(&mut ramp, &mut rampn, &mut psp, &mut town, &mut vic, "vic's card", 3_000);
+    meet(&mut vic, &mut rampn);
+    meet(&mut vic, &mut cafe);
+    let inv = cafe.invoice_in(schema, 450, Hash([1; 32])).unwrap();
+    let (claim, c) = vic.purchase_claim(&schema, &inv).unwrap();
+    psp.top_up_with("vic's card", ramp.purchase_quote("vic's card", 450), c.0);
+    ramp.claim_purchase(c, claim).unwrap();
+    round(&mut ramp, &mut rampn, &mut psp, &mut town);
+    // A swap of Vic's credit.
+    let held = common::held(&vic, &schema);
+    let swap = ramp.swap_invoice(&mut rampn, held).unwrap();
+    let rec = pay_record(&mut vic, &mut rampn, &swap);
+    let to = vic.receive().unwrap();
+    ramp.swap(&mut rampn, &rec, to).unwrap();
+    let key = psp.attest_key();
+    let atts = ramp.attestations(&rampn, &psp).unwrap();
+    assert_eq!(atts.len(), 2, "the top-up and the purchase");
+    assert_eq!(audit(&rampn, &ramp.info, &key, &atts), Default::default());
+    // The ramp's key, stolen, pays itself from the float.
+    let me = rampn.receive().unwrap();
+    let theft = rampn.pay_from_float(&schema, vec![(500, me)], Hash([9; 32]), ramp.info.float).unwrap();
+    let a = audit(&rampn, &ramp.info, &key, &atts);
+    assert_eq!(a.unbacked, vec![theft.id()]);
+    // An attestation the provider didn't sign is bad, and backs nothing.
+    let mut forged = atts[0].clone();
+    forged.capture.amount += 1;
+    let a = audit(&rampn, &ramp.info, &key, &[forged, atts[1].clone()]);
+    assert_eq!(a.bad, vec![atts[0].capture.id.clone()]);
+    assert!(a.unbacked.len() >= 2, "the top-up's credit is unbacked without it: {a:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }

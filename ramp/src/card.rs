@@ -104,6 +104,14 @@ pub trait Rails {
     fn charge(&mut self, card: &str, amount: u64, reference: &str) -> Result<Option<String>, String>;
     /// Give `amount` of a capture back to its card.
     fn refund(&mut self, capture: &str, amount: u64) -> Result<(), String>;
+    /// The provider's signature over a capture (`capture_bytes`): what the
+    /// ramp posts so anyone can check its credit was paid in.
+    fn attest(&self, capture: &Capture) -> Result<Vec<u8>, String>;
+}
+
+/// What a provider signs to attest a capture: its id, amount and reference.
+pub fn capture_bytes(c: &Capture) -> [u8; 32] {
+    hash_of("pave/ramp/card/capture/v1", &(&c.id, c.amount, &c.reference)).0
 }
 
 /// A payment service provider in memory, for tests: cardholders top up,
@@ -121,13 +129,20 @@ pub struct SimPsp {
     pub charges: Vec<(String, u64, String)>,
     /// Captures given back: capture, amount.
     pub refunds: Vec<(String, u64)>,
+    /// The provider's signing key, for attesting captures.
+    key: Option<bitcoin::secp256k1::SecretKey>,
     balance: i64,
     n: u32,
 }
 
 impl SimPsp {
     pub fn new() -> SimPsp {
-        SimPsp::default()
+        SimPsp { key: Some(bitcoin::secp256k1::SecretKey::new(&mut bitcoin::secp256k1::rand::thread_rng())), ..Default::default() }
+    }
+
+    /// The key the provider attests captures with, as it publishes it.
+    pub fn attest_key(&self) -> bitcoin::secp256k1::PublicKey {
+        self.key.expect("a provider made with SimPsp::new").public_key(&bitcoin::secp256k1::Secp256k1::new())
     }
 
     fn id(&mut self, kind: &str) -> String {
@@ -225,6 +240,12 @@ impl Rails for SimPsp {
         self.refunds.push((capture.into(), amount));
         self.balance -= amount as i64;
         Ok(())
+    }
+
+    fn attest(&self, capture: &Capture) -> Result<Vec<u8>, String> {
+        let key = self.key.ok_or("this provider has no attesting key")?;
+        let msg = bitcoin::secp256k1::Message::from_digest(capture_bytes(capture));
+        Ok(bitcoin::secp256k1::Secp256k1::new().sign_ecdsa(&msg, &key).serialize_der().to_vec())
     }
 }
 
@@ -1783,4 +1804,106 @@ impl CardRamp {
         ev.extend(self.patronage(node, rails, epoch)?);
         Ok(ev)
     }
+}
+
+/// A capture the ramp credited, with the provider's signature over it, and
+/// what's needed to see which credit it backs: the reserve share kept back
+/// when it was credited, and a checkout top-up's claim.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Attestation {
+    pub capture: Capture,
+    pub sig: Vec<u8>,
+    pub reserve_bps: u16,
+    pub purchase: Option<PurchaseClaim>,
+}
+
+/// What an audit of a ramp's float found.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Audit {
+    /// Payments from the float that no attestation or retire record backs.
+    pub unbacked: Vec<Hash>,
+    /// Attestations whose signature doesn't check, or that don't match.
+    pub bad: Vec<String>,
+}
+
+impl CardRamp {
+    /// The attestations the ramp posts: one per capture it credited, signed
+    /// by the provider.
+    pub fn attestations(&self, node: &Node, rails: &impl Rails) -> Result<Vec<Attestation>, String> {
+        let mut out = vec![];
+        for c in rails.captures()? {
+            if self.credited(node, rails, &c.id)?.is_none() {
+                continue;
+            }
+            let sig = rails.attest(&c)?;
+            let purchase = self.purchases.get(&Hash(c.reference)).cloned();
+            out.push(Attestation { reserve_bps: self.terms.reserve_bps, capture: c, sig, purchase });
+        }
+        Ok(out)
+    }
+}
+
+/// Anyone: audit a card ramp's float against its posted attestations. Every
+/// payment from the float must be backed: a top-up's credit by a capture the
+/// provider signed, a checkout purchase by its capture and claim, a swap by
+/// the retire of the coin it replaced, worth as much. Anything else, such as
+/// a stolen budget key paying itself, is unbacked.
+pub fn audit(node: &Node, info: &RampInfo, provider: &bitcoin::secp256k1::PublicKey, attests: &[Attestation]) -> Audit {
+    let secp = bitcoin::secp256k1::Secp256k1::verification_only();
+    let mut audit = Audit::default();
+    // What each backed receipt may pay out.
+    let mut backed: BTreeMap<Hash, u64> = BTreeMap::new();
+    for a in attests {
+        let msg = bitcoin::secp256k1::Message::from_digest(capture_bytes(&a.capture));
+        let ok = bitcoin::secp256k1::ecdsa::Signature::from_der(&a.sig).is_ok_and(|s| secp.verify_ecdsa(&msg, &s, provider).is_ok());
+        if !ok {
+            audit.bad.push(a.capture.id.clone());
+            continue;
+        }
+        let credit = a.capture.amount - a.capture.amount * a.reserve_bps as u64 / 10_000;
+        match &a.purchase {
+            Some(claim) if pave_board::ramp::purchase_commitment(&info.schema, claim) == Hash(a.capture.reference) => {
+                backed.insert(claim.memo, credit);
+            }
+            Some(_) => audit.bad.push(a.capture.id.clone()),
+            None => {
+                let d = Deposit { id: a.capture.id.clone(), amount: credit, commitment: Hash(a.capture.reference), confirmations: 0 };
+                backed.insert(deposit_receipt(&d), credit);
+            }
+        }
+    }
+    // Swaps: the retire of the coin each replaced.
+    for r in node.view.records() {
+        if let Op::Retire { state } = &r.op {
+            if let Some(v) = retired_worth(node, state) {
+                backed.insert(hash_of("pave/ramp/swap/v1", state), v);
+            }
+        }
+    }
+    let floats = node.float_states(&info.schema);
+    for r in node.view.records() {
+        let (from, receipt, paid) = match &r.op {
+            Op::Split { state, parts, receipt } => {
+                let to_float = parts.last().map(|(_, c)| c) == floats.get(state);
+                let paid: u64 = parts.iter().take(parts.len() - to_float as usize).map(|(a, _)| a).sum();
+                (*state, *receipt, paid)
+            }
+            Op::Transfer { state, receipt, .. } => (*state, *receipt, node.traced(state, &BTreeMap::new()).1),
+            _ => continue,
+        };
+        if !floats.contains_key(&from) {
+            continue;
+        }
+        match backed.get(&receipt) {
+            Some(v) if paid <= *v => {}
+            _ => audit.unbacked.push(r.id()),
+        }
+    }
+    audit
+}
+
+/// What a retired coin was worth, if this view knows it. A swap's receipt
+/// names the very state, so no other coin can stand in for it.
+fn retired_worth(node: &Node, state: &Hash) -> Option<u64> {
+    Some(node.traced(state, &BTreeMap::new()).1).filter(|v| *v > 0)
 }
