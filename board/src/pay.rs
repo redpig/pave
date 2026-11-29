@@ -126,7 +126,8 @@ impl Node {
             return Err("the invoice's ticket counts by another sequence".into());
         }
         let h = head(&self.view, seq).ok_or("no epoch for the clerk's sequence")?;
-        let schema = self.view.schema(&self.town.cash).ok_or("unknown cash schema")?;
+        // The ticket's soft expiry, by the invoice's own credit's schema.
+        let schema = self.view.schema(&inv.credit.unwrap_or(self.town.cash)).ok_or("unknown schema for the invoice's credit")?;
         if let Some(soft) = schema.soft_expiry {
             if h.number >= inv.ticket.ticket.epoch.saturating_add(soft) {
                 return Err("the invoice's ticket has expired".into());

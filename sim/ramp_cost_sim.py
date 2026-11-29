@@ -93,5 +93,26 @@ def circulation(fee):
     print("higher cash-out fee or a small fee per payment.")
 
 
+# The card ramp's defaults: the reserve kept back from each card payment.
+RESERVE = 0.02
+
+
+def checkout():
+    """A top-up at checkout pays one purchase, and passes the provider's fee
+    on to the payer as a service fee. What a purchase costs over its price,
+    paid that way and from a balance preloaded in one top-up (which pays
+    the fee once, shared over its purchases, and loses only the reserve)."""
+    print(f"\nAt checkout, the payer pays the reserve ({RESERVE:.0%}) and the card's fee ({CARD_SHARE:.1%} + {CARD_FIXED:.2f}) on each purchase.")
+    print(f"{'purchase':>9} {'charged at checkout':>20} {'over the price':>15} {'preloaded, free top-up':>23}")
+    for price in (3.0, 5.0, 15.0, 50.0, 150.0):
+        charged = (price + CARD_FIXED) / (1 - RESERVE - CARD_SHARE)
+        preload = price / (1 - RESERVE)
+        print(f"{price:>9.2f} {charged:>20.2f} {charged / price - 1:>15.1%} {preload / price - 1:>23.1%}")
+    print("The fixed part of the card's fee makes checkout cost 15% on a coffee and about 5% on")
+    print("a dinner, against the 2% reserve on a preloaded balance. Checkout suits larger")
+    print("purchases, and what's charged back always names its purchase; a balance suits small ones.")
+
+
 if __name__ == "__main__":
     main()
+    checkout()

@@ -139,6 +139,22 @@ fn main() {
     see("ben", &format!("\"Pay {} to {}\"", dollars(3_800), ben.merchant_of(&inv).unwrap()));
     pay(&mut ben, &mut diner, &inv);
 
+    say("A pie to take home, paid by card at checkout: one card payment, one purchase");
+    let inv = diner.merchant_invoice(Some(schema), 1_200, Hash([5; 32])).unwrap();
+    meet(&mut ben, &mut rampn);
+    let (claim, c) = ben.purchase_claim(&schema, &inv).unwrap();
+    let charged = ramp.purchase_quote("ben's visa", inv.amount);
+    psp.top_up_with("ben's visa", charged, c.0);
+    ramp.claim_purchase(c, claim).unwrap();
+    let before = held(&ben);
+    let (ds, e) = (rampn.disputes().0, rampn.epoch());
+    let payment = ramp.tick(&mut rampn, &mut psp, &ds, e).unwrap().into_iter().find_map(|e| match e { CardEvent::Purchased { payment, .. } => Some(payment), _ => None }).unwrap();
+    meet(&mut diner, &mut rampn);
+    diner.take_payment(&rampn.view.creator(&payment).cloned().unwrap()).unwrap();
+    see("ben", &format!("\"Pay {} to {}\": his card is charged {}, with the reserve and the card's fee", dollars(1_200), ben.merchant_of(&inv).unwrap(), dollars(charged)));
+    see("diner", &format!("paid {} by the ramp at once; Ben's balance stays {}", dollars(1_200), dollars(before)));
+    assert_eq!(held(&ben), before);
+
     say("Sunday brunch: his change is too deep to pass on, so his wallet swaps it first");
     let inv = cafe.merchant_invoice(Some(schema), 300, Hash([4; 32])).unwrap();
     meet(&mut ben, &mut cafe);
@@ -168,7 +184,7 @@ fn main() {
 
     say("The businesses cash out that night");
     let epoch = rampn.epoch();
-    for (b, amounts) in [(&mut agency, vec![2_500]), (&mut cafe, vec![450, 300]), (&mut diner, vec![3_800])] {
+    for (b, amounts) in [(&mut agency, vec![2_500]), (&mut cafe, vec![450, 300]), (&mut diner, vec![3_800, 1_200])] {
         meet(b, &mut rampn);
         for amount in amounts {
             let t = trade(b, &cashout_bytes(&schema, amount, epoch)).unwrap();

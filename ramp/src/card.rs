@@ -32,7 +32,7 @@ use pave_board::board::{contractor, Trade};
 use pave_board::dispute::{final_outcome, open_dispute, root_of, settled, Answer, Dispute};
 use pave_board::node::Node;
 use pave_board::pay::{Ack, Invoice};
-use pave_board::ramp::{deposit_receipt, Deposit, DepositClaim, RampInfo};
+use pave_board::ramp::{deposit_receipt, Deposit, DepositClaim, PurchaseClaim, RampInfo};
 use pave_board::vault::Keystore;
 use pave_kernel::hash::{encode, hash_of, Hash};
 use pave_kernel::{Op, Record, Scheme};
@@ -282,6 +282,13 @@ pub struct CardTerms {
     /// businesses, and never refunded to them as patronage.
     #[serde(default)]
     pub funders: Vec<String>,
+    /// The service fee on a top-up at checkout, which pays one purchase:
+    /// a share and a fixed part, as the provider charges the ramp for each
+    /// card payment.
+    #[serde(default)]
+    pub purchase_bps: u16,
+    #[serde(default)]
+    pub purchase_fixed: u64,
 }
 
 impl CardTerms {
@@ -292,7 +299,7 @@ impl CardTerms {
     /// a reserve of 5% of the credit outstanding or seven epochs of what it
     /// paid out.
     pub fn new(label: &str, budget: u64) -> CardTerms {
-        CardTerms { label: label.into(), budget, fee_bps: 100, reserve_bps: 200, allowance: 2_000, trailing: 7, new_account_hold: 1, coverage_bps: 100, dispute_window: 2, topup_bps: 0, enrollment_fee: 0, refund_period: 7, reserve_target_bps: 500, hold_epochs: 7, float: 100_000, max_cap: 5_000, funders: vec![] }
+        CardTerms { label: label.into(), budget, fee_bps: 100, reserve_bps: 200, allowance: 2_000, trailing: 7, new_account_hold: 1, coverage_bps: 100, dispute_window: 2, topup_bps: 0, enrollment_fee: 0, refund_period: 7, reserve_target_bps: 500, hold_epochs: 7, float: 100_000, max_cap: 5_000, funders: vec![], purchase_bps: 250, purchase_fixed: 30 }
     }
 }
 
@@ -600,6 +607,11 @@ pub enum CardEvent {
     /// What the reserve paid of a business's share in good faith: it
     /// reached the business through someone else's payment, within its cap.
     GoodFaith { business: Hash, amount: u64 },
+    /// A top-up at checkout paid its invoice: the merchant's coin.
+    Purchased { capture: String, payment: Hash },
+    /// A checkout top-up that couldn't pay its invoice (too little), given
+    /// back to the card.
+    PurchaseRefunded { capture: String, amount: u64 },
     /// The reserve funded from one of the town's funders' accounts.
     ReserveFunded { account: String, amount: u64 },
     /// A business's trade key replaced, confirmed by a transfer from this
@@ -646,6 +658,8 @@ struct SavedCard {
     keys: Keys,
     #[serde(default)]
     funded: Vec<(String, u64)>,
+    #[serde(default)]
+    purchases: Vec<(Hash, PurchaseClaim)>,
 }
 
 pub struct CardRamp {
@@ -681,6 +695,8 @@ pub struct CardRamp {
     pub keys: Keys,
     /// What each funder has put into the reserve.
     pub funded: BTreeMap<String, u64>,
+    /// Checkout top-ups' claims, by the commitment their payment carries.
+    purchases: BTreeMap<Hash, PurchaseClaim>,
     path: PathBuf,
     vault: std::sync::Mutex<Box<dyn Keystore>>,
 }
@@ -694,7 +710,7 @@ impl CardRamp {
         ramp_node.set_retires(true)?;
         let schema = town.issue_ramp_budget(&terms.label, terms.budget, holder.clone())?;
         let info = RampInfo { label: terms.label.clone(), schema, key: holder, fee_bps: terms.fee_bps, treasury, chain: "card".into(), pool: "the ramp's merchant account".into(), min_conf: 0, float: terms.float };
-        let r = CardRamp { info, terms, claims: BTreeMap::new(), businesses: BTreeMap::new(), cashouts: vec![], cases: vec![], reversals: vec![], shares: vec![], transfers: BTreeSet::new(), cards: BTreeMap::new(), losses: vec![], last_refund: 0, board: None, pending: vec![], adopted: 0, swaps: vec![], swapped: vec![], spends: Spends::default(), held: BTreeSet::new(), keys: Keys::default(), funded: BTreeMap::new(), path: path.into(), vault: std::sync::Mutex::new(Box::new(keystore(path)?)) };
+        let r = CardRamp { info, terms, claims: BTreeMap::new(), businesses: BTreeMap::new(), cashouts: vec![], cases: vec![], reversals: vec![], shares: vec![], transfers: BTreeSet::new(), cards: BTreeMap::new(), losses: vec![], last_refund: 0, board: None, pending: vec![], adopted: 0, swaps: vec![], swapped: vec![], spends: Spends::default(), held: BTreeSet::new(), keys: Keys::default(), funded: BTreeMap::new(), purchases: BTreeMap::new(), path: path.into(), vault: std::sync::Mutex::new(Box::new(keystore(path)?)) };
         r.save()?;
         Ok(r)
     }
@@ -724,6 +740,7 @@ impl CardRamp {
             held: s.held.into_iter().collect(),
             keys: s.keys,
             funded: s.funded.into_iter().collect(),
+            purchases: s.purchases.into_iter().collect(),
             path: path.into(),
             vault: std::sync::Mutex::new(Box::new(vault)),
         })
@@ -752,6 +769,7 @@ impl CardRamp {
             held: self.held.iter().copied().collect(),
             keys: self.keys.clone(),
             funded: self.funded.iter().map(|(a, v)| (a.clone(), *v)).collect(),
+            purchases: self.purchases.iter().map(|(h, c)| (*h, c.clone())).collect(),
         };
         write_sealed(&mut **self.vault.lock().unwrap(), &self.path, &encode(&s))
     }
@@ -821,6 +839,80 @@ impl CardRamp {
         Deposit { id: c.id.clone(), amount: c.amount - self.reserve(c.amount), commitment: Hash(c.reference), confirmations: 0 }
     }
 
+    /// A payer at checkout hands over the claim its card payment's
+    /// reference names.
+    pub fn claim_purchase(&mut self, commitment: Hash, claim: PurchaseClaim) -> Result<(), String> {
+        self.purchases.insert(commitment, claim);
+        self.save()
+    }
+
+    /// What a checkout top-up from `card` leaves to pay with, of a card
+    /// payment of `charged`: less the reserve kept back, the service fee,
+    /// and the enrollment fee if it's the card's first.
+    pub fn purchase_credit(&self, card: &str, charged: u64) -> u64 {
+        let fee = charged * self.terms.purchase_bps as u64 / 10_000 + self.terms.purchase_fixed;
+        let enroll = if self.cards.get(card).is_none_or(|v| v.is_empty()) { self.terms.enrollment_fee } else { 0 };
+        charged.saturating_sub(self.reserve(charged) + fee + enroll)
+    }
+
+    /// What a payer's card is charged at checkout for a purchase of
+    /// `amount`: the least that leaves `amount` to pay with.
+    pub fn purchase_quote(&self, card: &str, amount: u64) -> u64 {
+        let mut c = amount + self.terms.purchase_fixed;
+        while self.purchase_credit(card, c) < amount {
+            c += (amount - self.purchase_credit(card, c)).max(1);
+        }
+        while c > 0 && self.purchase_credit(card, c - 1) >= amount {
+            c -= 1;
+        }
+        c
+    }
+
+    /// The merchant's coin a checkout top-up paid, read from the ramp's
+    /// records: a payment from its float to the claim's invoice, with its
+    /// memo.
+    fn purchased(&self, node: &Node, claim: &PurchaseClaim) -> Option<Hash> {
+        let floats = node.float_states(&self.info.schema);
+        node.view.records().iter().find_map(|r| match &r.op {
+            Op::Split { state, parts, receipt } if floats.contains_key(state) && *receipt == claim.memo && parts.first().is_some_and(|(_, to)| *to == claim.to) => Some(r.output(0)),
+            Op::Transfer { state, to, receipt } if floats.contains_key(state) && *receipt == claim.memo && *to == claim.to => Some(r.output(0)),
+            _ => None,
+        })
+    }
+
+    /// Pay each captured checkout top-up's invoice from the float, once:
+    /// what it leaves after the reserve and fees to the merchant, the rest
+    /// of the credit to the treasury. One that leaves too little goes back
+    /// to the card.
+    fn purchase(&mut self, node: &mut Node, rails: &mut impl Rails, epoch: u32) -> Result<Vec<CardEvent>, String> {
+        let mut ev = vec![];
+        for c in rails.captures()? {
+            let Some(claim) = self.purchases.get(&Hash(c.reference)).cloned() else { continue };
+            if self.purchased(node, &claim).is_some() || self.spends.refused.contains(&c.id) {
+                continue;
+            }
+            if self.spends.barred.contains(&c.card) {
+                continue;
+            }
+            let credit = self.purchase_credit(&c.card, c.amount);
+            if credit < claim.amount {
+                rails.refund(&c.id, c.amount)?;
+                self.spends.refused.insert(c.id.clone());
+                ev.push(CardEvent::PurchaseRefunded { capture: c.id, amount: c.amount });
+                continue;
+            }
+            let mut parts = vec![(claim.amount, claim.to.clone())];
+            if credit > claim.amount {
+                parts.push((credit - claim.amount, self.info.treasury.clone()));
+            }
+            let rec = node.pay_from_float(&self.info.schema, parts, claim.memo, self.info.float)?;
+            self.cards.entry(c.card.clone()).or_default().push((epoch, credit));
+            ev.push(CardEvent::Purchased { capture: c.id, payment: rec.output(0) });
+        }
+        self.save()?;
+        Ok(ev)
+    }
+
     /// A depositor hands over the claim its top-up's reference names.
     pub fn claim(&mut self, commitment: Hash, claim: DepositClaim) -> Result<(), String> {
         self.claims.insert(commitment, claim);
@@ -860,6 +952,9 @@ impl CardRamp {
     /// The depositor's coin a captured top-up credited, from the ramp's records.
     pub fn credited(&self, node: &Node, rails: &impl Rails, capture: &str) -> Result<Option<Hash>, String> {
         let Some(c) = rails.captures()?.into_iter().find(|c| c.id == capture) else { return Ok(None) };
+        if let Some(claim) = self.purchases.get(&Hash(c.reference)) {
+            return Ok(self.purchased(node, claim));
+        }
         Ok(node.ramp_credit(&self.info.schema, &deposit_receipt(&self.deposit(&c))))
     }
 
@@ -1568,6 +1663,12 @@ impl CardRamp {
             let i = self.case(&cb);
             if fresh {
                 let credit = self.credited(node, rails, &cb.payment)?;
+                // A checkout top-up names its purchase: the payment it made
+                // is the one in dispute, from when the chargeback opened.
+                let at_checkout = rails.captures()?.into_iter().any(|c| c.id == cb.payment && self.purchases.contains_key(&Hash(c.reference)));
+                if let (true, Some(p)) = (at_checkout, credit) {
+                    self.cases[i].named = Some((p, epoch));
+                }
                 rails.respond(&cb.id, &encode(&("pave/ramp/card/evidence/v1", &cb.payment, credit)))?;
                 ev.push(CardEvent::Answered(cb.id.clone()));
             }
@@ -1662,6 +1763,7 @@ impl CardRamp {
     pub fn tick(&mut self, node: &mut Node, rails: &mut impl Rails, disputes: &BTreeMap<Hash, Dispute>, epoch: u32) -> Result<Vec<CardEvent>, String> {
         let mut ev = self.in_force(epoch)?;
         ev.extend(self.refuse_barred(node, rails)?);
+        ev.extend(self.purchase(node, rails, epoch)?);
         ev.extend(self.scan(node, &*rails, epoch)?.iter().map(|r| CardEvent::Credited(r.id())));
         ev.extend(self.bonds(rails, epoch)?);
         ev.extend(self.follow(node, rails, disputes, epoch)?);

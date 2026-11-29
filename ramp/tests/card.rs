@@ -1368,3 +1368,64 @@ fn a_funded_reserve_covers_a_young_town() {
     assert!(!ev.iter().any(|e| matches!(e, CardEvent::Patronage { .. })), "{ev:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_purchase_tops_up_at_checkout() {
+    // Vic has no balance and pays the café's 450 by card at checkout. The
+    // card is charged the purchase plus the reserve and a service fee for
+    // the card payment; the ramp pays the café's invoice straight from its
+    // float. Nothing is credited to Vic, and a chargeback names the
+    // purchase by itself.
+    let (dir, mut town, mut rampn, mut cafe, mut ramp, mut psp, _) = small_town("checkout", CardTerms::new("Pine dollars", 1_000_000));
+    let schema = ramp.info.schema;
+    let mut vic = join(&mut town, "vic", &dir, &[]);
+    meet(&mut vic, &mut rampn);
+    meet(&mut vic, &mut cafe);
+    let inv = cafe.invoice_in(schema, 450, Hash([1; 32])).unwrap();
+    let (claim, c) = vic.purchase_claim(&schema, &inv).unwrap();
+    assert!(vic.purchase_claim(&town.town.cash, &inv).is_err(), "only for an invoice in the ramp's credit");
+    // 2% kept back and 2.5% + 30 for the card payment: 502 leaves 450.
+    let quote = ramp.purchase_quote("vic's card", 450);
+    assert_eq!(quote, 502);
+    assert_eq!((ramp.purchase_credit("vic's card", 502), ramp.purchase_credit("vic's card", 501)), (450, 449));
+    let cap = psp.top_up_with("vic's card", quote, c.0);
+    ramp.claim_purchase(c, claim).unwrap();
+    let ev = round(&mut ramp, &mut rampn, &mut psp, &mut town);
+    let payment = ev.iter().find_map(|e| match e { CardEvent::Purchased { capture, payment } if *capture == cap => Some(*payment), _ => None }).expect("paid");
+    meet(&mut cafe, &mut rampn);
+    let rec = rampn.view.creator(&payment).cloned().unwrap();
+    cafe.take_payment(&rec).unwrap();
+    assert_eq!((common::held(&cafe, &schema), common::held(&vic, &schema)), (450, 0));
+    assert_eq!(ramp.credited(&rampn, &psp, &cap).unwrap(), Some(payment), "the top-up's credit is the purchase");
+    // Once, across a restart: it's read from the ramp's records.
+    drop(ramp);
+    let mut ramp = CardRamp::load(&dir.join("card.state")).unwrap();
+    assert!(!round(&mut ramp, &mut rampn, &mut psp, &mut town).iter().any(|e| matches!(e, CardEvent::Purchased { .. })));
+    // A card payment too small to pay its invoice goes back.
+    let inv2 = cafe.invoice_in(schema, 300, Hash([2; 32])).unwrap();
+    meet(&mut vic, &mut cafe);
+    let (claim, c) = vic.purchase_claim(&schema, &inv2).unwrap();
+    let short = psp.top_up_with("vic's card", 300, c.0);
+    ramp.claim_purchase(c, claim).unwrap();
+    let ev = round(&mut ramp, &mut rampn, &mut psp, &mut town);
+    assert!(ev.contains(&CardEvent::PurchaseRefunded { capture: short.clone(), amount: 300 }), "{ev:?}");
+    assert!(psp.refunds.contains(&(short, 300)));
+    // Vic charges the purchase back. It's named at once: the dispute is
+    // about this purchase, and he has the dispute window to file one.
+    let cb = psp.charge_back(&cap, 502);
+    round(&mut ramp, &mut rampn, &mut psp, &mut town);
+    assert_eq!(ramp.cases.iter().find(|c| c.chargeback == cb).unwrap().named.map(|n| n.0), Some(payment));
+    psp.decide(&cb, Decision::Lost);
+    assert!(!round(&mut ramp, &mut rampn, &mut psp, &mut town).iter().any(|e| matches!(e, CardEvent::Reversed { .. })), "not before the window");
+    let mut ev = vec![];
+    for _ in 0..ramp.terms.dispute_window {
+        let mut all: Vec<&mut Node> = vec![&mut rampn];
+        next_epoch(&mut town, &mut all);
+        ev.extend(round(&mut ramp, &mut rampn, &mut psp, &mut town));
+    }
+    // None filed: the purchase is reversed the ordinary way, from the
+    // café's coin; the reserve and the fees were never credit.
+    assert!(ev.contains(&CardEvent::Reversed { chargeback: cb.clone(), source: payment, amount: 450, scam: false }), "{ev:?}");
+    assert!(ev.contains(&CardEvent::FromReserve { chargeback: cb, amount: 52 }), "{ev:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

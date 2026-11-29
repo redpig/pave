@@ -90,6 +90,23 @@ pub fn deposit_commitment(schema: &Hash, claim: &DepositClaim) -> Hash {
     )
 }
 
+/// A top-up at checkout: the card pays the invoice itself. The ramp pays
+/// the merchant's invoice credential straight from its float, so the
+/// purchase and the top-up are one payment, and a chargeback ties to it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PurchaseClaim {
+    /// The invoice's credential, its memo and its amount.
+    pub to: Credential,
+    pub memo: Hash,
+    pub amount: u64,
+    pub nonce: [u8; 16],
+}
+
+/// The reference a checkout top-up carries: 32 bytes.
+pub fn purchase_commitment(schema: &Hash, claim: &PurchaseClaim) -> Hash {
+    hash_of("pave/ramp/purchase/v1", &(schema, &claim.to, &claim.memo, claim.amount, &claim.nonce))
+}
+
 /// A confirmed deposit, as the outside system shows it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Deposit {
@@ -177,6 +194,19 @@ impl Node {
         apply_ok(&mut self.view, &rec)?;
         self.save()?;
         Ok(id)
+    }
+
+    /// Payer at checkout: a claim that pays the invoice `inv` straight from
+    /// a top-up, and the commitment the card payment carries. The invoice
+    /// must be in the ramp's credit, `schema`.
+    pub fn purchase_claim(&mut self, schema: &Hash, inv: &crate::pay::Invoice) -> Result<(PurchaseClaim, Hash), String> {
+        if inv.credit != Some(*schema) {
+            return Err("the invoice isn't in this ramp's credit".into());
+        }
+        self.check_invoice(inv)?;
+        let claim = PurchaseClaim { to: inv.to.clone(), memo: inv.memo, amount: inv.amount, nonce: rand::random() };
+        let c = purchase_commitment(schema, &claim);
+        Ok((claim, c))
     }
 
     /// Depositor: a fresh credential to be credited, and the commitment to
