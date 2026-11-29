@@ -122,6 +122,10 @@ pub struct GroupKey {
     #[serde(with = "serde_bytes")]
     pub group: Vec<u8>,
     pub until: u32,
+    /// No longer trusted at all: every coin a member of it signed for is
+    /// past its hard expiry.
+    #[serde(default)]
+    pub dropped: bool,
 }
 
 /// A class's access-credential group key, accepted until an epoch.

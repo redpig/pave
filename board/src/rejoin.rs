@@ -1,7 +1,6 @@
 //! Rejoining after the town rotates its registrar (docs/briolette.md;
 //! Briolette rotates transfer-credential groups). The old group stays
-//! trusted for the signatures already made under it: coins no longer need
-//! it, but the epoch sequence and board scopes signed at genesis still do.
+//! trusted for the signatures already made under it, until it's dropped.
 //! Its members' credentials get
 //! tickets only before the epoch the trust bundle names
 //! ([`pave_protocol::GroupKey`]). So a registrar key that leaks after its
@@ -16,6 +15,13 @@
 //! - **Two keys.** The wallet's new key takes every fresh credential; its
 //!   old one stays to spend what it already holds. Those coins pass on, or
 //!   swap, as any coin does while its ticket lasts.
+//! - **Dropped.** The town's role keys are in a group of their own, so none
+//!   is in the old one. Once every coin an old-group member signed for is
+//!   past its hard expiry, the town drops the group ([`Node::drop_group`])
+//!   and wallets stop trusting it at all. A coin of a schema with no hard
+//!   expiry (a parcel, a pass) still in an old-group member's history then
+//!   checks for no newcomer: its holder moves it on before the group's last
+//!   epoch.
 
 use crate::node::Node;
 use pave_kernel::hash::{encode, hash_of};
@@ -71,6 +77,29 @@ impl Node {
     pub(crate) fn retired_hop(&self, state: &pave_kernel::hash::Hash) -> Option<Credential> {
         let coin = self.view.coin(state)?;
         coin.history.iter().find(|c| self.know.tickets.get(*c).is_some_and(|t| !self.ticketable(c, t.ticket.epoch))).cloned()
+    }
+
+    /// Town: drop a replaced group outright, once every coin its members
+    /// signed for is past its hard expiry: the group's last ticket epoch,
+    /// plus the longest a coin a ticket received can then live (the gated
+    /// schemas' soft and hard expiry). The next bundle says so, and wallets
+    /// stop trusting the group for anything.
+    pub fn drop_group(&mut self, group: &[u8]) -> Result<(), String> {
+        let now = self.epoch_now()?;
+        let op = self.operator.as_ref().ok_or("only the town drops its groups")?;
+        let g = op.trust.old_groups.iter().find(|g| g.group == group).ok_or("not a group the town replaced")?;
+        let life = op.trust.schemas.iter().map(|s| s.soft_expiry.unwrap_or(0) + s.hard_expiry.unwrap_or(0)).max().unwrap_or(0);
+        if now < g.until + life {
+            return Err(format!("not yet: coins its members signed for may live until epoch {}", g.until + life));
+        }
+        let op = self.operator.as_mut().unwrap();
+        for g in op.trust.old_groups.iter_mut().filter(|g| g.group == group) {
+            g.dropped = true;
+        }
+        op.trust.groups.retain(|g| g != group);
+        self.town.groups.retain(|g| g != group);
+        self.refresh_groups();
+        self.save()
     }
 
     /// Member: ask to rejoin the town's newest group, with standing against

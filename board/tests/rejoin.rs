@@ -62,14 +62,20 @@ fn a_replaced_group_rejoins_before_its_last_epoch() {
     let mut town = Node::init_town(&dir.join("town"), "test").unwrap();
     let mut alice = join(&mut town, "alice", &dir, &[300]);
     let mut bob = join(&mut town, "bob", &dir, &[100]);
+    // The clerk rotates first: its new key is a role key too, and stays
+    // good once the members' old group is dropped.
+    town.rotate_clerk().unwrap();
+    roll(&mut town);
     let old = town.town.group_public_key.clone();
     const GRACE: u32 = 2;
     let new = town.rotate_registrar(GRACE).unwrap();
     roll(&mut town);
     let last = town.know.trust().unwrap().old_groups.iter().find(|g| g.group == old).unwrap().until;
-    // The town's own fresh credentials are in the new group from now on.
+    // The town's role keys are in a group of their own: the rotation moves none.
+    let roles = town.operator.as_ref().unwrap().roles.group_public_key.clone();
+    assert!(roles != old && roles != new);
     let own = pave_kernel::Scheme::credential(town.view.scheme(), &town.key);
-    assert_eq!(town.view.scheme().group_of(&own.0), Some(&new));
+    assert_eq!(town.view.scheme().group_of(&own.0), Some(&roles));
 
     // Alice rejoins. Two requests carry the same pseudonym: once only.
     meet(&mut alice, &mut town);
@@ -145,5 +151,38 @@ fn a_replaced_group_rejoins_before_its_last_epoch() {
     meet(&mut bob, &mut town);
     let q = town.quote(&bob.quote_request(late_coin, &town.refill_terms().unwrap().cheats).unwrap()).unwrap();
     assert!(matches!(&q.verdict, pave_board::swap::Verdict::Refuse(e) if e.contains("replaced")), "{:?}", q.verdict);
+
+    // Once every coin an old-group member signed for is dead, the town
+    // drops the group: not before.
+    let life = town.view.schema(&town.town.cash).map(|s| s.soft_expiry.unwrap_or(0) + s.hard_expiry.unwrap_or(0)).unwrap();
+    assert!(town.drop_group(&old).unwrap_err().contains("not yet"));
+    while now(&town) < last + life {
+        roll(&mut town);
+    }
+    let bob_sig = {
+        let c = pave_kernel::Scheme::credential(bob.view.scheme(), &bob.key);
+        (c.clone(), pave_kernel::Scheme::sign(bob.view.scheme(), &bob.key, &c, b"hello", None))
+    };
+    assert!(pave_kernel::Scheme::verify(alice.view.scheme(), &bob_sig.0, b"hello", None, &bob_sig.1));
+    town.drop_group(&old).unwrap();
+    roll(&mut town);
+    meet(&mut alice, &mut town);
+    assert!(!alice.view.scheme().also.contains(&old), "dropped");
+    assert!(!pave_kernel::Scheme::verify(alice.view.scheme(), &bob_sig.0, b"hello", None, &bob_sig.1), "an old-group signature checks for no one");
+    // The town's roles go on: a member who joins now checks every role
+    // signature it needs, and pays and is paid.
+    meet(&mut dee, &mut town);
+    refill(&mut town, &mut alice).unwrap();
+    refill(&mut town, &mut dee).unwrap();
+    let mut eve = join(&mut town, "eve", &dir, &[100]);
+    assert!(!eve.view.scheme().also.contains(&old));
+    assert!(eve.view.scope(&eve.town.jobs.scope).is_some() && eve.view.scope(&eve.town.reports.scope).is_some(), "the boards, by the scope key");
+    pay(&mut eve, &mut alice, 40, 6).unwrap();
+    let mut fay = join(&mut town, "fay", &dir, &[100]);
+    pay(&mut fay, &mut eve, 20, 7).unwrap();
+    // What Alice held from before the last epoch is dead: past its hard
+    // expiry, and with a dropped group's signatures, checked by no one.
+    let dead = alice.my_coins().into_iter().filter(|c| alice.check(&c.state).is_err()).count();
+    assert!(dead > 0);
     let _ = std::fs::remove_dir_all(&dir);
 }

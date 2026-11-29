@@ -81,6 +81,9 @@ pub struct Operator {
     /// Issues transfer credentials. One group for everyone, so coins don't
     /// show what kind of wallet holds them.
     pub registrar: Issuer,
+    /// Issues the town's role keys (root, clerk, minter, scope key, its own
+    /// wallet), apart from members, so rotating the registrar moves none.
+    pub roles: Issuer,
     /// Issues network-access credentials, one issuer per class.
     pub access: BTreeMap<String, Issuer>,
     /// Classes no longer served, after a class break, until members re-attest.
@@ -438,8 +441,13 @@ impl Node {
     /// epoch sequence, a test-credit budget and an open board scope.
     pub fn init_town(path: &Path, label: &str) -> Result<Node, String> {
         let registrar = Issuer::new();
-        let s = registrar.scheme();
-        let (root, clerk, minter, me, scoper) = (registrar.join_locally(), registrar.join_locally(), registrar.join_locally(), registrar.join_locally(), registrar.join_locally());
+        // The town's role keys come from an issuer of their own, as
+        // Briolette's operator keys aren't in the transfer group: rotating
+        // the members' registrar touches no role.
+        let roles = Issuer::new();
+        let roles_group = roles.group_public_key.clone();
+        let s = BrioletteV1 { group_public_key: registrar.group_public_key.clone(), also: vec![roles.group_public_key.clone()] };
+        let (root, clerk, minter, me, scoper) = (roles.join_locally(), roles.join_locally(), roles.join_locally(), roles.join_locally(), roles.join_locally());
         let sc = s.credential(&scoper);
         let (rc, cc, mc) = (s.credential(&root), s.credential(&clerk), s.credential(&minter));
         let genesis = Genesis { label: label.into(), root_rules: ScopeRules::default(), rooting: rc.clone() };
@@ -471,7 +479,7 @@ impl Node {
         let town = Town {
             genesis,
             group_public_key: registrar.group_public_key.clone(),
-            groups: vec![],
+            groups: vec![roles.group_public_key.clone()],
             sequence: seq.output(0),
             clerk: cc.clone(),
             cash: cash_schema().id(),
@@ -489,6 +497,7 @@ impl Node {
         let my_access = access["hardware"].join_locally();
         let operator = Operator {
             registrar,
+            roles,
             access,
             closed: BTreeSet::new(),
             groups: BTreeMap::new(),
@@ -503,7 +512,7 @@ impl Node {
             holds: vec![],
             recovery: Default::default(),
             rejoined: BTreeSet::new(),
-            trust: TrustBundle { mints: vec![MintKey { schema: cash_schema().id(), holder: mc.clone(), until: None }], clerks: vec![ClerkKey { clerk: cc.clone(), sequence: seq.output(0), until: None }], classes: vec![], old_access: vec![], services: vec![], groups: vec![town.group_public_key.clone()], old_groups: vec![], schemas: vec![cash_schema()], authorities: vec![RightKey { right: rights::CREATE_SCOPE.into(), holder: sc.clone() }] },
+            trust: TrustBundle { mints: vec![MintKey { schema: cash_schema().id(), holder: mc.clone(), until: None }], clerks: vec![ClerkKey { clerk: cc.clone(), sequence: seq.output(0), until: None }], classes: vec![], old_access: vec![], services: vec![], groups: vec![town.group_public_key.clone(), roles_group.clone()], old_groups: vec![], schemas: vec![cash_schema()], authorities: vec![RightKey { right: rights::CREATE_SCOPE.into(), holder: sc.clone() }] },
             attest: Default::default(),
             root,
             root_cred: rc,
@@ -1119,6 +1128,10 @@ impl Node {
             also.extend(b.groups.iter().cloned());
         }
         also.retain(|g| *g != own);
+        // A group the bundle has dropped isn't trusted for anything.
+        if let Some(b) = self.trust_now() {
+            also.retain(|g| !b.old_groups.iter().any(|o| o.dropped && o.group == *g));
+        }
         also.sort();
         also.dedup();
         self.view.scheme_mut().also = also;
@@ -1129,8 +1142,9 @@ impl Node {
     /// new group; the old one stays trusted, in the bundle and in the town
     /// record new members get, for the signatures made under it. Its
     /// members' credentials are ticketed for `grace` epochs after the next,
-    /// their time to rejoin (board/src/rejoin.rs). The town's own key moves
-    /// to the new group at once; its old one stays to spend what it holds.
+    /// their time to rejoin (board/src/rejoin.rs). The town's role keys are
+    /// in a group of their own and don't move. Once what the old group's
+    /// members signed for is dead, [`Node::drop_group`] drops it.
     pub fn rotate_registrar(&mut self, grace: u32) -> Result<Vec<u8>, String> {
         let now = self.epoch_now()?;
         let op = self.operator.as_mut().ok_or("only the town operator rotates its registrar")?;
@@ -1141,10 +1155,7 @@ impl Node {
             op.trust.groups.push(old.clone());
         }
         op.trust.groups.push(new.clone());
-        op.trust.old_groups.push(pave_protocol::GroupKey { group: old.clone(), until: now + 1 + grace });
-        let key = op.registrar.join_locally();
-        self.old_keys.push((old.clone(), std::mem::replace(&mut self.key, key)));
-        self.pool.clear();
+        op.trust.old_groups.push(pave_protocol::GroupKey { group: old.clone(), until: now + 1 + grace, dropped: false });
         self.town.group_public_key = new.clone();
         self.town.groups.push(old);
         self.view.scheme_mut().group_public_key = new.clone();
@@ -1641,7 +1652,7 @@ impl Node {
     /// new clerk.
     pub fn rotate_clerk(&mut self) -> Result<Credential, String> {
         let op = self.operator.as_ref().ok_or("only the town operator rotates its clerk")?;
-        let key = op.registrar.join_locally();
+        let key = op.roles.join_locally();
         let cred = self.view.scheme().credential(&key);
         let at = head(&self.view, &self.town.sequence).ok_or("no epoch")?.number + 1;
         let (old, seq) = (self.town.clerk.clone(), self.town.sequence);

@@ -97,11 +97,11 @@ Taken:
 7. **Mints trusted by key alone.** A coin's provenance starts at its mint, as a token's base does; the bundle carries the gated schemas' definitions with their keys.
 8. **Epochs taken on the clerk's signature.** A new member starts from the epoch its enrollment hands over, and a wallet behind takes a later one from any peer: at epoch 30 a new member checks one roll, not thirty.
 9. **The root offline.** A scope key the bundle names creates the town's scopes, on a right the root delegated once; a member takes them on that key, so after the first bundle nothing it checks is the root's.
+10. **A replaced registrar group dropped.** The town's role keys come from an issuer of their own, so a member-registrar rotation moves none; once what the old group's members signed for is dead, the bundle drops it (`drop_group`).
 
 Next:
-1. **Dropping a replaced group outright.** Nothing a member checks is the root's any more. What's left is the town's role keys from founding (clerk, minter, scope key, board host), which are in the first group: each moves to the new group as the clerk already can (`rotate_clerk`), and then the group goes.
-2. **More than one trust bundle on a wallet:** mint keys a wallet adds itself, such as another issuer's, as Briolette lets a wallet trust a mint the operator doesn't.
-3. Recovery for ramp credit, whose expired backing goes to the reserve today.
+1. **More than one trust bundle on a wallet:** mint keys a wallet adds itself, such as another issuer's, as Briolette lets a wallet trust a mint the operator doesn't.
+2. Recovery for ramp credit, whose expired backing goes to the reserve today.
 
 ## What else the fork has
 
