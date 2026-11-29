@@ -33,6 +33,12 @@ pub struct Ticket {
     /// count people per purpose without learning who they are.
     #[serde(default)]
     pub tag: Option<Tag>,
+    /// Optional epochs this ticket lasts on a coin's last hop, if shorter
+    /// than the schema's soft expiry: its class's lifetime, from the town's
+    /// trust bundle, as Briolette's tickets carry theirs. (Left out when
+    /// unset, so tickets without it sign as before.)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifetime: Option<u32>,
 }
 
 /// A pseudonym for one purpose: the nym of the holder's access credential

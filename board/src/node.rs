@@ -173,6 +173,11 @@ pub type RefillRequest = crate::request::Request<RefillBody>;
 pub struct RefillBody {
     pub creds: Vec<Credential>,
     pub standing: Vec<Standing>,
+    /// Re-ticket credentials this wallet already holds tickets for, keeping
+    /// each one's credential and group, with a fresh epoch: a persistent
+    /// payment address that doesn't need a long-lived ticket.
+    #[serde(default)]
+    pub refresh: bool,
 }
 
 /// The town's answer to a join request.
@@ -465,7 +470,7 @@ impl Node {
             dispatches: BTreeMap::new(),
             held: vec![],
             holds: vec![],
-            trust: TrustBundle { mints: vec![MintKey { schema: cash_schema().id(), holder: mc.clone(), until: None }], clerks: vec![ClerkKey { clerk: cc.clone(), sequence: seq.output(0), until: None }] },
+            trust: TrustBundle { mints: vec![MintKey { schema: cash_schema().id(), holder: mc.clone(), until: None }], clerks: vec![ClerkKey { clerk: cc.clone(), sequence: seq.output(0), until: None }], classes: vec![] },
             attest: Default::default(),
             root,
             root_cred: rc,
@@ -555,13 +560,21 @@ impl Node {
     /// As [`Node::issue_tickets_tagged`], each ticket carrying a respend limit.
     pub fn issue_tickets_with(&mut self, creds: &[Credential], class: &str, tag: Option<Tag>, respend: Option<u64>) -> Result<(u32, Vec<SignedTicket>), String> {
         let group = self.new_group(class)?;
+        self.issue_in_group(creds, class, group, tag, respend)
+    }
+
+    /// As [`Node::issue_tickets_with`], into a given group: a refresh keeps
+    /// a ticket's group. Each carries its class's lifetime, from the trust
+    /// bundle.
+    fn issue_in_group(&mut self, creds: &[Credential], class: &str, group: u32, tag: Option<Tag>, respend: Option<u64>) -> Result<(u32, Vec<SignedTicket>), String> {
         let max_spend = self.town.classes.get(class).ok_or("unknown class")?.max_spend;
         let op = self.operator.as_ref().ok_or("only the town operator issues tickets")?;
+        let lifetime = op.trust.classes.iter().find(|p| p.class == class).and_then(|p| p.ticket_life);
         let epoch = head(&self.view, &self.town.sequence).ok_or("no epoch")?.number;
         let s = self.view.scheme().clone();
         let out: Vec<SignedTicket> = creds
             .iter()
-            .map(|c| SignedTicket::issue(&s, &op.clerk, &self.town.clerk, Ticket { credential: c.clone(), sequence: self.town.sequence, epoch, group, max_spend, respend, tag: tag.clone() }))
+            .map(|c| SignedTicket::issue(&s, &op.clerk, &self.town.clerk, Ticket { credential: c.clone(), sequence: self.town.sequence, epoch, group, max_spend, respend, tag: tag.clone(), lifetime }))
             .collect();
         for t in &out {
             self.know.add_ticket(&s, t.clone());
@@ -1051,7 +1064,36 @@ impl Node {
             .map(|c| Standing::prove(s, &self.key, c, &terms.cheats).ok_or_else(|| "this wallet is a known cheat".to_string()))
             .collect::<Result<Vec<_>, _>>()?;
         let group = self.town.classes[&self.class].group_public_key.clone();
-        self.refill_spec().sign(&self.access, &group, terms.epoch as u64, slot, RefillBody { creds, standing }, &[], &[], &[])
+        self.refill_spec().sign(&self.access, &group, terms.epoch as u64, slot, RefillBody { creds, standing, refresh: false }, &[], &[], &[])
+    }
+
+    /// Ask to refresh the tickets of `creds`, which this wallet holds: the
+    /// same credentials, so the same payment addresses, newly dated. As
+    /// linkable as a refill: one of the epoch's request slots.
+    pub fn refresh_request(&mut self, terms: &RefillTerms, creds: &[Credential]) -> Result<RefillRequest, String> {
+        if creds.iter().any(|c| !self.mine.contains(c)) {
+            return Err("not a credential of this wallet's".into());
+        }
+        let slot = self.slots.take(&self.town.sequence, terms.epoch as u64, REFILL_SLOTS);
+        let s = self.scheme();
+        let standing = creds
+            .iter()
+            .map(|c| Standing::prove(s, &self.key, c, &terms.cheats).ok_or_else(|| "this wallet is a known cheat".to_string()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let group = self.town.classes[&self.class].group_public_key.clone();
+        self.refill_spec().sign(&self.access, &group, terms.epoch as u64, slot, RefillBody { creds: creds.to_vec(), standing, refresh: true }, &[], &[], &[])
+    }
+
+    /// Operator: set a class's ticket lifetime, published in the next
+    /// epoch's trust bundle and carried by its tickets from then on.
+    pub fn set_ticket_life(&mut self, class: &str, life: Option<u32>) -> Result<(), String> {
+        if !self.town.classes.contains_key(class) {
+            return Err(format!("unknown class {class}"));
+        }
+        let op = self.operator.as_mut().ok_or("only the town operator sets ticket policy")?;
+        op.trust.classes.retain(|p| p.class != class);
+        op.trust.classes.push(ClassPolicy { class: class.into(), ticket_life: life });
+        self.save()
     }
 
     /// Operator: answer an anonymous ticket request. The access signature
@@ -1082,6 +1124,26 @@ impl Node {
             return Err(format!("class {class} is closed: update the wallet and enroll again"));
         }
         op.refills.note(req.period, nym);
+        if b.refresh {
+            // Each must be a ticket this town issued, in a group of the
+            // requesting class that isn't revoked; it keeps its group.
+            let mut out = vec![];
+            for c in &b.creds {
+                let t = self.know.tickets.get(c).cloned().ok_or("no ticket to refresh for that credential")?;
+                if !self.trusts_clerk(&t.clerk, t.ticket.epoch) {
+                    return Err("not one of this town's tickets".into());
+                }
+                let op = self.operator.as_ref().unwrap();
+                if op.revoked.contains_key(&t.ticket.group) {
+                    return Err("that ticket's group is revoked".into());
+                }
+                if op.groups.get(&t.ticket.group) != Some(&class) {
+                    return Err("a ticket refreshes only in its own class".into());
+                }
+                out.extend(self.issue_in_group(std::slice::from_ref(c), &class, t.ticket.group, t.ticket.tag.clone(), t.ticket.respend)?.1);
+            }
+            return Ok(out);
+        }
         Ok(self.issue_tickets(&b.creds, &class)?.1)
     }
 

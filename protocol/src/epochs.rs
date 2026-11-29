@@ -78,6 +78,17 @@ pub struct TrustBundle {
     /// with, as before.
     #[serde(default)]
     pub clerks: Vec<ClerkKey>,
+    /// Each class's ticket lifetime, where shorter than the schemas' soft
+    /// expiry: what its tickets carry, published so anyone can see it.
+    #[serde(default)]
+    pub classes: Vec<ClassPolicy>,
+}
+
+/// A class's ticket policy, as Briolette's per-group policies are.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClassPolicy {
+    pub class: String,
+    pub ticket_life: Option<u32>,
 }
 
 impl TrustBundle {

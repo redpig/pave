@@ -131,7 +131,11 @@ impl Node {
         let h = head(&self.view, seq).ok_or("no epoch for the clerk's sequence")?;
         // The ticket's soft expiry, by the invoice's own credit's schema.
         let schema = self.view.schema(&inv.credit.unwrap_or(self.town.cash)).ok_or("unknown schema for the invoice's credit")?;
-        if let Some(soft) = schema.soft_expiry {
+        let soft = match (schema.soft_expiry, inv.ticket.ticket.lifetime) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        if let Some(soft) = soft {
             if h.number >= inv.ticket.ticket.epoch.saturating_add(soft) {
                 return Err("the invoice's ticket has expired".into());
             }

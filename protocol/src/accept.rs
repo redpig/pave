@@ -332,7 +332,12 @@ pub fn check<S: Scheme>(
         }
         let h = head(view, seq).ok_or(Refusal::UnknownSequence(*seq))?;
         if policy.honor_expiry {
-            if let (true, Some(soft)) = (last_hop(cred), schema.soft_expiry) {
+            // The shorter of the schema's soft expiry and the ticket's own lifetime.
+            let soft = match (schema.soft_expiry, t.ticket.lifetime) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            if let (true, Some(soft)) = (last_hop(cred), soft) {
                 if h.number >= t.ticket.epoch.saturating_add(soft) {
                     return Err(Refusal::Expired { credential: cred.clone(), issued: t.ticket.epoch, now: h.number });
                 }

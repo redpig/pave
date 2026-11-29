@@ -154,3 +154,60 @@ fn the_clerk_is_rotated() {
     assert_eq!(dee.invoice_for(1, pave_kernel::hash::Hash([2; 32])).unwrap().ticket.clerk, new);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ticket_lifetimes_by_class_and_refresh() {
+    // The town gives its low-assurance class two-epoch tickets, published in
+    // the bundle and carried by each ticket, shorter than the cash schema's
+    // four. A software wallet's coin can't be passed on once its ticket is
+    // two epochs old, until it refreshes the ticket: the same credential,
+    // newly dated.
+    let dir = std::env::temp_dir().join(format!("pave-trust-life-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut town = Node::init_town(&dir.join("town"), "test").unwrap();
+    assert!(town.set_ticket_life("nonesuch", Some(2)).is_err());
+    town.set_ticket_life("software", Some(2)).unwrap();
+    town.roll_epoch(BTreeSet::new(), BTreeSet::new()).unwrap();
+    let mut sam = {
+        let (pending, req) = PendingJoin::generate();
+        let e = town.enroll(&req, "software", &[20]).unwrap();
+        Node::finish_enrollment(pending, &e, "sam", &dir.join("sam")).unwrap()
+    };
+    let mut hal = join(&mut town, "hal", &dir);
+    let coin = sam.my_coins()[0].clone();
+    assert_eq!(sam.know.tickets[&coin.holder].ticket.lifetime, Some(2));
+    assert!(hal.know.tickets.values().all(|t| t.ticket.lifetime.is_none()), "the hardware class isn't limited");
+    assert!(town.know.trust().unwrap().classes.iter().any(|p| p.class == "software" && p.ticket_life == Some(2)), "published");
+    for _ in 0..2 {
+        town.roll_epoch(BTreeSet::new(), BTreeSet::new()).unwrap();
+    }
+    refill(&mut town, &mut hal);
+    for n in [&mut sam, &mut hal] {
+        meet(n, &mut town);
+    }
+    let verdict = |sam: &mut Node, hal: &mut Node, memo: u8| {
+        meet(sam, hal);
+        let inv = hal.invoice_for(10, pave_kernel::hash::Hash([memo; 32])).unwrap();
+        sam.check_invoice(&inv).unwrap();
+        let offer = sam.offer(&inv).unwrap();
+        let lacks = hal.lacks(&offer);
+        let p = sam.propose(&offer, &lacks, &pave_protocol::cheat_list(&sam.view)).unwrap();
+        hal.judge(&p)
+    };
+    assert!(matches!(verdict(&mut sam, &mut hal, 1), pave_board::pay::PayVerdict::Refuse(e) if e.contains("Expired")), "two epochs, not four");
+    // Sam refreshes the ticket his coin sits under: the same credential, so
+    // the same address, in the same group, dated now.
+    assert!(sam.refresh_request(&town.refill_terms().unwrap(), &[hal.receive().unwrap()]).unwrap_err().contains("not a credential"));
+    let t = town.answer_refill(&sam.refresh_request(&town.refill_terms().unwrap(), &[coin.holder.clone()]).unwrap()).unwrap();
+    assert_eq!(t.len(), 1);
+    let before = sam.know.tickets[&coin.holder].ticket.clone();
+    assert_eq!((t[0].ticket.credential.clone(), t[0].ticket.group), (coin.holder.clone(), before.group));
+    assert!(t[0].ticket.epoch > before.epoch);
+    sam.take_tickets(t);
+    assert_eq!(verdict(&mut sam, &mut hal, 2), pave_board::pay::PayVerdict::Accept);
+    // A ticket in a revoked group isn't refreshed.
+    town.roll_epoch([before.group].into_iter().collect(), BTreeSet::new()).unwrap();
+    meet(&mut sam, &mut town);
+    assert!(town.answer_refill(&sam.refresh_request(&town.refill_terms().unwrap(), &[coin.holder.clone()]).unwrap()).unwrap_err().contains("revoked"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

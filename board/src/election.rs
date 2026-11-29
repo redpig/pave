@@ -277,7 +277,7 @@ impl Node {
         let op = self.operator.as_ref().unwrap();
         let sch = self.view.scheme().clone();
         let tag = Tag { purpose: e.id, nym: nym.clone(), class: district };
-        let ticket = SignedTicket::issue(&sch, &op.clerk, &e.clerk, Ticket { credential: req.body.cred.clone(), sequence: e.sequence, epoch: number, group, max_spend: None, respend: None, tag: Some(tag) });
+        let ticket = SignedTicket::issue(&sch, &op.clerk, &e.clerk, Ticket { credential: req.body.cred.clone(), sequence: e.sequence, epoch: number, group, max_spend: None, respend: None, tag: Some(tag), lifetime: None });
         let (minter, me) = (op.minter.clone(), op.minter_cred.clone());
         let budget = sign(&sch, &minter, &me, Op::IssueBudget { authority: e.id, schema: vote_schema(&e.label), amount: 1, to: me.clone() });
         apply_ok(&mut self.view, &budget)?;
