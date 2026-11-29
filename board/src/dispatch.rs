@@ -410,7 +410,7 @@ impl Node {
         for g in groups {
             book.revoked.entry(*g).or_insert(h.number + 1);
         }
-        let data = EpochData { sequence: d.id, number: h.number + 1, revoked: book.revoked.clone() };
+        let data = EpochData { sequence: d.id, number: h.number + 1, revoked: book.revoked.clone(), bundle: None };
         let current = self.view.coin(&h.state).ok_or("dispatch tick missing")?.clone();
         let op = self.operator.as_ref().unwrap();
         let rec = roll(self.view.scheme(), &op.clerk, &d.clerk, &current, &d.clerk, &data);

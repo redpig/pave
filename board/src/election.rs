@@ -296,7 +296,7 @@ impl Node {
         if let Some(g) = group {
             self.authority_mut(id)?.revoked.insert(g, h.number + 1);
         }
-        let data = EpochData { sequence: e.sequence, number: h.number + 1, revoked: self.authority(id)?.revoked.clone() };
+        let data = EpochData { sequence: e.sequence, number: h.number + 1, revoked: self.authority(id)?.revoked.clone(), bundle: None };
         let current = self.view.coin(&h.state).ok_or("election tick missing")?.clone();
         let op = self.operator.as_ref().unwrap();
         let rec = roll(self.view.scheme(), &op.clerk, &e.clerk, &current, &e.clerk, &data);

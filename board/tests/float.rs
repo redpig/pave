@@ -109,7 +109,7 @@ fn a_ramps_float_isnt_outstanding() {
     let schema = town.issue_ramp_budget("R", 1_000_000, key.clone()).unwrap();
     meet(&mut ramp, &mut town);
     let info = RampInfo { label: "R".into(), schema, key, fee_bps: 100, treasury, chain: "x".into(), pool: "x".into(), min_conf: 1, float: 50_000 };
-    let mut credit = |ramp: &mut Node, alice: &mut Node, id: &str, amount: u64| {
+    let credit = |ramp: &mut Node, alice: &mut Node, id: &str, amount: u64| {
         let (claim, c) = alice.deposit_claim(&schema).unwrap();
         ramp.credit_deposit(&info, &Deposit { id: id.into(), amount, commitment: c, confirmations: 1 }, &claim).unwrap()
     };

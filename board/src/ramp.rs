@@ -188,11 +188,12 @@ impl Node {
                 authority: self.town.genesis.rooting_capability(),
                 schema,
                 amount,
-                to,
+                to: to.clone(),
             },
         );
         apply_ok(&mut self.view, &rec)?;
-        self.save()?;
+        // The ramp's budget key is the one trusted to mint its credit.
+        self.trust_mint(&id, &to)?;
         Ok(id)
     }
 

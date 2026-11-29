@@ -63,6 +63,8 @@ pub struct Knowledge {
     pub hints: BTreeSet<Hint>,
     /// The best verified standing seen for each credential.
     pub standing: BTreeMap<Credential, Standing>,
+    /// Trust bundles some known epoch data commits to, by hash.
+    pub bundles: BTreeMap<Hash, crate::epochs::TrustBundle>,
 }
 
 impl Knowledge {
@@ -87,6 +89,21 @@ impl Knowledge {
         }
         self.standing.insert(st.credential.clone(), st);
         true
+    }
+
+    /// Keep a trust bundle only if known epoch data commits to it.
+    pub fn add_bundle(&mut self, b: crate::epochs::TrustBundle) -> bool {
+        let h = b.hash();
+        let committed = self.epoch_data.values().any(|d| d.bundle == Some(h));
+        if committed {
+            self.bundles.insert(h, b);
+        }
+        committed
+    }
+
+    /// The trust bundle of the newest epoch this wallet has one for.
+    pub fn trust(&self) -> Option<&crate::epochs::TrustBundle> {
+        self.epoch_data.values().filter_map(|d| d.bundle.and_then(|h| self.bundles.get(&h)).map(|b| (d.number, b))).max_by_key(|(n, _)| *n).map(|(_, b)| b)
     }
 
     /// Keep epoch data only if a signed roll in `view` commits to it.
@@ -121,6 +138,9 @@ pub struct Policy {
     /// town's swapper), so it may take coins over a respend limit: they go
     /// no further.
     pub retires: bool,
+    /// Refuse a coin of a gated schema minted by a key the newest trust
+    /// bundle didn't trust for it.
+    pub trusted_mints: bool,
 }
 
 /// The default revocation window, in the issuer's epochs.
@@ -129,7 +149,7 @@ pub const REVOCATION_WINDOW: u32 = 2;
 impl Policy {
     /// The default wallet policy: honor everything, don't wait on hints.
     pub fn wallet(trusted_clerks: BTreeMap<Credential, Hash>) -> Self {
-        Policy { trusted_clerks, honor_expiry: true, honor_transfer_limit: true, refuse_known_cheats: true, wait_on_hints: false, require_standing: true, honor_ticket_caps: true, revocation_window: REVOCATION_WINDOW, retires: false }
+        Policy { trusted_clerks, honor_expiry: true, honor_transfer_limit: true, refuse_known_cheats: true, wait_on_hints: false, require_standing: true, honor_ticket_caps: true, revocation_window: REVOCATION_WINDOW, retires: false, trusted_mints: true }
     }
 }
 
@@ -158,6 +178,9 @@ pub enum Refusal {
     /// Passed on, now or earlier in its provenance, under a ticket whose
     /// respend limit is less than what was spent.
     OverRespend { credential: Credential, worth: u64, limit: u64 },
+    /// Minted by a key the town's trust bundle didn't trust for this schema
+    /// when the mint's first holder got its ticket.
+    UntrustedMint { schema: Hash, holder: Credential },
 }
 
 /// The respend limit passing on the coin at `state` from `sender` would
@@ -222,6 +245,25 @@ pub fn check<S: Scheme>(
 ) -> Result<(), Refusal> {
     let coin = view.coin(state).ok_or(Refusal::UnknownState)?;
     let schema = view.schema(&coin.schema).ok_or(Refusal::UnknownSchema)?;
+
+    // Every mint the coin's value came from must be by a key the town's
+    // trust bundle trusted for this schema, when the mint's first holder
+    // got its ticket: a key dropped from the bundle mints nothing new.
+    if policy.trusted_mints {
+        if let Some(bundle) = know.trust().filter(|b| b.gates(&coin.schema)) {
+            for s in ancestry(view, state) {
+                let Some(rec) = view.creator(&s) else { continue };
+                let Op::Mint { to, .. } = &rec.op else { continue };
+                if rec.output(0) != s {
+                    continue;
+                }
+                let at = know.tickets.get(to).ok_or_else(|| Refusal::NoTicket(to.clone()))?.ticket.epoch;
+                if !bundle.trusts(&coin.schema, &rec.signer, at) {
+                    return Err(Refusal::UntrustedMint { schema: coin.schema, holder: rec.signer.clone() });
+                }
+            }
+        }
+    }
 
     if policy.refuse_known_cheats && view.flagged().contains(sender) {
         return Err(Refusal::KnownCheat);

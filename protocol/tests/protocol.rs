@@ -106,7 +106,7 @@ fn roll_on(site: &mut Site, clerk: &P, seq: Hash, revoked: &[u32]) -> Record {
 fn roll_with(site: &mut Site, clerk: &P, seq: Hash, revoked: std::collections::BTreeMap<u32, u32>) -> Record {
     let h = head(&site.view, &seq).unwrap();
     let coin = site.view.coin(&h.state).unwrap().clone();
-    let data = EpochData { sequence: seq, number: h.number + 1, revoked };
+    let data = EpochData { sequence: seq, number: h.number + 1, revoked, bundle: None };
     let rec = roll(&DevScheme, &clerk.key, &clerk.cred, &coin, &clerk.cred, &data);
     apply(site, &rec);
     assert!(site.know.add_epoch_data(&site.view, data));
@@ -130,7 +130,7 @@ fn epochs_roll_and_commit_their_data() {
     let d = &w.site.know.epoch_data[&h.data.unwrap()];
     assert_eq!((d.number, d.revoked.contains_key(&3)), (2, true));
     // Data a roll didn't commit to is refused (fault "forge" for epoch data).
-    let fake = EpochData { sequence: w.seq_x, number: 2, revoked: Default::default() };
+    let fake = EpochData { sequence: w.seq_x, number: 2, revoked: Default::default(), bundle: None };
     assert!(!w.site.know.add_epoch_data(&w.site.view, fake));
 }
 

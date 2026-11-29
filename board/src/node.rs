@@ -110,6 +110,9 @@ pub struct Operator {
     /// visitor's top-up and the business it landed on (board/src/ramp.rs).
     #[serde(default)]
     pub holds: Vec<crate::ramp::Hold>,
+    /// What the town trusts, published by hash in each epoch's data.
+    #[serde(default)]
+    pub trust: TrustBundle,
     /// What device attestations the town trusts, and which classes only an
     /// attestation grants. See [`crate::attest`].
     #[serde(default)]
@@ -201,6 +204,8 @@ pub struct Saved {
     pub evidence: Vec<Evidence>,
     pub tickets: Vec<SignedTicket>,
     pub epoch_data: Vec<EpochData>,
+    #[serde(default)]
+    pub bundles: Vec<TrustBundle>,
     pub hints: Vec<Hint>,
     pub standing: Vec<Standing>,
     pub operator: Option<Operator>,
@@ -271,6 +276,9 @@ pub struct Bundle {
     pub evidence: Vec<Evidence>,
     pub tickets: Vec<SignedTicket>,
     pub epoch_data: Vec<EpochData>,
+    /// Trust bundles the epoch data commits to.
+    #[serde(default)]
+    pub bundles: Vec<TrustBundle>,
 }
 
 pub struct Node {
@@ -457,6 +465,7 @@ impl Node {
             dispatches: BTreeMap::new(),
             held: vec![],
             holds: vec![],
+            trust: TrustBundle { mints: vec![MintKey { schema: cash_schema().id(), holder: mc.clone(), until: None }] },
             attest: Default::default(),
             root,
             root_cred: rc,
@@ -755,6 +764,7 @@ impl Node {
             evidence: saved.evidence,
             tickets: saved.tickets,
             epoch_data: saved.epoch_data,
+            bundles: saved.bundles,
         });
         pave_protocol::gossip::absorb_hints(&mut node.know, &saved.hints);
         node.absorb_standings(saved.standing);
@@ -780,6 +790,7 @@ impl Node {
             evidence: self.view.evidence().cloned().collect(),
             tickets: self.know.tickets.values().cloned().collect(),
             epoch_data: self.know.epoch_data.values().cloned().collect(),
+            bundles: self.know.bundles.values().cloned().collect(),
             hints: self.know.hints.iter().copied().collect(),
             standing: self.know.standing.values().cloned().collect(),
             operator: self.operator.clone(),
@@ -846,6 +857,7 @@ impl Node {
             conflicts,
             evidence: self.view.evidence().filter(|e| !self.cheat_states.contains(&e.basename)).cloned().collect(),
             epoch_data: self.know.epoch_data.values().cloned().collect(),
+            bundles: self.know.bundles.values().cloned().collect(),
         }
     }
 
@@ -907,6 +919,11 @@ impl Node {
         for d in &b.epoch_data {
             if !self.know.epoch_data.contains_key(&d.hash()) {
                 self.know.add_epoch_data(&self.view, d.clone());
+            }
+        }
+        for t in &b.bundles {
+            if !self.know.bundles.contains_key(&t.hash()) {
+                self.know.add_bundle(t.clone());
             }
         }
         self.view.evidence().map(|e| e.basename).filter(|h| !before.contains(h)).collect()
@@ -1383,11 +1400,14 @@ impl Node {
         let op = self.operator.as_ref().unwrap();
         let h = head(&self.view, &self.town.sequence).ok_or("no epoch")?;
         let coin = self.view.coin(&h.state).ok_or("epoch state missing")?.clone();
-        let data = EpochData { sequence: self.town.sequence, number: h.number + 1, revoked };
+        // The epoch commits to the town's trust bundle, which travels with it.
+        let trust = op.trust.clone();
+        let data = EpochData { sequence: self.town.sequence, number: h.number + 1, revoked, bundle: Some(trust.hash()) };
         let rec = roll(self.view.scheme(), &op.clerk, &self.town.clerk, &coin, &self.town.clerk, &data);
         let rec = self.guard(rec)?;
         apply_ok(&mut self.view, &rec)?;
         self.know.add_epoch_data(&self.view, data);
+        self.know.add_bundle(trust);
         Ok(h.number + 1)
     }
 

@@ -20,7 +20,7 @@
 use crate::node::{apply_ok, Node};
 use pave_kernel::hash::Hash;
 use pave_kernel::{Coin, Credential, Kind, Op, Record, Scheme};
-use pave_protocol::head;
+use pave_protocol::{head, MintKey};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Epochs a float pays from before what's left is retired: the credit it
@@ -32,6 +32,32 @@ pub const FLOAT_LIFE: u32 = 2;
 pub const CASH_FLOAT: u64 = 10_000;
 
 impl Node {
+    /// Town: trust `holder` to mint `schema`, in the trust bundle the next
+    /// epoch publishes.
+    pub fn trust_mint(&mut self, schema: &Hash, holder: &Credential) -> Result<(), String> {
+        let op = self.operator.as_mut().ok_or("only the town sets what it trusts")?;
+        op.trust.mints.push(MintKey { schema: *schema, holder: holder.clone(), until: None });
+        self.save()
+    }
+
+    /// Town: stop trusting `holder` to mint `schema`, as of this epoch: a
+    /// mint whose first holder is ticketed from now on is refused by
+    /// wallets once they have the next epoch's bundle. Coins it minted
+    /// before stay good.
+    pub fn untrust_mint(&mut self, schema: &Hash, holder: &Credential) -> Result<(), String> {
+        let now = head(&self.view, &self.town.sequence).map_or(0, |h| h.number);
+        let op = self.operator.as_mut().ok_or("only the town sets what it trusts")?;
+        let mut found = false;
+        for m in op.trust.mints.iter_mut().filter(|m| m.schema == *schema && m.holder == *holder && m.until.is_none()) {
+            m.until = Some(now);
+            found = true;
+        }
+        if !found {
+            return Err("that key isn't trusted to mint that schema".into());
+        }
+        self.save()
+    }
+
     /// Anyone: every float state of `schema` this view has seen, spent or
     /// not, with the credential holding it.
     pub fn float_states(&self, schema: &Hash) -> BTreeMap<Hash, Credential> {

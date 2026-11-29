@@ -42,6 +42,45 @@ pub struct EpochData {
     /// the issuer's own epochs, so an issuer that rolls faster when volume is
     /// high shortens it in wall time without anyone changing a setting.
     pub revoked: BTreeMap<u32, u32>,
+    /// The hash of the issuer's trust bundle in force: what it trusts, as
+    /// Briolette's extended epoch data is committed by its hash. Left out
+    /// when there is none, so older epochs hash as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle: Option<Hash>,
+}
+
+/// A key trusted to mint a schema: for mints dated (by their first
+/// holder's ticket) before `until`, once it's no longer trusted.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MintKey {
+    pub schema: Hash,
+    pub holder: Credential,
+    pub until: Option<u32>,
+}
+
+/// What an issuer trusts, committed by hash in its epoch data and carried
+/// like it: Briolette's trust bundle. Wallets use the newest one they have.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustBundle {
+    /// The keys that may mint each gated schema. A schema with no entry
+    /// isn't gated: any budget rooted in the town mints it, as before.
+    pub mints: Vec<MintKey>,
+}
+
+impl TrustBundle {
+    pub fn hash(&self) -> Hash {
+        hash_of("pave/trust-bundle", self)
+    }
+
+    /// Whether mints of `schema` must be by a key this bundle trusts.
+    pub fn gates(&self, schema: &Hash) -> bool {
+        self.mints.iter().any(|m| m.schema == *schema)
+    }
+
+    /// Whether `holder` was trusted to mint `schema` at epoch `at`.
+    pub fn trusts(&self, schema: &Hash, holder: &Credential, at: u32) -> bool {
+        self.mints.iter().any(|m| m.schema == *schema && m.holder == *holder && m.until.is_none_or(|u| at < u))
+    }
 }
 
 /// Does a ticket issued in epoch `issued`, in a group revoked in epoch `at`,
