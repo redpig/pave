@@ -167,6 +167,8 @@ pub enum Proof {
     Records(Vec<Record>),
     EpochData(EpochData),
     Evidence(Box<Evidence>),
+    /// A trust bundle an epoch served alongside commits to.
+    Bundle(Box<crate::epochs::TrustBundle>),
 }
 
 /// Answer a peer's wants from what this wallet can prove.
@@ -188,8 +190,15 @@ pub fn serve<S: Scheme>(view: &View<S>, know: &Knowledge, carries: &BTreeSet<Has
                     })
                     .map(|d| Proof::EpochData(d.clone()))
                     .collect();
+                // The newest bundle those epochs commit to travels with them.
+                let bundle = data.iter().rev().find_map(|p| match p {
+                    Proof::EpochData(d) => d.bundle.and_then(|h| know.bundles.get(&h)),
+                    _ => None,
+                });
+                let bundle = bundle.map(|b| Proof::Bundle(Box::new(b.clone())));
                 out.push(Proof::Records(recs));
                 out.extend(data);
+                out.extend(bundle);
             }
             Want::Evidence { state } => {
                 for e in view.evidence() {
@@ -208,6 +217,7 @@ pub fn serve<S: Scheme>(view: &View<S>, know: &Knowledge, carries: &BTreeSet<Has
 /// signed roll commits to it; evidence only if it verifies.
 pub fn absorb<S: Scheme>(view: &mut View<S>, know: &mut Knowledge, proofs: Vec<Proof>) {
     let mut data = Vec::new();
+    let mut bundles = Vec::new();
     for p in proofs {
         match p {
             Proof::Records(recs) => {
@@ -219,10 +229,15 @@ pub fn absorb<S: Scheme>(view: &mut View<S>, know: &mut Knowledge, proofs: Vec<P
             Proof::Evidence(e) => {
                 view.import_evidence(&e);
             }
+            Proof::Bundle(b) => bundles.push(*b),
         }
     }
     for d in data {
         know.add_epoch_data(view, d);
+    }
+    // Kept only if epoch data now known commits to it.
+    for b in bundles {
+        know.add_bundle(b);
     }
 }
 

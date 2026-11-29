@@ -227,3 +227,27 @@ fn ticket_lifetimes_by_class_and_refresh() {
     assert!(town.answer_refill(&sam.refresh_request(&town.refill_terms().unwrap(), &[coin.holder.clone()]).unwrap()).unwrap_err().contains("revoked"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn the_bundle_travels_by_gossip() {
+    // A wallet that hears a new epoch only through gossip proofs, the
+    // extended tier, gets the bundle it commits to with it.
+    let dir = std::env::temp_dir().join(format!("pave-trust-gossip-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut town = Node::init_town(&dir.join("town"), "test").unwrap();
+    let mut bob = join(&mut town, "bob", &dir);
+    town.roll_epoch(BTreeSet::new(), BTreeSet::new()).unwrap();
+    assert!(bob.know.trust().is_none());
+    let hints = pave_protocol::gossip::hints(&town.view, &town.know, &town.carries());
+    pave_protocol::gossip::absorb_hints(&mut bob.know, &hints);
+    let wants = pave_protocol::gossip::wants(&bob.view, &bob.know, &bob.carries(), &bob.watch());
+    let proofs = pave_protocol::gossip::serve(&town.view, &town.know, &town.carries(), &wants);
+    assert!(proofs.iter().any(|p| matches!(p, pave_protocol::Proof::Bundle(_))));
+    pave_protocol::gossip::absorb(&mut bob.view, &mut bob.know, proofs);
+    assert_eq!(bob.know.trust(), town.know.trust());
+    // A bundle served with no epoch committing to it isn't kept.
+    let mut carol = join(&mut town, "carol", &dir);
+    pave_protocol::gossip::absorb(&mut carol.view, &mut carol.know, vec![pave_protocol::Proof::Bundle(Box::new(TrustBundle::default()))]);
+    assert!(!carol.know.bundles.contains_key(&TrustBundle::default().hash()));
+    let _ = std::fs::remove_dir_all(&dir);
+}

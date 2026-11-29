@@ -51,15 +51,19 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-/// The hash an epoch's anchor carries: the town's tick head and the ramp's ledger.
-pub fn anchor_hash(head: &Hash, ledger: &Ledger) -> [u8; 32] {
+/// The hash an epoch's anchor carries: the town's tick head, the ramp's
+/// ledger, and the town's trust bundle (the keys it trusts, as Briolette's
+/// bridge anchors its key registry), or zeros before there is one.
+pub fn anchor_hash(head: &Hash, ledger: &Ledger, bundle: Option<&Hash>) -> [u8; 32] {
+    let bundle = bundle.copied().unwrap_or(Hash([0; 32]));
     hash_of(
-        "pave/ramp/anchor/v2",
+        "pave/ramp/anchor/v3",
         &[
             head.0.as_slice(),
             &ledger.minted.to_be_bytes(),
             &ledger.retired.to_be_bytes(),
             &ledger.float.to_be_bytes(),
+            bundle.0.as_slice(),
         ],
     )
     .0
@@ -750,7 +754,7 @@ impl Ramp {
             .ok_or("too little for an anchor")?;
         let data = pool::anchor_data(
             epoch,
-            &anchor_hash(head, &node.ramp_ledger(&self.info.schema)),
+            &anchor_hash(head, &node.ramp_ledger(&self.info.schema), node.know.trust().map(|b| b.hash()).as_ref()),
         );
         let mut tx = Transaction {
             version: Version::TWO,

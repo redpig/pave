@@ -542,14 +542,18 @@ pub fn scenario<C: Faucet>(name: &str, chain: &mut C) {
     meet(&mut auditors[0], &mut rampn);
     assert_eq!(
         chain.anchors().unwrap(),
-        vec![(1, anchor_hash(&head, &auditors[0].ramp_ledger(&schema)))]
+        vec![(1, anchor_hash(&head, &auditors[0].ramp_ledger(&schema), rampn.know.trust().map(|b| b.hash()).as_ref()))]
     );
     // It commits to what's in the float too: what's outstanding, against
     // the pool, is minted less retired less the float.
     let ledger = auditors[0].ramp_ledger(&schema);
     assert!(ledger.float > 0);
     let unfloated = pave_board::ramp::Ledger { float: 0, ..ledger.clone() };
-    assert_ne!(anchor_hash(&head, &ledger), anchor_hash(&head, &unfloated));
+    let bundle = rampn.know.trust().map(|b| b.hash());
+    assert_ne!(anchor_hash(&head, &ledger, bundle.as_ref()), anchor_hash(&head, &unfloated, bundle.as_ref()));
+    // And to the town's trust bundle: a different set of trusted keys is a
+    // different anchor.
+    assert_ne!(anchor_hash(&head, &ledger, Some(&Hash([7; 32]))), anchor_hash(&head, &ledger, None));
 
     // A ramp that credits one deposit twice: anyone's audit shows it, and
     // what's outstanding then exceeds the pool.
