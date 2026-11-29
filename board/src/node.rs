@@ -121,6 +121,9 @@ pub struct Operator {
     /// Recovery bindings and what's been recovered (board/src/recovery.rs).
     #[serde(default)]
     pub recovery: crate::recovery::Recovery,
+    /// Pseudonyms of members that rejoined after a registrar rotation.
+    #[serde(default)]
+    pub rejoined: BTreeSet<Vec<u8>>,
     /// What device attestations the town trusts, and which classes only an
     /// attestation grants. See [`crate::attest`].
     #[serde(default)]
@@ -240,6 +243,8 @@ pub struct Saved {
     #[serde(default)]
     pub trade: Option<Credential>,
     #[serde(default)]
+    pub old_keys: Vec<(Vec<u8>, HolderKey)>,
+    #[serde(default)]
     pub identities: Vec<(String, Credential)>,
     #[serde(default)]
     pub contacts: Vec<(String, Credential)>,
@@ -336,6 +341,9 @@ pub struct Node {
     pub outgoing: Vec<Draft>,
     /// This wallet's trade key, once it replies as a contractor.
     pub trade: Option<Credential>,
+    /// Keys of groups the town replaced, by group, kept to spend what their
+    /// credentials hold (board/src/rejoin.rs).
+    pub old_keys: Vec<(Vec<u8>, HolderKey)>,
     /// Stable credentials this wallet signs with for chosen audiences, by label.
     pub identities: BTreeMap<String, Credential>,
     /// Stable credentials others shared with this wallet, by the name it knows them by.
@@ -480,7 +488,8 @@ impl Node {
             held: vec![],
             holds: vec![],
             recovery: Default::default(),
-            trust: TrustBundle { mints: vec![MintKey { schema: cash_schema().id(), holder: mc.clone(), until: None }], clerks: vec![ClerkKey { clerk: cc.clone(), sequence: seq.output(0), until: None }], classes: vec![], old_access: vec![], services: vec![], groups: vec![town.group_public_key.clone()] },
+            rejoined: BTreeSet::new(),
+            trust: TrustBundle { mints: vec![MintKey { schema: cash_schema().id(), holder: mc.clone(), until: None }], clerks: vec![ClerkKey { clerk: cc.clone(), sequence: seq.output(0), until: None }], classes: vec![], old_access: vec![], services: vec![], groups: vec![town.group_public_key.clone()], old_groups: vec![] },
             attest: Default::default(),
             root,
             root_cred: rc,
@@ -514,6 +523,7 @@ impl Node {
             boards: BTreeMap::new(),
             outgoing: vec![],
             trade: None,
+            old_keys: vec![],
             identities: BTreeMap::new(),
             contacts: BTreeMap::new(),
             parcels: BTreeMap::new(),
@@ -581,6 +591,9 @@ impl Node {
         let op = self.operator.as_ref().ok_or("only the town operator issues tickets")?;
         let lifetime = op.trust.classes.iter().find(|p| p.class == class).and_then(|p| p.ticket_life);
         let epoch = head(&self.view, &self.town.sequence).ok_or("no epoch")?.number;
+        if creds.iter().any(|c| !self.ticketable(c, epoch)) {
+            return Err("a credential of a group the town replaced, past its last epoch: rejoin first".into());
+        }
         let s = self.view.scheme().clone();
         let out: Vec<SignedTicket> = creds
             .iter()
@@ -686,6 +699,7 @@ impl Node {
             boards: BTreeMap::new(),
             outgoing: vec![],
             trade: None,
+            old_keys: vec![],
             identities: BTreeMap::new(),
             contacts: BTreeMap::new(),
             parcels: BTreeMap::new(),
@@ -758,6 +772,7 @@ impl Node {
             boards: BTreeMap::new(),
             outgoing: saved.outgoing,
             trade: saved.trade,
+            old_keys: saved.old_keys,
             identities: saved.identities.into_iter().collect(),
             contacts: saved.contacts.into_iter().collect(),
             parcels: saved.parcels.into_iter().map(|m| (m.parcel, m)).collect(),
@@ -828,6 +843,7 @@ impl Node {
             boards: self.boards.iter().map(|(s, c)| (*s, c.submissions())).collect(),
             outgoing: self.outgoing.clone(),
             trade: self.trade.clone(),
+            old_keys: self.old_keys.clone(),
             identities: self.identities.iter().map(|(l, c)| (l.clone(), c.clone())).collect(),
             contacts: self.contacts.iter().map(|(n, c)| (n.clone(), c.clone())).collect(),
             parcels: self.parcels.values().cloned().collect(),
@@ -973,7 +989,7 @@ impl Node {
             .filter(|r| self.mine.contains(&r.signer) && op_recipients(&r.op).iter().any(|c| !self.mine.contains(*c)))
             .map(|r| &r.signer)
             .collect();
-        paid_from.into_iter().filter_map(|c| Standing::prove(self.scheme(), &self.key, c, &list)).collect()
+        paid_from.into_iter().filter_map(|c| Standing::prove(self.scheme(), self.key_for(c), c, &list)).collect()
     }
 
     pub fn absorb_standings(&mut self, v: Vec<Standing>) -> usize {
@@ -1061,8 +1077,12 @@ impl Node {
     /// Operator: replace the registrar's transfer-credential issuer, as
     /// Briolette rotates transfer-credential groups. New members join the
     /// new group; the old one stays trusted, in the bundle and in the town
-    /// record new members get, while its members' signatures circulate.
-    pub fn rotate_registrar(&mut self) -> Result<Vec<u8>, String> {
+    /// record new members get, for the signatures made under it. Its
+    /// members' credentials are ticketed for `grace` epochs after the next,
+    /// their time to rejoin (board/src/rejoin.rs). The town's own key moves
+    /// to the new group at once; its old one stays to spend what it holds.
+    pub fn rotate_registrar(&mut self, grace: u32) -> Result<Vec<u8>, String> {
+        let now = self.epoch_now()?;
         let op = self.operator.as_mut().ok_or("only the town operator rotates its registrar")?;
         let old = self.town.group_public_key.clone();
         op.registrar = Issuer::new();
@@ -1071,6 +1091,10 @@ impl Node {
             op.trust.groups.push(old.clone());
         }
         op.trust.groups.push(new.clone());
+        op.trust.old_groups.push(pave_protocol::GroupKey { group: old.clone(), until: now + 1 + grace });
+        let key = op.registrar.join_locally();
+        self.old_keys.push((old.clone(), std::mem::replace(&mut self.key, key)));
+        self.pool.clear();
         self.town.group_public_key = new.clone();
         self.town.groups.push(old);
         self.view.scheme_mut().group_public_key = new.clone();
@@ -1147,7 +1171,7 @@ impl Node {
         let creds: Vec<Credential> = (0..count).map(|_| s.credential(&self.key)).collect();
         let standing = creds
             .iter()
-            .map(|c| Standing::prove(s, &self.key, c, &terms.cheats).ok_or_else(|| "this wallet is a known cheat".to_string()))
+            .map(|c| Standing::prove(s, self.key_for(c), c, &terms.cheats).ok_or_else(|| "this wallet is a known cheat".to_string()))
             .collect::<Result<Vec<_>, _>>()?;
         let group = self.town.classes[&self.class].group_public_key.clone();
         self.refill_spec().sign(&self.access, &group, terms.epoch as u64, slot, RefillBody { creds, standing, refresh: false }, &[], &[], &[])
@@ -1164,7 +1188,7 @@ impl Node {
         let s = self.scheme();
         let standing = creds
             .iter()
-            .map(|c| Standing::prove(s, &self.key, c, &terms.cheats).ok_or_else(|| "this wallet is a known cheat".to_string()))
+            .map(|c| Standing::prove(s, self.key_for(c), c, &terms.cheats).ok_or_else(|| "this wallet is a known cheat".to_string()))
             .collect::<Result<Vec<_>, _>>()?;
         let group = self.town.classes[&self.class].group_public_key.clone();
         self.refill_spec().sign(&self.access, &group, terms.epoch as u64, slot, RefillBody { creds: creds.to_vec(), standing, refresh: true }, &[], &[], &[])
@@ -1247,7 +1271,7 @@ impl Node {
     }
 
     pub(crate) fn signed(&mut self, signer: &Credential, op: Op) -> Result<Record, String> {
-        let rec = sign(self.scheme(), &self.key, signer, op);
+        let rec = sign(self.scheme(), self.key_for(signer), signer, op);
         self.guard(rec)
     }
 
@@ -1379,7 +1403,7 @@ impl Node {
     pub fn reply_as_contractor(&mut self, job: Hash, note: &str) -> Result<Hash, String> {
         let me = self.fresh()?;
         let key = self.trade_key()?;
-        let sig = self.scheme().sign(&self.key, &key, &board::trade_bytes(&job, &me), None);
+        let sig = self.scheme().sign(self.key_for(&key), &key, &board::trade_bytes(&job, &me), None);
         self.send_as(&me, BoardMsg::Reply { job, note: note.into(), trade: Some(board::Trade { key, sig }) })
     }
 
@@ -1430,7 +1454,7 @@ impl Node {
                 (t.ticket.credential.clone(), Some(t.clone()))
             }
         };
-        let sig = self.scheme().sign(&self.key, &key, &board::trade_bytes(&job, &worker), None);
+        let sig = self.scheme().sign(self.key_for(&key), &key, &board::trade_bytes(&job, &worker), None);
         Ok(board::Shown { ticket, trade: board::Trade { key, sig } })
     }
 
@@ -1547,7 +1571,7 @@ impl Node {
             _ => return Err("not a state this wallet held".into()),
         };
         // A tampered wallet: it skips its own signing log.
-        let rec = sign(self.scheme(), &self.key, &holder, Op::Transfer { state, to, receipt: Hash([0; 32]) });
+        let rec = sign(self.scheme(), self.key_for(&holder), &holder, Op::Transfer { state, to, receipt: Hash([0; 32]) });
         self.outbox.push(rec.clone());
         self.cheat_states.insert(state);
         Ok(rec.output(0))

@@ -103,7 +103,7 @@ impl Quote {
 }
 
 impl Node {
-    fn epoch_now(&self) -> Result<u32, String> {
+    pub(crate) fn epoch_now(&self) -> Result<u32, String> {
         Ok(head(&self.view, &self.town.sequence).ok_or("no epoch")?.number)
     }
 
@@ -111,7 +111,7 @@ impl Node {
     /// `cheats` (start with the cheats this wallet knows of).
     pub fn quote_request(&self, state: Hash, cheats: &[(Vec<u8>, Vec<u8>)]) -> Result<QuoteRequest, String> {
         let holder = self.view.coin(&state).filter(|c| self.mine.contains(&c.holder)).ok_or("not a coin this wallet holds")?.holder.clone();
-        let standing = Standing::prove(self.view.scheme(), &self.key, &holder, cheats).ok_or("this wallet is a known cheat")?;
+        let standing = Standing::prove(self.view.scheme(), self.key_for(&holder), &holder, cheats).ok_or("this wallet is a known cheat")?;
         Ok(QuoteRequest { state, standing, bundle: self.bundle() })
     }
 
@@ -120,6 +120,9 @@ impl Node {
         // A coin recovered for its holder's new wallet is dead twice over.
         if self.recovered(state) {
             return Verdict::Refuse("recovered: its worth was paid to the holder's new wallet".into());
+        }
+        if self.retired_hop(state).is_some() {
+            return Verdict::Refuse("a hop ticketed in a group the town replaced, past its last epoch".into());
         }
         // Standing against known cheats, and against the pseudonyms the
         // town holds (a recovered wallet's, those a chargeback ran through).
@@ -159,7 +162,7 @@ impl Node {
         let verdict = self.verdict(&req.state, &sender);
         let swapper = s.credential(&self.key);
         self.issue_tickets(std::slice::from_ref(&swapper), "hardware")?;
-        let sig = s.sign(&self.key, &swapper, &quote_bytes(&req.state, &verdict, &swapper), None);
+        let sig = s.sign(self.key_for(&swapper), &swapper, &quote_bytes(&req.state, &verdict, &swapper), None);
         Ok(Quote { state: req.state, verdict, swapper, sig })
     }
 
@@ -174,7 +177,7 @@ impl Node {
         let holder = self.view.coin(&quote.state).filter(|c| self.mine.contains(&c.holder)).ok_or("not a coin this wallet holds")?.holder.clone();
         let to = self.fresh()?;
         let s = self.view.scheme().clone();
-        let transfer = pave_kernel::sign(&s, &self.key, &holder, Op::Transfer { state: quote.state, to: quote.swapper.clone(), receipt: swap_receipt(&to) });
+        let transfer = pave_kernel::sign(&s, self.key_for(&holder), &holder, Op::Transfer { state: quote.state, to: quote.swapper.clone(), receipt: swap_receipt(&to) });
         let transfer = self.guard(transfer)?;
         apply_ok(&mut self.view, &transfer)?;
         let mut bundle = self.bundle();
@@ -231,7 +234,7 @@ impl Node {
     fn pay_swap(&mut self, state: Hash, to: &Credential) -> Result<SwapOutcome, String> {
         let s = self.view.scheme().clone();
         let coin = self.view.coin(&state).ok_or("the old coin isn't held here")?.clone();
-        let retire = pave_kernel::sign(&s, &self.key, &coin.holder, Op::Retire { state });
+        let retire = pave_kernel::sign(&s, self.key_for(&coin.holder), &coin.holder, Op::Retire { state });
         let retire = self.guard(retire)?;
         apply_ok(&mut self.view, &retire)?;
         if self.operator.is_none() {

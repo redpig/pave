@@ -388,7 +388,7 @@ impl Node {
             Ok(pave_kernel::Applied::Accepted) => {}
             other => return Err(format!("vote refused: {other:?}")),
         }
-        let taken = self.guard(sign(&s, &self.key, &e.booths[&district], Op::Retire { state: sub.record.output(0) }))?;
+        let taken = self.guard(sign(&s, self.key_for(&e.booths[&district]), &e.booths[&district], Op::Retire { state: sub.record.output(0) }))?;
         apply_ok(&mut self.view, &taken)?;
         let nym = tag.nym.clone();
         let a = self.authority_mut(id)?;

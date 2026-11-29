@@ -304,7 +304,7 @@ fn the_registrar_is_rotated() {
     let mut carol = enroll(&mut town, "carol", &[]);
     town.roll_epoch(BTreeSet::new(), BTreeSet::new()).unwrap();
     let old = town.town.group_public_key.clone();
-    let new = town.rotate_registrar().unwrap();
+    let new = town.rotate_registrar(4).unwrap();
     assert_ne!(new, old);
     town.roll_epoch(BTreeSet::new(), BTreeSet::new()).unwrap();
     let mut dee = enroll(&mut town, "dee", &[200]);

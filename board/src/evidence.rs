@@ -228,7 +228,7 @@ impl Node {
             Some(_) => return Err("this wallet doesn't hold that credential".into()),
             None => self.fresh()?,
         };
-        let sig = self.view.scheme().sign(&self.key, &from, &sealed_bytes(&subject, &bytes), None);
+        let sig = self.view.scheme().sign(self.key_for(&from), &from, &sealed_bytes(&subject, &bytes), None);
         let sealed = Sealed { subject, bytes, from: from.clone(), sig };
         let hash = sealed.hash();
         let note = BoardMsg::EvidenceNote { subject, kind: evidence.kind().into(), hash };
@@ -276,7 +276,7 @@ impl Node {
     /// A request for a subject's evidence signed with `cred`, whatever it is.
     pub fn ask_evidence_as(&self, subject: &Hash, cred: &Credential) -> Ask {
         let epoch = self.epoch();
-        let sig = self.view.scheme().sign(&self.key, cred, &ask_bytes(subject, epoch), None);
+        let sig = self.view.scheme().sign(self.key_for(cred), cred, &ask_bytes(subject, epoch), None);
         Ask { subject: *subject, epoch, panelist: cred.clone(), sig }
     }
 

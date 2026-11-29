@@ -30,7 +30,8 @@ These follow from the axioms and are stated so no one adds a feature that duplic
   - **The keys trusted to mint each gated schema:** its cash and each ramp's credit. A coin minted by a key the bundle doesn't trust for a mint that late, dated by its first holder's ticket, is refused, so a dropped key mints nothing new and what it minted before stays good.
   - **Its clerks,** each until the epoch it was replaced. A replaced clerk's tickets count only if dated before then. Rotating the clerk rolls the next epoch to the new key.
   - **Each class's ticket lifetime,** which its tickets carry. A coin's last hop expires by the shorter of that and the schema's soft expiry.
-  - **Its transfer-credential groups.** A rotated registrar's old group stays trusted while its members' signatures circulate, and the town record a new member gets carries it too, so the member can check what it receives before its first bundle.
+  - **Its transfer-credential groups.** A rotated registrar's old group stays trusted for the signatures made under it, and the town record a new member gets carries it too, so the member can check what it receives before its first bundle. The group is never dropped, since the town's genesis role keys are in it.
+  - **Each replaced group's last epoch.** Its credentials are ticketed only before then: the clerk refuses, and a wallet refuses an invoice, a payment or a swap that relies on an old-group ticket dated later. Until then, a member rejoins the new group once, under a pseudonym for that group and with standing ([`board/src/rejoin.rs`](../board/src/rejoin.rs)). Its old key stays to spend what it holds. So a registrar key that leaks after its rotation makes members that get no tickets and can't rejoin.
   - **Classes' replaced access groups,** taken for a grace period so members can enroll again.
   - **Where its services are.**
 

@@ -47,6 +47,7 @@ pub mod profile;
 pub mod pay;
 pub mod ramp;
 pub mod recovery;
+pub mod rejoin;
 pub mod report;
 pub mod request;
 pub mod slots;

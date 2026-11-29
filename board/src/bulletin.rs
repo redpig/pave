@@ -557,7 +557,7 @@ impl Node {
         let s = self.view.scheme();
         let standing = creds
             .iter()
-            .map(|c| Standing::prove(s, &self.key, c, &terms.cheats).ok_or_else(|| "this wallet is a known cheat".to_string()))
+            .map(|c| Standing::prove(s, self.key_for(c), c, &terms.cheats).ok_or_else(|| "this wallet is a known cheat".to_string()))
             .collect::<Result<Vec<_>, _>>()?;
         let group = self.town.classes[&self.class].group_public_key.clone();
         let basenames: Vec<Vec<u8>> = purpose.iter().map(count_basename).collect();
@@ -652,7 +652,7 @@ impl Node {
         let by = match &d.identity {
             Some(label) => {
                 let key = self.identity(label)?;
-                let sig = self.view.scheme().sign(&self.key, &key, &by_bytes(&d.board, &d.kind, &d.thread, &ch), None);
+                let sig = self.view.scheme().sign(self.key_for(&key), &key, &by_bytes(&d.board, &d.kind, &d.thread, &ch), None);
                 Some(Signed { key, sig })
             }
             None => None,
@@ -705,7 +705,7 @@ impl Node {
         let policy = Policy { require_standing: false, honor_ticket_caps: false, ..self.policy() };
         pave_protocol::check(&self.view, &self.know, state, &sub.record.signer, &policy).map_err(|e| format!("token refused: {e:?}"))?;
         apply_ok(&mut self.view, &sub.record)?;
-        let taken = self.guard(pave_kernel::sign(&s, &self.key, &host, Op::Retire { state: sub.record.output(0) }))?;
+        let taken = self.guard(pave_kernel::sign(&s, self.key_for(&host), &host, Op::Retire { state: sub.record.output(0) }))?;
         apply_ok(&mut self.view, &taken)?;
         let copy = self.boards.get_mut(&scope).unwrap();
         copy.absorb(&Submission { taken: Some(taken.clone()), ..sub.clone() })?;

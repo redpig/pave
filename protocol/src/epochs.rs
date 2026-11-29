@@ -93,6 +93,18 @@ pub struct TrustBundle {
     /// and any it replaced whose members' signatures still circulate.
     #[serde(default)]
     pub groups: Vec<Vec<u8>>,
+    /// Replaced registrars' groups: their members' credentials are ticketed
+    /// only before the epoch given, so they must rejoin the new group by then.
+    #[serde(default)]
+    pub old_groups: Vec<GroupKey>,
+}
+
+/// A replaced registrar's transfer-credential group, ticketed until an epoch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupKey {
+    #[serde(with = "serde_bytes")]
+    pub group: Vec<u8>,
+    pub until: u32,
 }
 
 /// A class's access-credential group key, accepted until an epoch.
@@ -125,6 +137,11 @@ impl TrustBundle {
     /// clerks leaves it to the wallet's own.
     pub fn trusts_clerk(&self, clerk: &Credential, epoch: u32) -> bool {
         self.clerks.is_empty() || self.clerks.iter().any(|c| c.clerk == *clerk && c.until.is_none_or(|u| epoch < u))
+    }
+
+    /// Whether a credential in transfer group `group` may hold a ticket dated `epoch`.
+    pub fn tickets_group(&self, group: &[u8], epoch: u32) -> bool {
+        self.old_groups.iter().all(|g| g.group != group || epoch < g.until)
     }
 
     /// Whether `holder` was trusted to mint `schema` at epoch `at`.

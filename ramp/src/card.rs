@@ -438,7 +438,7 @@ pub fn spend_claim(node: &mut Node, schema: &Hash, coin: &Hash) -> Result<SpendC
     let c = node.view.coin(coin).filter(|c| node.mine.contains(&c.holder)).cloned().ok_or("this wallet doesn't hold that coin")?;
     let bytes = spend_claim_bytes(schema, coin);
     let t = trade(node, &bytes)?;
-    let sig = node.view.scheme().sign(&node.key, &c.holder, &bytes, None);
+    let sig = node.view.scheme().sign(node.key_for(&c.holder), &c.holder, &bytes, None);
     Ok(SpendClaim { coin: *coin, records: node.provenance(coin), trade: t, holder: Trade { key: c.holder, sig } })
 }
 
@@ -475,7 +475,7 @@ pub const SHARE_QUESTION: &str = "Should the reserve pay this business's share o
 /// Sign `bytes` with this wallet's trade key.
 pub fn trade(node: &mut Node, bytes: &[u8]) -> Result<Trade, String> {
     let key = node.trade_key()?;
-    let sig = node.view.scheme().sign(&node.key, &key, bytes, None);
+    let sig = node.view.scheme().sign(node.key_for(&key), &key, bytes, None);
     Ok(Trade { key, sig })
 }
 

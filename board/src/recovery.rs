@@ -111,7 +111,7 @@ impl Node {
     pub fn recovery_binding(&mut self, delegate: &Credential) -> Result<BindingRequest, String> {
         let id = Hash(rand::random());
         let cred = self.fresh()?;
-        let sig = self.view.scheme().sign(&self.key, &cred, &binding_bytes(&id, delegate), Some(&recovery_basename(&id)));
+        let sig = self.view.scheme().sign(self.key_for(&cred), &cred, &binding_bytes(&id, delegate), Some(&recovery_basename(&id)));
         Ok(BindingRequest { id, delegate: delegate.clone(), cred, sig })
     }
 
@@ -120,21 +120,21 @@ impl Node {
         let bsn = recovery_basename(binding);
         self.my_coins_in(schema)
             .into_iter()
-            .map(|c| Holding { binding: *binding, state: c.state, sig: self.view.scheme().sign(&self.key, &c.holder, &holding_bytes(binding, &c.state), Some(&bsn)), records: self.provenance(&c.state) })
+            .map(|c| Holding { binding: *binding, state: c.state, sig: self.view.scheme().sign(self.key_for(&c.holder), &c.holder, &holding_bytes(binding, &c.state), Some(&bsn)), records: self.provenance(&c.state) })
             .collect()
     }
 
     /// Holder: cancel a binding, if a claim is made that it didn't want.
     pub fn recovery_cancel(&mut self, binding: &Hash) -> Result<(Credential, Sig), String> {
         let cred = self.fresh()?;
-        let sig = self.view.scheme().sign(&self.key, &cred, &cancel_bytes(binding), Some(&recovery_basename(binding)));
+        let sig = self.view.scheme().sign(self.key_for(&cred), &cred, &cancel_bytes(binding), Some(&recovery_basename(binding)));
         Ok((cred, sig))
     }
 
     /// Delegate: claim `binding`'s recovery for the new wallet's credential
     /// `to`, signed as `delegate`, the credential the binding named.
     pub fn recovery_claim(&self, binding: &Hash, delegate: &Credential, to: &Credential) -> Claim {
-        Claim { binding: *binding, to: to.clone(), delegate: delegate.clone(), sig: self.view.scheme().sign(&self.key, delegate, &claim_bytes(binding, to), None) }
+        Claim { binding: *binding, to: to.clone(), delegate: delegate.clone(), sig: self.view.scheme().sign(self.key_for(delegate), delegate, &claim_bytes(binding, to), None) }
     }
 
     /// The pseudonym a signature under `binding`'s basename carries, if it verifies.

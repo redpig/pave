@@ -68,7 +68,7 @@ Everything else pave takes from Briolette is design, not code, mapped below.
 | **Transfers** | Basename = previous signature | Basename = the state spent (kernel) | Same idea |
 | **Splits and proof of means** | Split tag, change on the payer's ticket; zero-value splits prove possession | Kernel `Split`; change kept by its holder isn't a hop; zero-value splits prove possession | Same |
 | **The payment protocol** | Initiate (epochs), Gossip, Transact (propose), Transfer, with mint keys per item | Invoice, offer, lacks, propose with standing, judge, pay, ack | Same shape; pave adds standing to the proposal |
-| **Gossip** | The epoch update, exchanged on every handshake | Two tiers: hints and proofs (`protocol/src/gossip.rs`) | Pave's is richer; it has no trust bundle to carry |
+| **Gossip** | The epoch update, exchanged on every handshake | Two tiers: hints and proofs (`protocol/src/gossip.rs`); the trust bundle is a proof | Pave's is richer |
 | **Revocation** | Group bitfield; a window for history; pseudonyms challenged at the clerk and registrar | Revoked groups with their epoch and a window; standing proofs against the cheat list at refills and payments | Same aims. Pave proves non-revocation rather than being challenged, and keeps no map from pseudonym to device (principle 13) |
 | **Detection** | Tokenmap and validator, operator-run | A tokenmap is optional; any view makes evidence; a validator is a gap (V1) | Differs: pave detects at every meeting, not centrally |
 | **Eviction bound** | Detection + epoch + diameter + ticket lifetime, tested | Detection, then the earlier of the evidence reaching every counterparty, or reaching the clerk plus the cheat's ticket life ([protocol.md](../spec/protocol.md), "The eviction bound") | Stated. Pave's standing stops a cheat at once wherever the evidence is, with no epoch needed |
@@ -76,7 +76,7 @@ Everything else pave takes from Briolette is design, not code, mapped below.
 | **KYC tags** | Tickets tagged with an out-of-band assertion | A per-purpose pseudonym tag on tickets | Same idea |
 | **Escrow** | An escrow tag, settled through the swapper | An escrow holder both parties choose (disputes) | Differs in mechanism |
 | **Recovery** | Opt-in binding; after expiry; paid from a pool | Opt-in binding under a pseudonym of its own; holdings registered under it; a delegate's claim pays dead coins' worth from the float; the pseudonym is then held (`board/src/recovery.rs`) | Same, without a tokenmap: the holder registers its holdings |
-| **Bridge** | Deposit to the depositor's ticket; federation co-signs; key registry anchored | Ramps: deposit to a fresh credential via the float; co-signers; the anchor commits to the ledger only | Differs: pave's anchor lacks the keys |
+| **Bridge** | Deposit to the depositor's ticket; federation co-signs; key registry anchored | Ramps: deposit to a fresh credential via the float; co-signers; the anchor commits to the ledger and the trust bundle's hash | Same aim, by hash rather than a key registry |
 | **Attestation** | Registrar checks a hardware chain | `board/src/attest.rs`, stricter (below) | Built |
 | **Decentralization** | Epoch contract, revocation registry, regional swaps with bonded pools | Activity-driven epochs; floats | Regional swaps missing |
 
@@ -93,10 +93,10 @@ Taken:
 3. **The rest of the bundle:** the registrar's groups and classes' access keys rotate, service addresses are named, bundles travel in gossip proofs, and a ramp's anchor commits to the bundle.
 4. **An eviction bound** ([protocol.md](../spec/protocol.md), "The eviction bound").
 5. **Recovery** of town cash, from the float.
+6. **Retiring a rotated registrar's group.** Its credentials are ticketed only until a last epoch in the bundle, by which members rejoin the new group once each, and the town's own key moves at rotation (`board/src/rejoin.rs`). The group stays trusted for signatures already made, since genesis's role keys are in it.
 
 Next:
-1. **Retiring a rotated registrar's group,** once no record signed under it can still circulate, and moving the town's own role keys onto the new group.
-2. Recovery for ramp credit, whose expired backing goes to the reserve today.
+1. Recovery for ramp credit, whose expired backing goes to the reserve today.
 
 ## What else the fork has
 

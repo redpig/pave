@@ -592,7 +592,7 @@ impl Node {
     pub fn publish_terms(&mut self, min_losses: u32, deposit: u64) -> Result<Hash, String> {
         let key = self.trade_key()?;
         let pay_to = self.receive()?;
-        let sig = self.view.scheme().sign(&self.key, &key, &terms_bytes(min_losses, deposit, &pay_to), None);
+        let sig = self.view.scheme().sign(self.key_for(&key), &key, &terms_bytes(min_losses, deposit, &pay_to), None);
         let me = contractor(&key);
         let msg = BoardMsg::Terms { min_losses, deposit, pay_to, trade: crate::board::Trade { key, sig } };
         let signer = self.fresh()?;
@@ -690,7 +690,7 @@ impl Node {
         let s = self.view.scheme().clone();
         for state in retire {
             let holder = self.view.coin(&state).unwrap().holder.clone();
-            let r = pave_kernel::sign(&s, &self.key, &holder, Op::Retire { state });
+            let r = pave_kernel::sign(&s, self.key_for(&holder), &holder, Op::Retire { state });
             let r = self.guard(r)?;
             apply_ok(&mut self.view, &r)?;
         }

@@ -41,7 +41,7 @@ impl BrioletteV1 {
     }
 
     /// The trusted group `cred` belongs to, if any.
-    fn group_of(&self, cred: &Vec<u8>) -> Option<&Vec<u8>> {
+    pub fn group_of(&self, cred: &Vec<u8>) -> Option<&Vec<u8>> {
         std::iter::once(&self.group_public_key).chain(self.also.iter()).find(|g| v1::credential_in_group(cred, g))
     }
 }

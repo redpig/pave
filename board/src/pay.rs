@@ -128,6 +128,9 @@ impl Node {
         if !self.trusts_clerk(&inv.ticket.clerk, inv.ticket.ticket.epoch) {
             return Err("the invoice's ticket is from a clerk replaced before it was dated".into());
         }
+        if !self.ticketable(&inv.to, inv.ticket.ticket.epoch) {
+            return Err("the invoice's credential is in a group the town replaced, ticketed past its last epoch".into());
+        }
         let h = head(&self.view, seq).ok_or("no epoch for the clerk's sequence")?;
         // The ticket's soft expiry, by the invoice's own credit's schema.
         let schema = self.view.schema(&inv.credit.unwrap_or(self.town.cash)).ok_or("unknown schema for the invoice's credit")?;
@@ -180,7 +183,7 @@ impl Node {
         let coin = self.view.coin(&offer.state).ok_or("the coin is gone")?;
         let named: BTreeSet<&Credential> = records.iter().flat_map(|r| std::iter::once(&r.signer).chain(crate::node::op_recipients(&r.op))).chain(coin.history.iter()).collect();
         let tickets = self.know.tickets.values().filter(|t| named.contains(&t.ticket.credential)).cloned().collect();
-        let standing = Standing::prove(self.view.scheme(), &self.key, &coin.holder, cheats).ok_or("this wallet is a known cheat")?;
+        let standing = Standing::prove(self.view.scheme(), self.key_for(&coin.holder), &coin.holder, cheats).ok_or("this wallet is a known cheat")?;
         Ok(Proposal { to: offer.to.clone(), state: offer.state, records, tickets, standing })
     }
 
@@ -207,6 +210,9 @@ impl Node {
         let cheats = cheat_list(&self.view);
         if !self.know.standing.get(&coin.holder).is_some_and(|st| st.covers(&cheats)) {
             return PayVerdict::NeedStanding(cheats);
+        }
+        if self.retired_hop(&p.state).is_some() {
+            return PayVerdict::Refuse("a hop ticketed in a group the town replaced, past its last epoch".into());
         }
         // Card credit that already came through someone else's payment
         // since its top-up, beyond what this wallet takes in one payment: a
@@ -241,7 +247,7 @@ impl Node {
             let change = self.fresh()?;
             Op::Split { state, parts: vec![(inv.amount, inv.to.clone()), (coin.amount - inv.amount, change)], receipt: inv.memo }
         };
-        let rec = pave_kernel::sign(self.view.scheme(), &self.key, &coin.holder, op);
+        let rec = pave_kernel::sign(self.view.scheme(), self.key_for(&coin.holder), &coin.holder, op);
         let rec = self.guard(rec)?;
         apply_ok(&mut self.view, &rec)?;
         if !self.pending.contains(&rec) {
@@ -275,7 +281,7 @@ impl Node {
         self.invoices.remove(&to);
         self.invoice_credit.remove(&to);
         self.paid.insert(rec.id(), to.clone());
-        let sig = self.view.scheme().sign(&self.key, &to, &ack_bytes(&rec.id()), None);
+        let sig = self.view.scheme().sign(self.key_for(&to), &to, &ack_bytes(&rec.id()), None);
         self.save()?;
         Ok(Ack { record: rec.id(), sig })
     }
@@ -284,7 +290,7 @@ impl Node {
     /// connection).
     pub fn re_ack(&self, rec: &Record) -> Option<Ack> {
         let to = self.paid.get(&rec.id())?;
-        Some(Ack { record: rec.id(), sig: self.view.scheme().sign(&self.key, to, &ack_bytes(&rec.id()), None) })
+        Some(Ack { record: rec.id(), sig: self.view.scheme().sign(self.key_for(to), to, &ack_bytes(&rec.id()), None) })
     }
 
     /// Payer: check the payee's acknowledgment and settle the payment.
