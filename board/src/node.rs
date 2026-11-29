@@ -437,7 +437,7 @@ impl Node {
             genesis,
             group_public_key: registrar.group_public_key.clone(),
             sequence: seq.output(0),
-            clerk: cc,
+            clerk: cc.clone(),
             cash: cash_schema().id(),
             classes,
             parcels: crate::parcel::parcel_schema().id(),
@@ -465,7 +465,7 @@ impl Node {
             dispatches: BTreeMap::new(),
             held: vec![],
             holds: vec![],
-            trust: TrustBundle { mints: vec![MintKey { schema: cash_schema().id(), holder: mc.clone(), until: None }] },
+            trust: TrustBundle { mints: vec![MintKey { schema: cash_schema().id(), holder: mc.clone(), until: None }], clerks: vec![ClerkKey { clerk: cc.clone(), sequence: seq.output(0), until: None }] },
             attest: Default::default(),
             root,
             root_cred: rc,
@@ -921,10 +921,14 @@ impl Node {
                 self.know.add_epoch_data(&self.view, d.clone());
             }
         }
+        let mut learned = false;
         for t in &b.bundles {
             if !self.know.bundles.contains_key(&t.hash()) {
-                self.know.add_bundle(t.clone());
+                learned |= self.know.add_bundle(t.clone());
             }
+        }
+        if learned {
+            self.refresh_clerks();
         }
         self.view.evidence().map(|e| e.basename).filter(|h| !before.contains(h)).collect()
     }
@@ -958,7 +962,30 @@ impl Node {
         // further, so neither respend limits nor the offline-transfer limit,
         // which bound how far a coin travels offline, bind them.
         let retires = self.retires || self.operator.is_some();
-        Policy { retires, honor_transfer_limit: !retires, ..Policy::wallet([(self.town.clerk.clone(), self.town.sequence)].into_iter().collect()) }
+        let clerks = self.clerk_keys().into_iter().map(|c| (c.clerk, c.sequence)).collect();
+        Policy { retires, honor_transfer_limit: !retires, ..Policy::wallet(clerks) }
+    }
+
+    /// The clerks whose tickets this wallet counts: those the newest trust
+    /// bundle names, or the one it enrolled with.
+    pub fn clerk_keys(&self) -> Vec<ClerkKey> {
+        match self.know.trust().filter(|b| !b.clerks.is_empty()) {
+            Some(b) => b.clerks.clone(),
+            None => vec![ClerkKey { clerk: self.town.clerk.clone(), sequence: self.town.sequence, until: None }],
+        }
+    }
+
+    /// Whether a ticket from `clerk` dated `epoch` is one of this town's.
+    pub fn trusts_clerk(&self, clerk: &Credential, epoch: u32) -> bool {
+        self.clerk_keys().iter().any(|c| c.clerk == *clerk && c.until.is_none_or(|u| epoch < u))
+    }
+
+    /// Tell the board copies which clerks' tickets count, after the bundle changes.
+    pub(crate) fn refresh_clerks(&mut self) {
+        let clerks: Vec<(Credential, Option<u32>)> = self.clerk_keys().into_iter().map(|c| (c.clerk, c.until)).collect();
+        for copy in self.boards.values_mut() {
+            copy.set_clerks(clerks.clone());
+        }
     }
 
     pub fn carries(&self) -> BTreeSet<Hash> {
@@ -1382,6 +1409,30 @@ impl Node {
     /// classes. Revocation is cumulative. A revoked class is closed: its
     /// wallets get no tickets until they update and enroll again.
     pub fn roll_epoch(&mut self, groups: BTreeSet<u32>, classes: BTreeSet<String>) -> Result<u32, String> {
+        self.roll_epoch_to(groups, classes, None)
+    }
+
+    /// Operator: replace the clerk's key, as Briolette rotates its epoch and
+    /// ticket keys through the trust bundle. The next epoch is rolled to
+    /// the new key, which signs tickets and epochs from then on; the old
+    /// clerk's tickets dated before it count until they expire. Returns the
+    /// new clerk.
+    pub fn rotate_clerk(&mut self) -> Result<Credential, String> {
+        let op = self.operator.as_ref().ok_or("only the town operator rotates its clerk")?;
+        let key = op.registrar.join_locally();
+        let cred = self.view.scheme().credential(&key);
+        let at = head(&self.view, &self.town.sequence).ok_or("no epoch")?.number + 1;
+        let (old, seq) = (self.town.clerk.clone(), self.town.sequence);
+        let op = self.operator.as_mut().unwrap();
+        for c in op.trust.clerks.iter_mut().filter(|c| c.clerk == old && c.until.is_none()) {
+            c.until = Some(at);
+        }
+        op.trust.clerks.push(ClerkKey { clerk: cred.clone(), sequence: seq, until: None });
+        self.roll_epoch_to(BTreeSet::new(), BTreeSet::new(), Some((key, cred.clone())))?;
+        Ok(cred)
+    }
+
+    fn roll_epoch_to(&mut self, groups: BTreeSet<u32>, classes: BTreeSet<String>, next: Option<(HolderKey, Credential)>) -> Result<u32, String> {
         let at = head(&self.view, &self.town.sequence).ok_or("no epoch")?.number + 1;
         // Rulings revoke the ticket groups of the posts they rule on.
         let ruled = self.boards.get(&self.town.reports.scope).map(crate::report::ruled_groups).unwrap_or_default();
@@ -1403,11 +1454,18 @@ impl Node {
         // The epoch commits to the town's trust bundle, which travels with it.
         let trust = op.trust.clone();
         let data = EpochData { sequence: self.town.sequence, number: h.number + 1, revoked, bundle: Some(trust.hash()) };
-        let rec = roll(self.view.scheme(), &op.clerk, &self.town.clerk, &coin, &self.town.clerk, &data);
+        let to = next.as_ref().map_or(self.town.clerk.clone(), |(_, c)| c.clone());
+        let rec = roll(self.view.scheme(), &op.clerk, &self.town.clerk, &coin, &to, &data);
         let rec = self.guard(rec)?;
         apply_ok(&mut self.view, &rec)?;
         self.know.add_epoch_data(&self.view, data);
         self.know.add_bundle(trust);
+        if let Some((key, cred)) = next {
+            self.operator.as_mut().unwrap().clerk = key;
+            self.town.clerk = cred;
+        }
+        self.refresh_clerks();
+        self.save()?;
         Ok(h.number + 1)
     }
 

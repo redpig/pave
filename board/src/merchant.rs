@@ -141,7 +141,7 @@ impl Node {
     pub fn merchant_of(&self, inv: &Invoice) -> Option<String> {
         let t = &inv.ticket;
         let tag = t.ticket.tag.as_ref().filter(|g| g.purpose == self.merchant_purpose())?;
-        (t.clerk == self.town.clerk && t.ticket.credential == inv.to && t.verify(self.view.scheme())).then(|| String::from_utf8(tag.nym.clone()).ok()).flatten()
+        (self.trusts_clerk(&t.clerk, t.ticket.epoch) && t.ticket.credential == inv.to && t.verify(self.view.scheme())).then(|| String::from_utf8(tag.nym.clone()).ok()).flatten()
     }
 
     /// Mark this wallet as one that retires what it takes, as a ramp does,

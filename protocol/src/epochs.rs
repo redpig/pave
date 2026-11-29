@@ -58,6 +58,15 @@ pub struct MintKey {
     pub until: Option<u32>,
 }
 
+/// A clerk whose tickets count, by the sequence they're dated in: for
+/// tickets dated before `until`, once it's been replaced.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClerkKey {
+    pub clerk: Credential,
+    pub sequence: Hash,
+    pub until: Option<u32>,
+}
+
 /// What an issuer trusts, committed by hash in its epoch data and carried
 /// like it: Briolette's trust bundle. Wallets use the newest one they have.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +74,10 @@ pub struct TrustBundle {
     /// The keys that may mint each gated schema. A schema with no entry
     /// isn't gated: any budget rooted in the town mints it, as before.
     pub mints: Vec<MintKey>,
+    /// The clerks whose tickets count. Empty: the clerk a wallet enrolled
+    /// with, as before.
+    #[serde(default)]
+    pub clerks: Vec<ClerkKey>,
 }
 
 impl TrustBundle {
@@ -75,6 +88,12 @@ impl TrustBundle {
     /// Whether mints of `schema` must be by a key this bundle trusts.
     pub fn gates(&self, schema: &Hash) -> bool {
         self.mints.iter().any(|m| m.schema == *schema)
+    }
+
+    /// Whether `clerk`'s ticket dated `epoch` counts. A bundle that names no
+    /// clerks leaves it to the wallet's own.
+    pub fn trusts_clerk(&self, clerk: &Credential, epoch: u32) -> bool {
+        self.clerks.is_empty() || self.clerks.iter().any(|c| c.clerk == *clerk && c.until.is_none_or(|u| epoch < u))
     }
 
     /// Whether `holder` was trusted to mint `schema` at epoch `at`.

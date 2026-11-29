@@ -96,3 +96,61 @@ fn a_dropped_mint_key_mints_nothing_new() {
     assert_eq!(carol.check(&cash), Ok(()));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn the_clerk_is_rotated() {
+    // The town replaces its clerk's key. The next epoch is rolled to the new
+    // key, and the bundle names both: the old clerk's tickets count if dated
+    // before the rotation, the new one's from then on. A ticket the old key
+    // signs afterwards counts for no one.
+    let dir = std::env::temp_dir().join(format!("pave-trust-clerk-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut town = Node::init_town(&dir.join("town"), "test").unwrap();
+    let mut alice = {
+        let (pending, req) = PendingJoin::generate();
+        let e = town.enroll(&req, "hardware", &[300]).unwrap();
+        let mut n = Node::finish_enrollment(pending, &e, "alice", &dir.join("alice")).unwrap();
+        refill(&mut town, &mut n);
+        n
+    };
+    let mut carol = join(&mut town, "carol", &dir);
+    town.roll_epoch(BTreeSet::new(), BTreeSet::new()).unwrap();
+    let old = town.town.clerk.clone();
+    let old_key = town.operator.as_ref().unwrap().clerk.clone();
+    let new = town.rotate_clerk().unwrap();
+    assert_ne!(new, old);
+    assert_eq!(town.town.clerk, new);
+    let at = pave_protocol::head(&town.view, &town.town.sequence).unwrap().number;
+    // Bob joins after: his tickets are the new clerk's.
+    let mut bob = join(&mut town, "bob", &dir);
+    for n in [&mut alice, &mut bob] {
+        meet(n, &mut town);
+    }
+    let inv = bob.invoice_for(100, pave_kernel::hash::Hash([1; 32])).unwrap();
+    assert_eq!(inv.ticket.clerk, new);
+    // Alice, who has the new bundle, pays him from a coin held under the
+    // old clerk's ticket, dated before the rotation.
+    meet(&mut alice, &mut bob);
+    alice.check_invoice(&inv).unwrap();
+    let offer = alice.offer(&inv).unwrap();
+    let lacks = bob.lacks(&offer);
+    let p = alice.propose(&offer, &lacks, &pave_protocol::cheat_list(&alice.view)).unwrap();
+    assert_eq!(bob.judge(&p), pave_board::pay::PayVerdict::Accept);
+    // Carol hasn't heard of the new clerk: she won't pay to its ticket.
+    assert!(carol.check_invoice(&inv).unwrap_err().contains("doesn't trust"));
+    // The old key, stolen, signs a ticket now: no one counts it.
+    let mut forged = inv.clone();
+    let mut t = inv.ticket.ticket.clone();
+    t.epoch = at;
+    forged.ticket = pave_protocol::SignedTicket::issue(alice.view.scheme(), &old_key, &old, t);
+    assert!(alice.check_invoice(&forged).unwrap_err().contains("replaced"));
+    // The town restarts with its new clerk, and goes on rolling and issuing.
+    drop(town);
+    let mut town = Node::load(&dir.join("town")).unwrap();
+    assert_eq!(town.town.clerk, new);
+    town.roll_epoch(BTreeSet::new(), BTreeSet::new()).unwrap();
+    let mut dee = join(&mut town, "dee", &dir);
+    meet(&mut dee, &mut town);
+    assert_eq!(dee.invoice_for(1, pave_kernel::hash::Hash([2; 32])).unwrap().ticket.clerk, new);
+    let _ = std::fs::remove_dir_all(&dir);
+}

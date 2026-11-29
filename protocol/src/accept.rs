@@ -323,6 +323,10 @@ pub fn check<S: Scheme>(
             return Err(Refusal::BadTicket(cred.clone()));
         }
         let seq = policy.trusted_clerks.get(&t.clerk).ok_or_else(|| Refusal::UntrustedClerk(t.clerk.clone()))?;
+        // A replaced clerk's tickets count only if dated before it was.
+        if know.trust().is_some_and(|b| !b.trusts_clerk(&t.clerk, t.ticket.epoch)) {
+            return Err(Refusal::UntrustedClerk(t.clerk.clone()));
+        }
         if &t.ticket.sequence != seq {
             return Err(Refusal::BadTicket(cred.clone()));
         }

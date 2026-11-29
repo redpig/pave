@@ -125,6 +125,9 @@ impl Node {
         if *seq != inv.ticket.ticket.sequence {
             return Err("the invoice's ticket counts by another sequence".into());
         }
+        if !self.trusts_clerk(&inv.ticket.clerk, inv.ticket.ticket.epoch) {
+            return Err("the invoice's ticket is from a clerk replaced before it was dated".into());
+        }
         let h = head(&self.view, seq).ok_or("no epoch for the clerk's sequence")?;
         // The ticket's soft expiry, by the invoice's own credit's schema.
         let schema = self.view.schema(&inv.credit.unwrap_or(self.town.cash)).ok_or("unknown schema for the invoice's credit")?;

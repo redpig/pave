@@ -297,7 +297,8 @@ impl Item<'_> {
 pub struct Copy {
     pub info: BoardInfo,
     view: View<S>,
-    clerk: Credential,
+    /// The clerks whose tickets count, each until the epoch it was replaced.
+    clerks: Vec<(Credential, Option<u32>)>,
     schema: Hash,
     mint: Hash,
     subs: BTreeMap<Hash, Submission>,
@@ -310,7 +311,12 @@ impl Copy {
     pub fn new(info: BoardInfo, scheme: S, genesis: Genesis, mint: &Record, schema: Hash, clerk: Credential) -> Result<Copy, String> {
         let mut view = View::new(scheme, genesis);
         apply_ok(&mut view, mint).map_err(|e| format!("board mint: {e}"))?;
-        Ok(Copy { info, view, clerk, schema, mint: mint.output(0), subs: BTreeMap::new(), order: vec![] })
+        Ok(Copy { info, view, clerks: vec![(clerk, None)], schema, mint: mint.output(0), subs: BTreeMap::new(), order: vec![] })
+    }
+
+    /// The clerks whose tickets count, from the town's trust bundle.
+    pub fn set_clerks(&mut self, clerks: Vec<(Credential, Option<u32>)>) {
+        self.clerks = clerks;
     }
 
     /// Check a post and keep it: a token from the mint, transferred to this
@@ -359,7 +365,7 @@ impl Copy {
         }
         apply_ok(&mut self.view, taken)?;
         let s = self.view.scheme();
-        let ticket = sub.ticket.clone().filter(|t| t.clerk == self.clerk && t.ticket.credential == sub.record.signer && t.verify(s));
+        let ticket = sub.ticket.clone().filter(|t| self.clerks.iter().any(|(c, u)| *c == t.clerk && u.is_none_or(|u| t.ticket.epoch < u)) && t.ticket.credential == sub.record.signer && t.verify(s));
         self.subs.insert(id, Submission { ticket, ..sub.clone() });
         self.order.push(id);
         Ok(true)
@@ -444,6 +450,7 @@ impl Node {
                 self.boards.insert(info.scope, copy);
             }
         }
+        self.refresh_clerks();
         Ok(())
     }
 
@@ -470,7 +477,7 @@ impl Node {
         }
         // A key holds one ticket. Posting would put a post ticket on it,
         // replacing a badge or shift ticket from another clerk.
-        if self.know.tickets.get(signer).is_some_and(|t| t.clerk != self.town.clerk) {
+        if self.know.tickets.get(signer).is_some_and(|t| !self.trusts_clerk(&t.clerk, t.ticket.epoch)) {
             return Err("this key carries another clerk's ticket (a badge or shift); post under another key".into());
         }
         let mut nonce = [0u8; 16];
@@ -623,7 +630,7 @@ impl Node {
         }
         let s = self.view.scheme().clone();
         for t in g.tickets {
-            if t.clerk == self.town.clerk {
+            if self.trusts_clerk(&t.clerk, t.ticket.epoch) {
                 self.mine.insert(t.ticket.credential.clone());
                 self.know.add_ticket(&s, t);
             }
