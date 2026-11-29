@@ -112,6 +112,9 @@ pub struct View<S: Scheme> {
     /// States taken on trust, by the record that made them, so a replay
     /// takes them the same way.
     pub(crate) taken: BTreeMap<Hash, (Coin, Schema)>,
+    /// Keys trusted to exercise a right (create scopes, issue budgets) on a
+    /// capability this view hasn't seen, as a trust bundle names them.
+    pub(crate) trusted_rights: BTreeMap<String, BTreeSet<Credential>>,
 }
 
 impl<S: Scheme> View<S> {
@@ -140,6 +143,7 @@ impl<S: Scheme> View<S> {
             on_trust: BTreeSet::new(),
             before_trust: BTreeMap::new(),
             taken: BTreeMap::new(),
+            trusted_rights: BTreeMap::new(),
             evidence: BTreeMap::new(),
             created: BTreeMap::new(),
             known: BTreeSet::new(),
@@ -287,6 +291,19 @@ impl<S: Scheme> View<S> {
         self.unspent.insert(coin.state, coin);
         self.records.push(creator.clone());
         Ok(Applied::Accepted)
+    }
+
+    /// Trust `keys` to exercise `right` on a capability this view hasn't
+    /// seen, replacing whatever was trusted for it: a record they sign
+    /// under that right is applied without the capability's chain, as a
+    /// mint by a trusted key is applied without its budget. Records already
+    /// applied stay.
+    pub fn trust_right(&mut self, right: &str, keys: BTreeSet<Credential>) {
+        if keys.is_empty() {
+            self.trusted_rights.remove(right);
+        } else {
+            self.trusted_rights.insert(right.to_string(), keys);
+        }
     }
 
     /// Apply one signed record.
@@ -607,7 +624,14 @@ impl<S: Scheme> View<S> {
     }
 
     fn authorize(&self, cap: &Hash, signer: &Credential, right: &'static str) -> Result<(), Reject> {
-        let c = self.shared.get(cap).ok_or(Reject::UnknownCapability(*cap))?;
+        let Some(c) = self.shared.get(cap) else {
+            // A capability this view hasn't seen: a key trusted for the right
+            // stands on that trust, not on the capability's chain.
+            return match self.trusted_rights.get(right) {
+                Some(keys) if keys.contains(signer) => Ok(()),
+                _ => Err(Reject::UnknownCapability(*cap)),
+            };
+        };
         if &c.holder != signer {
             return Err(Reject::NotHolder(*cap));
         }

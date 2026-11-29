@@ -42,6 +42,7 @@ pub fn conservation<S: Scheme>(v: &View<S>) -> Result<(), String> {
 pub fn consent<S: Scheme + Clone>(v: &View<S>) -> Result<(), String> {
     let mut fresh = View::new(v.scheme().clone(), v.genesis().clone());
     fresh.trusted_mints = v.trusted_mints.clone();
+    fresh.trusted_rights = v.trusted_rights.clone();
     for rec in v.records() {
         let replayed = match v.taken.get(&rec.id()) {
             Some((coin, schema)) => fresh.trust_state(coin.clone(), schema.clone(), rec),

@@ -241,13 +241,18 @@ pub fn ancestry_until<S: Scheme>(view: &View<S>, state: &Hash, stop: impl Fn(&pa
     out
 }
 
-/// Have `view` take mints of the gated schemas on the newest trust
-/// bundle's mint keys, without the budgets behind them.
+/// Have `view` take what the newest trust bundle vouches for on its keys:
+/// mints of the gated schemas without the budgets behind them, and records
+/// under the town's rights without the capabilities behind them.
 pub fn refresh_mints<S: Scheme>(view: &mut View<S>, know: &Knowledge) {
     let Some(b) = know.trust() else { return };
     for def in &b.schemas {
         let keys = b.mints.iter().filter(|m| m.schema == def.id()).map(|m| m.holder.clone()).collect();
         view.trust_mints(def.clone(), keys);
+    }
+    let rights: BTreeSet<&String> = b.authorities.iter().map(|a| &a.right).collect();
+    for right in rights {
+        view.trust_right(right, b.authorities.iter().filter(|a| a.right == *right).map(|a| a.holder.clone()).collect());
     }
 }
 

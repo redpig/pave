@@ -407,3 +407,34 @@ fn a_state_is_taken_with_the_record_that_made_it() {
     assert_eq!(late.coin(&t1.output(0)), None, "spent by the transfer taken on trust");
     assert_eq!(late.totals(&s.id()).trusted, 0, "accounted for by its history now");
 }
+
+#[test]
+fn a_right_is_exercised_on_its_key() {
+    // As a trust bundle names a key for a right of the town's (creating its
+    // scopes), a view takes what that key does under the right without the
+    // capability chain behind it.
+    let mut full = world();
+    let scoper = person();
+    let auth = full.view.genesis().rooting_capability();
+    let root_scope = full.view.genesis().root_scope();
+    let derive = op(&full.root, Op::Derive { parent: auth, rights: [rights::CREATE_SCOPE.to_string()].into_iter().collect(), to: scoper.cred.clone() });
+    let scope = op(&scoper, Op::CreateScope { parent: root_scope, rules: ScopeRules::default(), authority: derive.output(0) });
+    for r in [&derive, &scope] {
+        assert_eq!(full.view.apply(r), Ok(Applied::Accepted));
+    }
+    let mut w = View::new(DevScheme, full.view.genesis().clone());
+    assert_eq!(w.apply(&scope), Err(Reject::UnknownCapability(derive.output(0))));
+    w.trust_right(rights::ISSUE, [scoper.cred.clone()].into_iter().collect());
+    assert_eq!(w.apply(&scope), Err(Reject::UnknownCapability(derive.output(0))), "trusted for another right");
+    let other = person();
+    w.trust_right(rights::CREATE_SCOPE, [other.cred.clone()].into_iter().collect());
+    assert_eq!(w.apply(&scope), Err(Reject::UnknownCapability(derive.output(0))), "another key");
+    w.trust_right(rights::CREATE_SCOPE, [scoper.cred.clone(), other.cred.clone()].into_iter().collect());
+    assert_eq!(w.apply(&scope), Ok(Applied::Accepted));
+    assert!(w.scope(&scope.output(0)).is_some());
+    check_all(&w).unwrap();
+    // A capability the view does know is checked as ever: a trusted key
+    // can't use one it doesn't hold.
+    let theirs = op(&other, Op::CreateScope { parent: root_scope, rules: ScopeRules::default(), authority: auth });
+    assert_eq!(w.apply(&theirs), Err(Reject::NotHolder(auth)));
+}

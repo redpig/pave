@@ -133,6 +133,11 @@ pub struct Operator {
     pub clerk: HolderKey,
     pub minter: HolderKey,
     pub minter_cred: Credential,
+    /// Creates the town's scopes, on a right the root delegated once at
+    /// founding; the trust bundle names it, so members take its scopes on
+    /// its key and the root signs nothing they need.
+    pub scoper: HolderKey,
+    pub scoper_cred: Credential,
     pub cash_budget: Hash,
 }
 
@@ -434,7 +439,8 @@ impl Node {
     pub fn init_town(path: &Path, label: &str) -> Result<Node, String> {
         let registrar = Issuer::new();
         let s = registrar.scheme();
-        let (root, clerk, minter, me) = (registrar.join_locally(), registrar.join_locally(), registrar.join_locally(), registrar.join_locally());
+        let (root, clerk, minter, me, scoper) = (registrar.join_locally(), registrar.join_locally(), registrar.join_locally(), registrar.join_locally(), registrar.join_locally());
+        let sc = s.credential(&scoper);
         let (rc, cc, mc) = (s.credential(&root), s.credential(&clerk), s.credential(&minter));
         let genesis = Genesis { label: label.into(), root_rules: ScopeRules::default(), rooting: rc.clone() };
         let mut view = View::new(s.clone(), genesis.clone());
@@ -446,9 +452,12 @@ impl Node {
         apply_ok(&mut view, &seq)?;
         let cash = sign(&s, &root, &rc, Op::IssueBudget { authority: auth, schema: cash_schema(), amount: 1_000_000, to: mc.clone() });
         apply_ok(&mut view, &cash)?;
-        let jobs = sign(&s, &root, &rc, Op::CreateScope { parent: genesis.root_scope(), rules: ScopeRules::default(), authority: auth });
+        // The root delegates creating scopes, once; the scope key makes them.
+        let scoping = sign(&s, &root, &rc, Op::Derive { parent: auth, rights: [rights::CREATE_SCOPE.to_string()].into_iter().collect(), to: sc.clone() });
+        apply_ok(&mut view, &scoping)?;
+        let jobs = sign(&s, &scoper, &sc, Op::CreateScope { parent: genesis.root_scope(), rules: ScopeRules::default(), authority: scoping.output(0) });
         apply_ok(&mut view, &jobs)?;
-        let reports = sign(&s, &root, &rc, Op::CreateScope { parent: genesis.root_scope(), rules: ScopeRules::default(), authority: auth });
+        let reports = sign(&s, &scoper, &sc, Op::CreateScope { parent: genesis.root_scope(), rules: ScopeRules::default(), authority: scoping.output(0) });
         apply_ok(&mut view, &reports)?;
         // The board mint: the minter's capability to issue post tokens.
         let post_mint = sign(&s, &root, &rc, Op::Derive { parent: auth, rights: [rights::ISSUE.to_string()].into_iter().collect(), to: mc.clone() });
@@ -494,13 +503,15 @@ impl Node {
             holds: vec![],
             recovery: Default::default(),
             rejoined: BTreeSet::new(),
-            trust: TrustBundle { mints: vec![MintKey { schema: cash_schema().id(), holder: mc.clone(), until: None }], clerks: vec![ClerkKey { clerk: cc.clone(), sequence: seq.output(0), until: None }], classes: vec![], old_access: vec![], services: vec![], groups: vec![town.group_public_key.clone()], old_groups: vec![], schemas: vec![cash_schema()] },
+            trust: TrustBundle { mints: vec![MintKey { schema: cash_schema().id(), holder: mc.clone(), until: None }], clerks: vec![ClerkKey { clerk: cc.clone(), sequence: seq.output(0), until: None }], classes: vec![], old_access: vec![], services: vec![], groups: vec![town.group_public_key.clone()], old_groups: vec![], schemas: vec![cash_schema()], authorities: vec![RightKey { right: rights::CREATE_SCOPE.into(), holder: sc.clone() }] },
             attest: Default::default(),
             root,
             root_cred: rc,
             clerk,
             minter,
             minter_cred: mc,
+            scoper,
+            scoper_cred: sc,
             cash_budget: cash.output(0),
         };
         let mut node = Node {
@@ -661,8 +672,16 @@ impl Node {
                 keep.insert(r.id(), r);
             }
         }
+        // The board scopes, and the delegation behind each unless the
+        // published bundle trusts its key, as before the first epoch.
+        let vouched = |r: &Record| self.know.trust().is_some_and(|b| b.authorizes(rights::CREATE_SCOPE, &r.signer));
         for r in self.view.records().iter().filter(|r| matches!(r.op, Op::CreateScope { .. })) {
             keep.insert(r.id(), r.clone());
+            if let Op::CreateScope { authority, .. } = &r.op {
+                if let Some(d) = self.view.records().iter().find(|d| d.output(0) == *authority && matches!(d.op, Op::Derive { .. })).filter(|_| !vouched(r)) {
+                    keep.insert(d.id(), d.clone());
+                }
+            }
         }
         let mut bundle = self.bundle();
         bundle.records = self.view.records().iter().filter(|r| keep.contains_key(&r.id())).cloned().collect();

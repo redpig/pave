@@ -102,6 +102,18 @@ pub struct TrustBundle {
     /// carries what each token is.
     #[serde(default)]
     pub schemas: Vec<Schema>,
+    /// Keys trusted to exercise the town's rights, creating its scopes, say,
+    /// without the capability chain from its root: so the root signs
+    /// nothing a member needs and can stay offline.
+    #[serde(default)]
+    pub authorities: Vec<RightKey>,
+}
+
+/// A key trusted for one of the town's rights (`kernel::objects::rights`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RightKey {
+    pub right: String,
+    pub holder: Credential,
 }
 
 /// A replaced registrar's transfer-credential group, ticketed until an epoch.
@@ -154,6 +166,11 @@ impl TrustBundle {
     /// the budget behind it.
     pub fn vouches(&self, rec: &Record) -> bool {
         matches!(&rec.op, Op::Mint { schema, .. } if self.mints.iter().any(|m| m.schema == *schema && m.holder == rec.signer) && self.schemas.iter().any(|s| s.id() == *schema))
+    }
+
+    /// Whether this bundle trusts `holder` for `right`.
+    pub fn authorizes(&self, right: &str, holder: &Credential) -> bool {
+        self.authorities.iter().any(|a| a.right == right && a.holder == *holder)
     }
 
     /// Whether `holder` was trusted to mint `schema` at epoch `at`.

@@ -431,11 +431,20 @@ fn a_new_member_starts_at_the_current_epoch() {
         refill(town, &mut n);
         (n, e.epoch.is_some())
     };
+    // Before the first bundle, the scopes come with the root's delegation.
+    let (ann, _) = enroll(&mut town, "ann");
+    assert!(ann.view.scope(&ann.town.jobs.scope).is_some() && ann.view.scope(&ann.town.reports.scope).is_some());
     for _ in 0..30 {
         town.roll_epoch(BTreeSet::new(), BTreeSet::new()).unwrap();
     }
     let (mut dee, handed) = enroll(&mut town, "dee");
     assert!(handed);
+    // After it, nothing the root signed: the scopes on the scope key the bundle names.
+    assert!(dee.view.records().iter().all(|r| r.signer != town.town.genesis.rooting), "the root can stay offline");
+    assert!(dee.view.scope(&dee.town.jobs.scope).is_some() && dee.view.scope(&dee.town.reports.scope).is_some());
+    let stranger = dee.receive().unwrap();
+    let rogue = pave_kernel::sign(dee.view.scheme(), &dee.key, &stranger, pave_kernel::Op::CreateScope { parent: town.town.genesis.root_scope(), rules: Default::default(), authority: pave_kernel::hash::Hash([6; 32]) });
+    assert!(dee.view.apply(&rogue).is_err(), "a scope by a key the bundle doesn't name");
     let seq = town.town.sequence;
     let rolls = |n: &Node| n.view.records().iter().filter(|r| matches!(&r.op, pave_kernel::Op::Transfer { receipt, .. } if n.know.epoch_data.contains_key(receipt))).count();
     assert_eq!(rolls(&dee), 1, "the current epoch's roll, not thirty");
