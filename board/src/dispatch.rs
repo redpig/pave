@@ -132,7 +132,7 @@ impl MemberCard {
         PendingKey::generate(&pave_scheme_briolette::join_nonce())
     }
     pub fn finish(d: &Dispatch, pending: PendingKey, reply: &JoinReply) -> Result<MemberCard, String> {
-        let key = pending.finish(&BrioletteV1 { group_public_key: d.roll.clone() }, reply)?;
+        let key = pending.finish(&BrioletteV1::of(d.roll.clone()), reply)?;
         Ok(MemberCard { dispatch: d.id, key })
     }
 }
@@ -266,7 +266,7 @@ impl Node {
 
     /// Courier: keep the day credential.
     pub fn day_card(d: &Dispatch, day: u64, pending: PendingKey, c: &CheckedIn) -> Result<DayCard, String> {
-        let key = pending.finish(&BrioletteV1 { group_public_key: c.group.clone() }, &c.reply)?;
+        let key = pending.finish(&BrioletteV1::of(c.group.clone()), &c.reply)?;
         Ok(DayCard { dispatch: d.id, day, group: c.group.clone(), key })
     }
 

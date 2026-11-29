@@ -520,7 +520,7 @@ impl Node {
     /// The mint's own pseudonym for `purpose`, as its access credential
     /// would show it.
     fn own_nym(&self, purpose: &Hash) -> Vec<u8> {
-        let a = BrioletteV1 { group_public_key: self.town.classes[&self.class].group_public_key.clone() };
+        let a = BrioletteV1::of(self.town.classes[&self.class].group_public_key.clone());
         let access = a.credential(&self.access);
         let sig = a.sign(&self.access, &access, b"pave/board/own", Some(&count_basename(purpose)));
         a.nym(&sig).unwrap_or_default()

@@ -130,6 +130,12 @@ impl<S: Scheme> View<S> {
     pub fn scheme(&self) -> &S {
         &self.scheme
     }
+
+    /// The scheme, to learn keys it should also trust (a rotated issuer's
+    /// group). Records already applied stay as they are.
+    pub fn scheme_mut(&mut self) -> &mut S {
+        &mut self.scheme
+    }
     pub fn genesis(&self) -> &Genesis {
         &self.genesis
     }

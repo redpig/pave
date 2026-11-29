@@ -89,6 +89,10 @@ pub struct TrustBundle {
     /// Where the town's services are, by name.
     #[serde(default)]
     pub services: Vec<(String, String)>,
+    /// Every transfer-credential group the town trusts: its registrar's,
+    /// and any it replaced whose members' signatures still circulate.
+    #[serde(default)]
+    pub groups: Vec<Vec<u8>>,
 }
 
 /// A class's access-credential group key, accepted until an epoch.

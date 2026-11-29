@@ -80,9 +80,7 @@ impl Node {
                 self.epoch()
             ));
         }
-        let a = BrioletteV1 {
-            group_public_key: self.town.classes[&self.class].group_public_key.clone(),
-        };
+        let a = BrioletteV1::of(self.town.classes[&self.class].group_public_key.clone(),);
         let access = a.credential(&self.access);
         let sig = a.sign(
             &self.access,
@@ -104,7 +102,7 @@ impl Node {
         let msg = signed(service, c);
         let bsn = basename(service, c.epoch);
         let admitted = self.access_groups().into_iter().find_map(|(name, group_public_key)| {
-            let a = BrioletteV1 { group_public_key };
+            let a = BrioletteV1::of(group_public_key);
             (a.verify(&p.access, &msg, Some(&bsn), &p.sig))
                 .then(|| a.nym(&p.sig))
                 .flatten()

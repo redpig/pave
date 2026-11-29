@@ -24,10 +24,26 @@ pub const CREDENTIAL_LENGTH: usize = 4 * G1_LENGTH;
 pub const SIGNATURE_LENGTH: usize = 3 * 32 + 4 * G1_LENGTH - CREDENTIAL_LENGTH;
 pub const SIGNATURE_WITH_NYM_LENGTH: usize = SIGNATURE_LENGTH + G1_LENGTH;
 
-/// The scheme: verification needs only the issuer's group public key.
+/// The scheme: verification needs only the issuer's group public key, and
+/// any other groups the town still trusts (a registrar rotated through its
+/// trust bundle, as Briolette rotates transfer-credential groups). A
+/// credential is checked under the group it belongs to.
 #[derive(Clone)]
 pub struct BrioletteV1 {
     pub group_public_key: Vec<u8>,
+    pub also: Vec<Vec<u8>>,
+}
+
+impl BrioletteV1 {
+    /// The scheme for one group.
+    pub fn of(group_public_key: Vec<u8>) -> BrioletteV1 {
+        BrioletteV1 { group_public_key, also: vec![] }
+    }
+
+    /// The trusted group `cred` belongs to, if any.
+    fn group_of(&self, cred: &Vec<u8>) -> Option<&Vec<u8>> {
+        std::iter::once(&self.group_public_key).chain(self.also.iter()).find(|g| v1::credential_in_group(cred, g))
+    }
 }
 
 /// The group issuer: issues credentials on holders' public keys. In pave
@@ -106,7 +122,7 @@ impl Issuer {
     }
 
     pub fn scheme(&self) -> BrioletteV1 {
-        BrioletteV1 { group_public_key: self.group_public_key.clone() }
+        BrioletteV1::of(self.group_public_key.clone())
     }
 
     /// Issue a credential on a join request. Fails unless the request proves
@@ -179,7 +195,8 @@ impl Scheme for BrioletteV1 {
         }
         let mut full = sig.0.clone();
         v1::inflate_signature(&cred.0, &mut full);
-        v1::verify(&self.group_public_key, &basename.map(|b| b.to_vec()), &Some(cred.0.clone()), &full, &msg.to_vec())
+        let Some(group) = (if self.also.is_empty() { Some(&self.group_public_key) } else { self.group_of(&cred.0) }) else { return false };
+        v1::verify(group, &basename.map(|b| b.to_vec()), &Some(cred.0.clone()), &full, &msg.to_vec())
     }
 
     fn nym(&self, sig: &Sig) -> Option<Vec<u8>> {
@@ -191,6 +208,6 @@ impl Scheme for BrioletteV1 {
     }
 
     fn verify_not_cheat(&self, cred: &Credential, cheats: &[(Vec<u8>, Vec<u8>)], ctx: &[u8], proof: &[u8]) -> bool {
-        v1::credential_in_group(&cred.0, &self.group_public_key) && nonrevoked::verify(&cred.0, cheats, ctx, proof)
+        self.group_of(&cred.0).is_some() && nonrevoked::verify(&cred.0, cheats, ctx, proof)
     }
 }

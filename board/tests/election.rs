@@ -124,7 +124,7 @@ fn election() {
     // another election, and no ballot carries a roll credential.
     let nym_in = |e: &Election, n: &Node, card: &VoterCard| {
         let req = n.vote_request(e, card, &n.view.scheme().credential(&n.key));
-        pave_scheme_briolette::BrioletteV1 { group_public_key: vec![] }.nym(&req.sig).unwrap()
+        pave_scheme_briolette::BrioletteV1::of(vec![]).nym(&req.sig).unwrap()
     };
     let same_key = VoterCard { election: other.id, district: "d1".into(), key: cc.key.clone() };
     assert_ne!(nym_in(&e, carol, &cc), nym_in(&other, carol, &same_key), "the same key, unrelated across elections");

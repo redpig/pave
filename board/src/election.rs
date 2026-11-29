@@ -117,7 +117,7 @@ impl VoterCard {
     }
     pub fn finish(e: &Election, district: &str, pending: PendingKey, reply: &JoinReply) -> Result<VoterCard, String> {
         let gpk = e.districts.get(district).ok_or("no such district")?;
-        let key = pending.finish(&BrioletteV1 { group_public_key: gpk.clone() }, reply)?;
+        let key = pending.finish(&BrioletteV1::of(gpk.clone()), reply)?;
         Ok(VoterCard { election: e.id, district: district.into(), key })
     }
 }

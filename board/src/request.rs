@@ -120,14 +120,14 @@ impl RequestSpec {
 
     #[allow(clippy::too_many_arguments)]
     fn sign_at<B: Serialize>(&self, at: u64, key: &HolderKey, group: &[u8], period: u64, slot: u32, body: B, ruled: &[Cheat], basenames: &[Vec<u8>], shown: &[(&HolderKey, &[u8])]) -> Result<Request<B>, String> {
-        let a = BrioletteV1 { group_public_key: group.to_vec() };
+        let a = BrioletteV1::of(group.to_vec());
         let signer = a.credential(key);
         let standing = Standing::prove(&a, key, &signer, ruled).ok_or("ruled out: no standing against the mint's list")?;
         let msg = self.bytes(period, slot, at, &body, &standing);
         let sig = a.sign(key, &signer, &msg, Some(&self.basename(period, slot)));
         let mut also: Vec<Also> = basenames.iter().map(|b| Also::Basename { basename: b.clone(), sig: a.sign(key, &signer, &msg, Some(b)) }).collect();
         for (k, g) in shown {
-            let s = BrioletteV1 { group_public_key: g.to_vec() };
+            let s = BrioletteV1::of(g.to_vec());
             let credential = s.credential(k);
             let sig = s.sign(k, &credential, &msg, None);
             also.push(Also::Shown { credential, sig });
@@ -153,7 +153,7 @@ impl RequestSpec {
         let bsn = self.basename(req.period, req.slot);
         let (group, a) = groups
             .into_iter()
-            .map(|(name, g)| (name.clone(), BrioletteV1 { group_public_key: g.clone() }))
+            .map(|(name, g)| (name.clone(), BrioletteV1::of(g.clone())))
             .find(|(_, a)| a.verify(&req.signer, &msg, Some(&bsn), &req.sig))
             .ok_or("not signed by a member")?;
         let nym = a.nym(&req.sig).ok_or("no pseudonym")?;
@@ -168,7 +168,7 @@ impl RequestSpec {
         for (x, e) in req.also.iter().zip(expect) {
             match (x, e) {
                 (Also::Basename { basename, sig }, Expect::Basename(want)) if basename == want && a.verify(&req.signer, &msg, Some(basename), sig) => also.push(Some(a.nym(sig).ok_or("no pseudonym")?)),
-                (Also::Shown { credential, sig }, Expect::Shown(g)) if (BrioletteV1 { group_public_key: g.to_vec() }).verify(credential, &msg, None, sig) => also.push(None),
+                (Also::Shown { credential, sig }, Expect::Shown(g)) if (BrioletteV1::of(g.to_vec())).verify(credential, &msg, None, sig) => also.push(None),
                 _ => return Err("an extra signature doesn't check out".into()),
             }
         }
@@ -183,7 +183,7 @@ mod tests {
 
     fn member(i: &Issuer) -> HolderKey {
         let (p, req) = PendingKey::generate(&pave_scheme_briolette::join_nonce());
-        p.finish(&BrioletteV1 { group_public_key: i.group_public_key.clone() }, &i.issue(&req).unwrap()).unwrap()
+        p.finish(&BrioletteV1::of(i.group_public_key.clone()), &i.issue(&req).unwrap()).unwrap()
     }
 
     fn spec(linkage: Linkage, skew: Option<u64>) -> RequestSpec {

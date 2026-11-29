@@ -53,6 +53,11 @@ pub struct Class {
 pub struct Town {
     pub genesis: Genesis,
     pub group_public_key: Vec<u8>,
+    /// Other transfer-credential groups the town still trusts, from a
+    /// rotated registrar: a new member needs them to check the records it
+    /// gets before it has a trust bundle.
+    #[serde(default)]
+    pub groups: Vec<Vec<u8>>,
     pub sequence: Hash,
     pub clerk: Credential,
     pub cash: Hash,
@@ -113,6 +118,9 @@ pub struct Operator {
     /// What the town trusts, published by hash in each epoch's data.
     #[serde(default)]
     pub trust: TrustBundle,
+    /// Recovery bindings and what's been recovered (board/src/recovery.rs).
+    #[serde(default)]
+    pub recovery: crate::recovery::Recovery,
     /// What device attestations the town trusts, and which classes only an
     /// attestation grants. See [`crate::attest`].
     #[serde(default)]
@@ -441,6 +449,7 @@ impl Node {
         let town = Town {
             genesis,
             group_public_key: registrar.group_public_key.clone(),
+            groups: vec![],
             sequence: seq.output(0),
             clerk: cc.clone(),
             cash: cash_schema().id(),
@@ -470,7 +479,8 @@ impl Node {
             dispatches: BTreeMap::new(),
             held: vec![],
             holds: vec![],
-            trust: TrustBundle { mints: vec![MintKey { schema: cash_schema().id(), holder: mc.clone(), until: None }], clerks: vec![ClerkKey { clerk: cc.clone(), sequence: seq.output(0), until: None }], classes: vec![], old_access: vec![], services: vec![] },
+            recovery: Default::default(),
+            trust: TrustBundle { mints: vec![MintKey { schema: cash_schema().id(), holder: mc.clone(), until: None }], clerks: vec![ClerkKey { clerk: cc.clone(), sequence: seq.output(0), until: None }], classes: vec![], old_access: vec![], services: vec![], groups: vec![town.group_public_key.clone()] },
             attest: Default::default(),
             root,
             root_cred: rc,
@@ -647,10 +657,10 @@ impl Node {
     /// As [`Node::finish_enrollment`], sealing the state under `vault`: on a
     /// phone, the platform keystore.
     pub fn finish_enrollment_with(pending: PendingJoin, e: &Enrollment, name: &str, out: &Path, vault: Box<dyn Keystore>) -> Result<Node, String> {
-        let s = BrioletteV1 { group_public_key: e.town.group_public_key.clone() };
+        let s = BrioletteV1 { group_public_key: e.town.group_public_key.clone(), also: e.town.groups.clone() };
         let class = e.town.classes.get(&e.class).ok_or("unknown class")?;
         let key = pending.transfer.finish(&s, &e.transfer)?;
-        let access = pending.access.finish(&BrioletteV1 { group_public_key: class.group_public_key.clone() }, &e.access)?;
+        let access = pending.access.finish(&BrioletteV1::of(class.group_public_key.clone()), &e.access)?;
         let mut person = Node {
             links: BTreeMap::new(),
             path: out.into(),
@@ -722,7 +732,7 @@ impl Node {
         let sealed = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let bytes = vault.open(&sealed)?;
         let saved: Saved = ciborium::from_reader(bytes.as_slice()).map_err(|e| e.to_string())?;
-        let scheme = BrioletteV1 { group_public_key: saved.town.group_public_key.clone() };
+        let scheme = BrioletteV1 { group_public_key: saved.town.group_public_key.clone(), also: saved.town.groups.clone() };
         let mut node = Node {
             links: BTreeMap::new(),
             path: path.into(),
@@ -942,6 +952,7 @@ impl Node {
         }
         if learned {
             self.refresh_clerks();
+            self.refresh_groups();
         }
         self.view.evidence().map(|e| e.basename).filter(|h| !before.contains(h)).collect()
     }
@@ -1031,6 +1042,41 @@ impl Node {
     /// Whether a ticket from `clerk` dated `epoch` is one of this town's.
     pub fn trusts_clerk(&self, clerk: &Credential, epoch: u32) -> bool {
         self.clerk_keys().iter().any(|c| c.clerk == *clerk && c.until.is_none_or(|u| epoch < u))
+    }
+
+    /// Trust the transfer groups the newest bundle names, beside this
+    /// wallet's own, so signatures from a rotated registrar's members check.
+    pub fn refresh_groups(&mut self) {
+        let own = self.view.scheme().group_public_key.clone();
+        let mut also: Vec<Vec<u8>> = self.town.groups.clone();
+        if let Some(b) = self.know.trust() {
+            also.extend(b.groups.iter().cloned());
+        }
+        also.retain(|g| *g != own);
+        also.sort();
+        also.dedup();
+        self.view.scheme_mut().also = also;
+    }
+
+    /// Operator: replace the registrar's transfer-credential issuer, as
+    /// Briolette rotates transfer-credential groups. New members join the
+    /// new group; the old one stays trusted, in the bundle and in the town
+    /// record new members get, while its members' signatures circulate.
+    pub fn rotate_registrar(&mut self) -> Result<Vec<u8>, String> {
+        let op = self.operator.as_mut().ok_or("only the town operator rotates its registrar")?;
+        let old = self.town.group_public_key.clone();
+        op.registrar = Issuer::new();
+        let new = op.registrar.group_public_key.clone();
+        if !op.trust.groups.contains(&old) {
+            op.trust.groups.push(old.clone());
+        }
+        op.trust.groups.push(new.clone());
+        self.town.group_public_key = new.clone();
+        self.town.groups.push(old);
+        self.view.scheme_mut().group_public_key = new.clone();
+        self.refresh_groups();
+        self.save()?;
+        Ok(new)
     }
 
     /// Tell the board copies which clerks' tickets count, after the bundle changes.

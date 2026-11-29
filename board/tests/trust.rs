@@ -282,3 +282,62 @@ fn services_and_access_keys_rotate() {
     refill(&mut town, &mut dee);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn the_registrar_is_rotated() {
+    // The town replaces its registrar's transfer-credential issuer. New
+    // members join the new group; old ones keep theirs. Both groups are in
+    // the bundle and in the town record a new member gets, so each checks
+    // the other's signatures. A wallet that hasn't heard of the new group
+    // can't check a new member's.
+    let dir = std::env::temp_dir().join(format!("pave-trust-registrar-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut town = Node::init_town(&dir.join("town"), "test").unwrap();
+    let enroll = |town: &mut Node, name: &str, credits: &[u64]| {
+        let (pending, req) = PendingJoin::generate();
+        let e = town.enroll(&req, "hardware", credits).unwrap();
+        let mut n = Node::finish_enrollment(pending, &e, name, &dir.join(name)).unwrap();
+        refill(town, &mut n);
+        n
+    };
+    let mut alice = enroll(&mut town, "alice", &[300]);
+    let mut carol = enroll(&mut town, "carol", &[]);
+    town.roll_epoch(BTreeSet::new(), BTreeSet::new()).unwrap();
+    let old = town.town.group_public_key.clone();
+    let new = town.rotate_registrar().unwrap();
+    assert_ne!(new, old);
+    town.roll_epoch(BTreeSet::new(), BTreeSet::new()).unwrap();
+    let mut dee = enroll(&mut town, "dee", &[200]);
+    assert_eq!(dee.town.group_public_key, new);
+    assert!(dee.view.scheme().also.contains(&old), "a new member trusts the old group from the start");
+    meet(&mut alice, &mut town);
+    assert!(alice.view.scheme().also.contains(&new), "an old member learns the new one from the bundle");
+    let pay = |from: &mut Node, to: &mut Node, amount: u64, memo: u8| {
+        meet(from, to);
+        let inv = to.invoice_for(amount, pave_kernel::hash::Hash([memo; 32])).unwrap();
+        from.check_invoice(&inv)?;
+        let offer = from.offer(&inv)?;
+        let lacks = to.lacks(&offer);
+        let p = from.propose(&offer, &lacks, &pave_protocol::cheat_list(&from.view))?;
+        match to.judge(&p) {
+            pave_board::pay::PayVerdict::Accept => {}
+            v => return Err(format!("{v:?}")),
+        }
+        let rec = from.pay_invoice(&inv, offer.state)?;
+        let ack = to.take_payment(&rec)?;
+        from.confirm(&rec, &ack)
+    };
+    // Old pays new, and new pays old.
+    pay(&mut alice, &mut dee, 100, 1).unwrap();
+    pay(&mut dee, &mut alice, 150, 2).unwrap();
+    // Carol hasn't heard of the new group: she can't check a signature
+    // under it. Meeting Dee brings her the bundle, and then she can.
+    assert!(!carol.view.scheme().also.contains(&new));
+    let cred = dee.receive().unwrap();
+    let sig2 = pave_kernel::Scheme::sign(dee.view.scheme(), &dee.key, &cred, b"hello", None);
+    assert!(!pave_kernel::Scheme::verify(carol.view.scheme(), &cred, b"hello", None, &sig2));
+    pay(&mut dee, &mut carol, 10, 3).unwrap();
+    assert!(carol.view.scheme().also.contains(&new));
+    assert!(pave_kernel::Scheme::verify(carol.view.scheme(), &cred, b"hello", None, &sig2));
+    let _ = std::fs::remove_dir_all(&dir);
+}
