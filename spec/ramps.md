@@ -121,36 +121,48 @@ The trust model is weaker than Bitcoin's. Co-signers can't co-sign a bank accoun
   - **Large takings** go to a ramp or the town's swapper. Both retire what they take, so the limit doesn't bind them.
   - **Many small payments** are bounded by how many merchant tickets a shop holds, and those are rationed per epoch by its pseudonym. In a partition, what a shop can move offline is at most its limit times the tickets it got beforehand.
 
-## Design: mints that cite their backing
+## Design: the treasury enforces the backing
 
-*Not built: a direction, for discussion.*
+*Partly built: mints go only to floats. The rest is a direction, for discussion.*
 
-Floats bound what an online key can lose, but a ramp's budget key can still mint anything up to its budget, and the audit that catches it is after the fact. The aim is to make a ramp's minting deterministic. It wouldn't need a fixed pool, as Bitcoin's is; a mint compromise would stop being a worry because a mint can only do what an inflow already did.
+The aim is a ramp whose minting is deterministic. It wouldn't need a fixed pool, as Bitcoin's is, and a mint compromise would stop being a worry. That takes no kernel change. A mint already issues only to a float (`board/src/float.rs`), so the treasury holding it is every coin's first hop. The treasury is where the backing is enforced, and the records are where it's audited.
 
-**The rule: every mint cites its backing.** A mint of a ramp's credit names what backs it, and only that:
-- **A deposit,** with an attestation anyone can check:
-  - for Bitcoin, an SPV proof (the block headers and a Merkle path) that the transaction paid the pool, with the deposit's commitment in its `OP_RETURN`;
-  - for a card or a bank, the provider's signature over the capture or transfer: its id, amount and reference.
-- **A retire record,** for a swap: the coin it replaces.
+**The chain: mint, then treasury, then backed payout.**
+1. **The mint** signs only refills of the treasury's float. That's built.
+2. **The treasury** pays only what an inflow backs, and each backing once:
+   - for a deposit, the confirmed transaction or the provider's capture;
+   - for a swap, the coin retired.
 
-Three checks then make the mint deterministic:
-1. **Exactly what came in:** the mint's amount is the backing's amount, less the reserve and the fee by the posted terms.
-2. **To whom it committed:** the deposit's commitment names the depositor's credential, or for a checkout top-up the merchant's invoice, so a mint paying anyone else is invalid on its face.
-3. **Once:** the backing's id is used up by the mint. A second mint citing it is a double use, made by the same signer, so the kernel's evidence catches it as it catches a double spend, with no new cryptography.
+   Each payout's receipt names its backing: a deposit's receipt does today, and a ramp swap's names the retired state. The treasury keeps a sealed log, as a co-signer does, and reads its own records, so a backing is never paid twice across a restart.
+3. **Wallets** take a ramp's credit only if its first hop is a treasury the town recognizes.
 
-A compromised mint key could then mint only what was really paid in, once, to whoever paid it. At worst it mints a deposit before the ramp does, which credits the same depositor. The town's budget stays as a second bound, but it's no longer the only one.
+**Recognizing the treasury.** A float is any mint's first holder, so a stolen budget key could mint to itself and pose as a treasury. The treasury's credentials must therefore be certified by the town, not by the mint key:
+- The treasury's tickets are tagged as the treasury of its ramp. The town's clerk issues them to a pseudonym the registrar certified, as it does merchant tickets.
+- A wallet checks that tag on the first holder after the mint, offline.
+- Coins minted anywhere else are refused, so a stolen mint key alone can only fill the treasury's float. The surplus sits there, unpaid and visible.
 
-**What it changes:**
-- **The kernel:** `Mint` consumes only its budget state today, so a deposit's id can't be the thing used up. The smallest change is an optional `backing` on `Mint`, used up like a state it consumes: never before seen, and usable once. That is a nullifier, and it extends invariant 6 (detectable conflict) from states to backings. The kernel needs no domain words: it treats the backing as opaque bytes.
-- **Acceptance:** checking an attestation is the recipient's choice, as expiry is. A wallet that can, such as a swapper, a co-signer, a ramp taking a cash-out, or an online wallet, verifies it. An offline wallet trusts the citation, which is safe enough because a mint citing a backing that doesn't check out is signed evidence against its key.
-- **Floats:** a backed mint needn't go through a float. It can pay the committed credential directly, so provenance is the mint alone again. Floats remain for credit created from nothing: enrollment grants, and the town's own issuance.
-- **Swaps:** the retire record must travel with the new coin for anyone to check it, which links the old coin's history to the new one. Swaps cut that link today, so this is a real tradeoff. Alternatives are a validator's signature over the retire, or checking only where value leaves.
+**The audit.** Anyone holding the records can check four things:
+- No backing was paid twice (`ramp_ledger`'s double credits, already).
+- Every refill was either paid out against backings or retired.
+- Each backing is genuine. The treasury posts its attestations on the board: an SPV proof for a Bitcoin deposit, or the provider's signed capture for a card. A checkout payout's receipt carries the merchant's invoice memo, so the attestations are also where each one's backing is named.
+- A swap is one-for-one against its retire record. The record stays with the treasury and the auditors, so no history travels with the new coin, and swaps keep cutting it.
+
+**What a compromise costs:**
+- **The mint key alone:** nothing. It can only add unpaid float.
+- **The treasury's key:** at most its float, paid against backings that don't check out. The records and the posted attestations prove it. The town revokes the treasury's certification, and wallets refuse coins from its tickets from then on, within the revocation window, as for any revoked group.
+
+Compared with a nullifier on `Mint` in the kernel, a double payout here is an auditor's finding, with the records as proof, rather than kernel evidence that strips the key's standing everywhere at once. The answer is the town's: revoking the treasury's certification. That fits a certified, accountable role, and the kernel stays as it is.
+
+**To build:**
+- tickets tagged as the treasury's, and the acceptance check on a coin's first hop;
+- the treasury's backing log;
+- attestations posted on the board, and an auditor's check against them.
 
 **Open questions:**
-- **Headers for Bitcoin:** where an offline wallet gets them. They could be checkpoints carried in the town's epoch data, which trusts the town's anchor, or the check could happen only online.
-- **Reorgs:** a reorg deeper than `min_conf` removes a backing after its credit is out, as today (RP2); the difference is that it's provable.
-- **The provider's signing key:** its rotation, and how a card network's chargeback, which reverses an attested capture, sits with a mint that was valid when made. The reversal machinery stays.
-- **Outflows:** whether the same rule should bind them, so that every payout cites the retire records it pays out. On Bitcoin the co-signers already check this.
+- **Headers for Bitcoin,** so an auditor or a swapper can check SPV proofs: checkpoints in the town's epoch data, or a node of its own.
+- **Reorgs:** a reorg deeper than `min_conf` removes a backing after its credit is out, as today (RP2), but now provably.
+- **The provider's signing key:** its rotation. A chargeback still reverses an attested capture through the existing reversal machinery.
+- **Outflows:** whether every payout should cite the retire records it pays out. On Bitcoin the co-signers already check this.
 
 ## What's built and what isn't
 
