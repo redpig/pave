@@ -1474,6 +1474,20 @@ fn the_float_is_audited_against_attestations() {
     let theft = rampn.pay_from_float(&schema, vec![(500, me)], Hash([9; 32]), ramp.info.float).unwrap();
     let a = audit(&rampn, &ramp.info, &key, &atts);
     assert_eq!(a.unbacked, vec![theft.id()]);
+    // Nor can it reuse a real top-up's receipt to pay out more than the
+    // top-up backed.
+    let root = ramp.credited(&rampn, &psp, &atts[0].capture.id).unwrap().unwrap();
+    let receipt = match &rampn.view.creator(&root).unwrap().op {
+        pave_kernel::Op::Split { receipt, .. } => *receipt,
+        op => panic!("{op:?}"),
+    };
+    let me = rampn.receive().unwrap();
+    let inflated = rampn.pay_from_float(&schema, vec![(5_000, me)], receipt, ramp.info.float).unwrap();
+    assert!(audit(&rampn, &ramp.info, &key, &atts).unbacked.contains(&inflated.id()));
+    // Or to pay it out a second time, for less.
+    let me = rampn.receive().unwrap();
+    let again = rampn.pay_from_float(&schema, vec![(1, me)], receipt, ramp.info.float).unwrap();
+    assert!(audit(&rampn, &ramp.info, &key, &atts).unbacked.contains(&again.id()));
     // An attestation the provider didn't sign is bad, and backs nothing.
     let mut forged = atts[0].clone();
     forged.capture.amount += 1;

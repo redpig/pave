@@ -1881,6 +1881,8 @@ pub fn audit(node: &Node, info: &RampInfo, provider: &bitcoin::secp256k1::Public
         }
     }
     let floats = node.float_states(&info.schema);
+    // Each backing pays out once.
+    let mut used: BTreeSet<Hash> = BTreeSet::new();
     for r in node.view.records() {
         let (from, receipt, paid) = match &r.op {
             Op::Split { state, parts, receipt } => {
@@ -1895,7 +1897,7 @@ pub fn audit(node: &Node, info: &RampInfo, provider: &bitcoin::secp256k1::Public
             continue;
         }
         match backed.get(&receipt) {
-            Some(v) if paid <= *v => {}
+            Some(v) if paid <= *v && used.insert(receipt) => {}
             _ => audit.unbacked.push(r.id()),
         }
     }
