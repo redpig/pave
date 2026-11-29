@@ -57,12 +57,12 @@ Everything else pave takes from Briolette is design, not code, mapped below.
 
 | Area | Briolette | Pave | Status |
 |---|---|---|---|
-| **Root of trust** | The state signing key, installed out of band | The town's genesis and its `Town` record, handed over at enrollment | Same role. In pave it never changes |
-| **Trust bundle** | `ExtendedEpochData`, committed by hash in each signed epoch: group, epoch, ticket and mint keys, class policies, epoch length, services | Epoch data carries only revoked groups | **Missing.** Nothing rotates (O4) |
-| **Mint trust** | By key, in the bundle; revocable by dropping the key | By structure: any budget chain rooted in the genesis capability | **Differs.** A mint can't be revoked. Mints now issue only to floats (`board/src/float.rs`) |
+| **Root of trust** | The state signing key, installed out of band | The town's genesis and its `Town` record, handed over at enrollment; the epoch sequence's holder signs each epoch and its bundle | Same role. The clerk holding the sequence rotates through the bundle |
+| **Trust bundle** | `ExtendedEpochData`, committed by hash in each signed epoch: group, epoch, ticket and mint keys, class policies, epoch length, services | `TrustBundle`, committed by hash in each epoch's data: mint keys by schema, clerks with the epoch each was replaced, class ticket lifetimes | Built in part. Not yet: the registrar's groups, service addresses, carrying bundles in gossip proofs (sync carries them) |
+| **Mint trust** | By key, in the bundle; revocable by dropping the key | By key, in the bundle, for the gated schemas (cash, ramp credit); a dropped key's later mints are refused. Mints issue only to floats (`board/src/float.rs`) | Same |
 | **Treasury and pools** | Mint to a treasury on a long ticket; swappers and recovery hold pools | Floats: a mint issues only to its issuer's float, and everyone is paid from one | Same model, arrived at separately |
 | **Token lifetime** | `valid_until`, set by the mint in the base; historical tickets' expiry not checked | Soft expiry on the last hop; hard expiry from the first ticket's epoch | Differs: pave dates a coin by its first holder's ticket, so a float holding coins must rotate (`FLOAT_LIFE`) |
-| **Tickets** | Group, lifetime, created-on; clerk-signed; per-class lifetimes; refresh keeps the credential | Group, epoch, `max_spend`, `respend`, tag; lifetime is the schema's soft expiry for everyone | **Partly missing:** lifetimes by class and ticket refresh |
+| **Tickets** | Group, lifetime, created-on; clerk-signed; per-class lifetimes; refresh keeps the credential | Group, epoch, `max_spend`, `respend`, tag, and a lifetime by class from the bundle; refresh keeps the credential and group | Same |
 | **Ticket requests** | Signed by the network credential with an epoch basename, a few slots per epoch | Signed by the class's access credential, `REFILL_SLOTS` an epoch | Same |
 | **Network access** | Network credential per vendor group; services rate-limit by pseudonym | Access credential per class (`board/src/nac.rs`) | Same |
 | **Transfers** | Basename = previous signature | Basename = the state spent (kernel) | Same idea |
@@ -80,12 +80,25 @@ Everything else pave takes from Briolette is design, not code, mapped below.
 | **Attestation** | Registrar checks a hardware chain | `board/src/attest.rs`, stricter (below) | Built |
 | **Decentralization** | Epoch contract, revocation registry, regional swaps with bonded pools | Activity-driven epochs; floats | Regional swaps missing |
 
-## What pave should take, in order
+## What pave has taken, and what's next
 
-1. **A trust bundle in epoch data.** Each epoch's data commits by hash to the town's trusted keys: its clerks, its registrar's groups, the budget holders that may mint (by schema), class policies, and service addresses. Wallets carry it the way they carry revoked groups, and the town's epoch key signs it. This closes O4, and it makes mints revocable: a coin's mint must be by a key the bundle trusted when the coin's float ticket was issued. A ramp's anchor commits to the bundle's hash, as the fork's bridge anchors its key registry.
-2. **Ticket policy by class, and refresh.** Lifetimes by class in the bundle, as Briolette's group policies are, and a refresh that keeps a ticket's credential for persistent payment identities.
-3. **A stated eviction bound,** from pave's own parameters: soft expiry, the revocation window, the gossip tiers.
-4. **Recovery.** Briolette's design fits pave's floats directly: an opt-in binding registered before loss, recovery after the lost wallet's holdings expire, paid from a pool.
+Taken:
+1. **A trust bundle in epoch data:**
+   - mint keys by gated schema, so a mint can be dropped;
+   - clerks, so the clerk rotates;
+   - class ticket lifetimes.
+
+   See [protocol.md](../spec/protocol.md), "The trust bundle", and `board/tests/trust.rs`.
+2. **Ticket refresh,** keeping a ticket's credential and group.
+
+Next:
+1. **The rest of the bundle:**
+   - the registrar's groups and the classes' access keys;
+   - service addresses;
+   - bundles carried in gossip proofs, not only in sync;
+   - a ramp's anchor committing to the bundle's hash, as the fork's bridge anchors its key registry.
+2. **A stated eviction bound,** from pave's own parameters: soft expiry and class lifetimes, the revocation window, the gossip tiers.
+3. **Recovery.** Briolette's design fits pave's floats directly: an opt-in binding registered before loss, recovery after the lost wallet's holdings expire, paid from a pool.
 
 ## What else the fork has
 

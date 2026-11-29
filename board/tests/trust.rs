@@ -144,6 +144,22 @@ fn the_clerk_is_rotated() {
     t.epoch = at;
     forged.ticket = pave_protocol::SignedTicket::issue(alice.view.scheme(), &old_key, &old, t);
     assert!(alice.check_invoice(&forged).unwrap_err().contains("replaced"));
+    // Nor a coin moved to a credential with such a ticket: Alice puts her
+    // coin under one and offers it to Bob, who refuses it.
+    let x = alice.receive().unwrap();
+    let mut xt = alice.know.tickets[&x].ticket.clone();
+    xt.epoch = at;
+    let s = alice.view.scheme().clone();
+    assert!(alice.know.add_ticket(&s, pave_protocol::SignedTicket::issue(&s, &old_key, &old, xt)));
+    let coin = alice.my_coins()[0].clone();
+    let moved = pave_kernel::sign(&s, &alice.key, &coin.holder, pave_kernel::Op::Transfer { state: coin.state, to: x.clone(), receipt: pave_kernel::hash::Hash([3; 32]) });
+    alice.view.apply(&moved).unwrap();
+    let inv = bob.invoice_for(50, pave_kernel::hash::Hash([4; 32])).unwrap();
+    meet(&mut alice, &mut bob);
+    let offer = alice.offer(&inv).unwrap();
+    let lacks = bob.lacks(&offer);
+    let p = alice.propose(&offer, &lacks, &pave_protocol::cheat_list(&alice.view)).unwrap();
+    assert!(matches!(bob.judge(&p), pave_board::pay::PayVerdict::Refuse(e) if e.contains("UntrustedClerk")), "{:?}", bob.judge(&p));
     // The town restarts with its new clerk, and goes on rolling and issuing.
     drop(town);
     let mut town = Node::load(&dir.join("town")).unwrap();
