@@ -54,7 +54,16 @@ fn a_lost_wallet_is_recovered() {
     // Alice loses her phone. She enrolls a new wallet; Bob claims for it.
     let mut alice2 = join(&mut town, "alice2", &dir, &[]);
     let to = alice2.receive().unwrap();
+    let to = alice2.know.tickets[&to].clone();
     let claim = bob.recovery_claim(&binding, &delegate, &to);
+    // The claim's ticket must be the town's, for the credential it names.
+    let mut other = claim.clone();
+    other.ticket = bob.know.tickets.values().find(|t| t.ticket.credential != claim.to).unwrap().clone();
+    assert!(town.recover(&other).unwrap_err().contains("ticket"));
+    let mut forged = claim.clone();
+    let fake = bob.receive().unwrap();
+    forged.ticket = pave_protocol::SignedTicket::issue(bob.view.scheme(), &bob.key, &fake, pave_protocol::Ticket { lifetime: None, ..claim.ticket.ticket.clone() });
+    assert!(town.recover(&forged).unwrap_err().contains("ticket"), "signed by no clerk");
     assert!(town.recover(&claim).unwrap_err().contains("not yet"), "her coins could still be live");
     // Someone other than her delegate can't claim.
     let mut eve = join(&mut town, "eve", &dir, &[]);
@@ -104,6 +113,7 @@ fn a_cancelled_binding_recovers_nothing() {
     let (cred, sig) = alice.recovery_cancel(&req.id).unwrap();
     town.cancel_binding(&req.id, &cred, &sig).unwrap();
     let to = bob.receive().unwrap();
+    let to = bob.know.tickets[&to].clone();
     assert!(town.recover(&bob.recovery_claim(&req.id, &delegate, &to)).unwrap_err().contains("cancelled"));
     let _ = std::fs::remove_dir_all(&dir);
 }

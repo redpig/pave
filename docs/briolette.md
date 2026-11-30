@@ -75,7 +75,7 @@ Everything else pave takes from Briolette is design, not code, mapped below.
 | **Merchant identity** | A fixed ticket certified with a tax id | Merchant tickets tagged with a licence, under a certified stable pseudonym (A7) | Same, plus a respend limit |
 | **KYC tags** | Tickets tagged with an out-of-band assertion | A per-purpose pseudonym tag on tickets | Same idea |
 | **Escrow** | An escrow tag, settled through the swapper | An escrow holder both parties choose (disputes) | Differs in mechanism |
-| **Recovery** | Opt-in binding; after expiry; paid from a pool | Opt-in binding under a pseudonym of its own; holdings registered under it; a delegate's claim pays dead coins' worth from the float; the pseudonym is then held (`board/src/recovery.rs`) | Same, without a tokenmap: the holder registers its holdings |
+| **Recovery** | Opt-in binding; after expiry; paid from a pool | Opt-in binding under a pseudonym of its own; holdings registered under it; a delegate's claim pays dead coins' worth from the float; the pseudonym is then held (`board/src/recovery.rs`). Each issuer recovers its own: the town its cash, a ramp its credit, whose float's audit checks the coins each recovery names | Same, without a tokenmap: the holder registers its holdings |
 | **Bridge** | Deposit to the depositor's ticket; federation co-signs; key registry anchored | Ramps: deposit to a fresh credential via the float; co-signers; the anchor commits to the ledger and the trust bundle's hash | Same aim, by hash rather than a key registry |
 | **Attestation** | Registrar checks a hardware chain | `board/src/attest.rs`, stricter (below) | Built |
 | **Decentralization** | Epoch contract, revocation registry, regional swaps with bonded pools | Activity-driven epochs; floats | Regional swaps missing |
@@ -92,7 +92,7 @@ Taken:
 2. **Ticket refresh,** keeping a ticket's credential and group.
 3. **The rest of the bundle:** the registrar's groups and classes' access keys rotate, service addresses are named, bundles travel in gossip proofs, and a ramp's anchor commits to the bundle.
 4. **An eviction bound** ([protocol.md](../spec/protocol.md), "The eviction bound").
-5. **Recovery** of town cash, from the float.
+5. **Recovery** of town cash and of a card ramp's credit, each from its issuer's float; the ramp's audited against the dead coins it names.
 6. **Retiring a rotated registrar's group.** Its credentials are ticketed only until a last epoch in the bundle, by which members rejoin the new group once each, and the town's own key moves at rotation (`board/src/rejoin.rs`).
 7. **Mints trusted by key alone.** A coin's provenance starts at its mint, as a token's base does; the bundle carries the gated schemas' definitions with their keys.
 8. **Epochs taken on the clerk's signature.** A new member starts from the epoch its enrollment hands over, and a wallet behind takes a later one from any peer: at epoch 30 a new member checks one roll, not thirty.
@@ -101,7 +101,6 @@ Taken:
 
 Next:
 1. **More than one trust bundle on a wallet:** mint keys a wallet adds itself, such as another issuer's, as Briolette lets a wallet trust a mint the operator doesn't.
-2. Recovery for ramp credit, whose expired backing goes to the reserve today.
 
 ## What else the fork has
 

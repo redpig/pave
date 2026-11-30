@@ -1468,11 +1468,11 @@ fn the_float_is_audited_against_attestations() {
     let key = psp.attest_key();
     let atts = ramp.attestations(&rampn, &psp).unwrap();
     assert_eq!(atts.len(), 2, "the top-up and the purchase");
-    assert_eq!(audit(&rampn, &ramp.info, &key, &atts), Default::default());
+    assert_eq!(audit(&rampn, &ramp.info, &key, &atts, &[]), Default::default());
     // The ramp's key, stolen, pays itself from the float.
     let me = rampn.receive().unwrap();
     let theft = rampn.pay_from_float(&schema, vec![(500, me)], Hash([9; 32]), ramp.info.float).unwrap();
-    let a = audit(&rampn, &ramp.info, &key, &atts);
+    let a = audit(&rampn, &ramp.info, &key, &atts, &[]);
     assert_eq!(a.unbacked, vec![theft.id()]);
     // Nor can it reuse a real top-up's receipt to pay out more than the
     // top-up backed.
@@ -1483,16 +1483,89 @@ fn the_float_is_audited_against_attestations() {
     };
     let me = rampn.receive().unwrap();
     let inflated = rampn.pay_from_float(&schema, vec![(5_000, me)], receipt, ramp.info.float).unwrap();
-    assert!(audit(&rampn, &ramp.info, &key, &atts).unbacked.contains(&inflated.id()));
+    assert!(audit(&rampn, &ramp.info, &key, &atts, &[]).unbacked.contains(&inflated.id()));
     // Or to pay it out a second time, for less.
     let me = rampn.receive().unwrap();
     let again = rampn.pay_from_float(&schema, vec![(1, me)], receipt, ramp.info.float).unwrap();
-    assert!(audit(&rampn, &ramp.info, &key, &atts).unbacked.contains(&again.id()));
+    assert!(audit(&rampn, &ramp.info, &key, &atts, &[]).unbacked.contains(&again.id()));
     // An attestation the provider didn't sign is bad, and backs nothing.
     let mut forged = atts[0].clone();
     forged.capture.amount += 1;
-    let a = audit(&rampn, &ramp.info, &key, &[forged, atts[1].clone()]);
+    let a = audit(&rampn, &ramp.info, &key, &[forged, atts[1].clone()], &[]);
     assert_eq!(a.bad, vec![atts[0].capture.id.clone()]);
     assert!(a.unbacked.len() >= 2, "the top-up's credit is unbacked without it: {a:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_lost_wallets_credit_is_recovered() {
+    // Vic tops up, binds Kim as delegate and registers the credit with the
+    // ramp. Vic's phone is lost. Once the credit is dead, Kim claims it for
+    // Vic's new wallet, and the ramp pays it afresh from its float: owed
+    // again, out of the reserve its expiry had freed. The float's audit
+    // checks the payment against the dead coins it names.
+    let mut terms = CardTerms::new("Pine dollars", 1_000_000);
+    terms.refund_period = 0;
+    let (dir, mut town, mut rampn, _cafe, mut ramp, mut psp, _) = small_town("recovery", terms);
+    let schema = ramp.info.schema;
+    let mut vic = join(&mut town, "vic", &dir, &[]);
+    let mut kim = join(&mut town, "kim", &dir, &[]);
+    top_up_with(&mut ramp, &mut rampn, &mut psp, &mut town, &mut vic, "vic's card", 1_000);
+    assert_eq!(common::held(&vic, &schema), 980);
+    let delegate = kim.trade_key().unwrap();
+    let req = vic.recovery_binding(&delegate).unwrap();
+    rampn.register_binding(&req).unwrap();
+    assert_eq!(rampn.register_holdings(&vic.recovery_holdings(&req.id, &schema)).unwrap(), 1);
+
+    // The phone is lost. Vic's new wallet; Kim claims for it.
+    let mut vic2 = join(&mut town, "vic2", &dir, &[]);
+    let to = vic2.receive().unwrap();
+    let claim = kim.recovery_claim(&req.id, &delegate, &vic2.know.tickets[&to].clone());
+    assert!(ramp.recover(&mut rampn, &claim).unwrap_err().contains("not yet"));
+    let hard = rampn.view.schema(&schema).unwrap().hard_expiry.unwrap();
+    for _ in 0..hard + pave_board::recovery::COOLING_OFF {
+        let mut all: Vec<&mut Node> = vec![&mut rampn];
+        next_epoch(&mut town, &mut all);
+    }
+    let e = rampn.epoch();
+    let freed = ramp.free_reserve(&rampn, &psp, e).unwrap();
+    // The ramp's prefetched tickets are old now: a float on one would pay
+    // out credit born dying, so it refills first, as it would each epoch.
+    let stale = ramp.recover(&mut rampn, &claim).unwrap_err();
+    assert!(stale.contains("fresh enough"), "{stale}");
+    refill(&mut town, &mut rampn);
+    let pay = ramp.recover(&mut rampn, &claim).unwrap();
+    assert!(ramp.recover(&mut rampn, &claim).unwrap_err().contains("nothing to recover"), "once");
+    meet(&mut vic2, &mut rampn);
+    assert_eq!(vic2.view.coin(&pay.output(0)).map(|c| c.amount), Some(980));
+    assert_eq!(freed - ramp.free_reserve(&rampn, &psp, e).unwrap(), 980, "owed again, from what the reserve had freed");
+
+    // The audit: backed by the dead coin it names, and only so.
+    let key = psp.attest_key();
+    let atts = ramp.attestations(&rampn, &psp).unwrap();
+    let paid = rampn.recovery.paid.clone();
+    assert_eq!(paid.len(), 1);
+    assert_eq!(audit(&rampn, &ramp.info, &key, &atts, &paid), Default::default());
+    assert_eq!(audit(&rampn, &ramp.info, &key, &atts, &[]).unbacked, vec![pay.id()], "without the statement");
+    // A statement naming a live coin backs nothing: Vic2's new credit, say.
+    let mut live = paid[0].clone();
+    live.states = vec![pay.output(0)];
+    let me = rampn.receive().unwrap();
+    let forged = rampn.pay_from_float(&schema, vec![(980, me)], pave_board::recovery::recovery_receipt(&live.binding, &live.states), ramp.info.float).unwrap();
+    assert!(audit(&rampn, &ramp.info, &key, &atts, &[paid[0].clone(), live]).unbacked.contains(&forged.id()));
+    // Nor a second statement naming the same dead coin.
+    let mut twice = paid[0].clone();
+    twice.binding = Hash([2; 32]);
+    let me = rampn.receive().unwrap();
+    let again = rampn.pay_from_float(&schema, vec![(980, me)], pave_board::recovery::recovery_receipt(&twice.binding, &twice.states), ramp.info.float).unwrap();
+    assert!(audit(&rampn, &ramp.info, &key, &atts, &[paid[0].clone(), twice]).unbacked.contains(&again.id()));
+    // The old phone turns up and passes its dead coin to someone who
+    // doesn't honor expiry: the recovery is then unbacked, and the audit says so.
+    let dead = paid[0].states[0];
+    let holder = rampn.view.coin(&dead).unwrap().holder.clone();
+    let mule = kim.receive().unwrap();
+    let spent = pave_kernel::sign(vic.view.scheme(), vic.key_for(&holder), &holder, pave_kernel::Op::Transfer { state: dead, to: mule, receipt: Hash([3; 32]) });
+    assert_eq!(rampn.view.apply(&spent), Ok(pave_kernel::Applied::Accepted));
+    assert!(audit(&rampn, &ramp.info, &key, &atts, &paid).unbacked.contains(&pay.id()), "a recovered coin spent after all");
     let _ = std::fs::remove_dir_all(&dir);
 }

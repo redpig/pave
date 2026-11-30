@@ -121,9 +121,6 @@ pub struct Operator {
     /// What the town trusts, published by hash in each epoch's data.
     #[serde(default)]
     pub trust: TrustBundle,
-    /// Recovery bindings and what's been recovered (board/src/recovery.rs).
-    #[serde(default)]
-    pub recovery: crate::recovery::Recovery,
     /// Pseudonyms of members that rejoined after a registrar rotation.
     #[serde(default)]
     pub rejoined: BTreeSet<Vec<u8>>,
@@ -258,6 +255,8 @@ pub struct Saved {
     #[serde(default)]
     pub old_keys: Vec<(Vec<u8>, HolderKey)>,
     #[serde(default)]
+    pub recovery: crate::recovery::Recovery,
+    #[serde(default)]
     pub identities: Vec<(String, Credential)>,
     #[serde(default)]
     pub contacts: Vec<(String, Credential)>,
@@ -357,6 +356,9 @@ pub struct Node {
     /// Keys of groups the town replaced, by group, kept to spend what their
     /// credentials hold (board/src/rejoin.rs).
     pub old_keys: Vec<(Vec<u8>, HolderKey)>,
+    /// Recovery bindings this node keeps as an issuer, and what it's
+    /// recovered (board/src/recovery.rs).
+    pub recovery: crate::recovery::Recovery,
     /// Stable credentials this wallet signs with for chosen audiences, by label.
     pub identities: BTreeMap<String, Credential>,
     /// Stable credentials others shared with this wallet, by the name it knows them by.
@@ -510,7 +512,6 @@ impl Node {
             dispatches: BTreeMap::new(),
             held: vec![],
             holds: vec![],
-            recovery: Default::default(),
             rejoined: BTreeSet::new(),
             trust: TrustBundle { mints: vec![MintKey { schema: cash_schema().id(), holder: mc.clone(), until: None }], clerks: vec![ClerkKey { clerk: cc.clone(), sequence: seq.output(0), until: None }], classes: vec![], old_access: vec![], services: vec![], groups: vec![town.group_public_key.clone(), roles_group.clone()], old_groups: vec![], schemas: vec![cash_schema()], authorities: vec![RightKey { right: rights::CREATE_SCOPE.into(), holder: sc.clone() }] },
             attest: Default::default(),
@@ -549,6 +550,7 @@ impl Node {
             outgoing: vec![],
             trade: None,
             old_keys: vec![],
+            recovery: Default::default(),
             identities: BTreeMap::new(),
             contacts: BTreeMap::new(),
             parcels: BTreeMap::new(),
@@ -741,6 +743,7 @@ impl Node {
             outgoing: vec![],
             trade: None,
             old_keys: vec![],
+            recovery: Default::default(),
             identities: BTreeMap::new(),
             contacts: BTreeMap::new(),
             parcels: BTreeMap::new(),
@@ -817,6 +820,7 @@ impl Node {
             outgoing: saved.outgoing,
             trade: saved.trade,
             old_keys: saved.old_keys,
+            recovery: saved.recovery,
             identities: saved.identities.into_iter().collect(),
             contacts: saved.contacts.into_iter().collect(),
             parcels: saved.parcels.into_iter().map(|m| (m.parcel, m)).collect(),
@@ -888,6 +892,7 @@ impl Node {
             outgoing: self.outgoing.clone(),
             trade: self.trade.clone(),
             old_keys: self.old_keys.clone(),
+            recovery: self.recovery.clone(),
             identities: self.identities.iter().map(|(l, c)| (l.clone(), c.clone())).collect(),
             contacts: self.contacts.iter().map(|(n, c)| (n.clone(), c.clone())).collect(),
             parcels: self.parcels.values().cloned().collect(),

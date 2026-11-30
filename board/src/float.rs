@@ -15,6 +15,9 @@
 //! does everything paid from it, so a float lives [`FLOAT_LIFE`] epochs:
 //! what's left then is retired, and the next payment refills.
 //!
+//! A refill's float takes a ticket younger than [`FLOAT_LIFE`], so what it
+//! pays out isn't born near its hard expiry.
+//!
 //! Once the town's published trust bundle names the mint key, a coin's
 //! provenance starts at the refill it was paid from: the mint and the
 //! float's payouts since. A wallet takes the mint on the bundle's key, as
@@ -140,7 +143,11 @@ impl Node {
                 .find(|c| c.kind == Kind::MintBudget && c.schema == *schema && c.amount >= amount && self.mine.contains(&c.holder))
                 .cloned()
                 .ok_or("the budget can't cover a refill")?;
-            let cred = self.fresh()?;
+            // What a float pays out lives from the float's ticket: one too
+            // old to outlast the float would make its credit born dying.
+            let now = head(&self.view, &self.town.sequence).ok_or("no epoch")?.number;
+            let i = self.pool.iter().rposition(|c| self.ticket_epoch(c).is_some_and(|e| now < e + FLOAT_LIFE)).ok_or("no ticket fresh enough for a float: refill tickets first")?;
+            let cred = self.pool.remove(i);
             let mint = self.signed(&budget.holder, Op::Mint { budget: budget.state, schema: budget.schema, amount, to: cred, change_to: budget.holder.clone() })?;
             apply_ok(&mut self.view, &mint)?;
             mint

@@ -1434,6 +1434,14 @@ impl CardRamp {
         Ok(())
     }
 
+    /// Recover a lost wallet's credit of this ramp, under its delegate's
+    /// claim, from the ramp's float (board/src/recovery.rs): its dead coins
+    /// registered with this ramp are paid afresh. The coins are published
+    /// in the node's recovery record, which the float's audit checks.
+    pub fn recover(&self, node: &mut Node, claim: &pave_board::recovery::Claim) -> Result<Record, String> {
+        node.recover_in(claim, &self.info.schema, self.info.float)
+    }
+
     /// Take a coin paid to a swap invoice: retire it and reissue its worth
     /// to `to`, fresh. Any chargeback's claim on the old coin moves to the
     /// new one, so a swap washes nothing off. Credit past its hard expiry is
@@ -1843,12 +1851,14 @@ impl CardRamp {
     }
 }
 
-/// Anyone: audit a card ramp's float against its posted attestations. Every
-/// payment from the float must be backed: a top-up's credit by a capture the
-/// provider signed, a checkout purchase by its capture and claim, a swap by
-/// the retire of the coin it replaced, worth as much. Anything else, such as
-/// a stolen budget key paying itself, is unbacked.
-pub fn audit(node: &Node, info: &RampInfo, provider: &bitcoin::secp256k1::PublicKey, attests: &[Attestation]) -> Audit {
+/// Anyone: audit a card ramp's float against its posted attestations and
+/// recoveries. Every payment from the float must be backed: a top-up's
+/// credit by a capture the provider signed, a checkout purchase by its
+/// capture and claim, a swap by the retire of the coin it replaced, worth
+/// as much, and a recovery by the dead coins it names, each still unspent,
+/// past its hard expiry and the cooling-off, and named by no other.
+/// Anything else, such as a stolen budget key paying itself, is unbacked.
+pub fn audit(node: &Node, info: &RampInfo, provider: &bitcoin::secp256k1::PublicKey, attests: &[Attestation], recoveries: &[pave_board::recovery::Recovered]) -> Audit {
     let secp = bitcoin::secp256k1::Secp256k1::verification_only();
     let mut audit = Audit::default();
     // What each backed receipt may pay out.
@@ -1878,6 +1888,22 @@ pub fn audit(node: &Node, info: &RampInfo, provider: &bitcoin::secp256k1::Public
             if let Some(v) = retired_worth(node, state) {
                 backed.insert(hash_of("pave/ramp/swap/v1", state), v);
             }
+        }
+    }
+    // Recoveries: a lost wallet's dead credit, paid afresh to its new one.
+    let now = node.epoch();
+    let mut recovered: BTreeSet<Hash> = BTreeSet::new();
+    for r in recoveries.iter().filter(|r| r.schema == info.schema) {
+        let worth: Option<u64> = r
+            .states
+            .iter()
+            .map(|s| {
+                let c = node.view.coin(s).filter(|c| c.schema == info.schema)?;
+                (now >= node.recoverable_at(s)? && recovered.insert(*s)).then_some(c.amount)
+            })
+            .sum();
+        if let Some(v) = worth {
+            backed.insert(pave_board::recovery::recovery_receipt(&r.binding, &r.states), v);
         }
     }
     let floats = node.float_states(&info.schema);
