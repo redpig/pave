@@ -49,9 +49,16 @@ Everything else pave takes from Briolette is design, not code, mapped below.
 5. **Abuse is caught, and the abuser evicted:**
    - The tokenmap classifies each token it sees as known, an extension, a valid split, or a fork.
    - A fork yields revocation data, and the culprit's ticket group goes into the next epoch's bitfield.
-   - Its pseudonyms go to the clerk and registrar, which challenge new requests with that basename.
+   - The double spend becomes a proven challenge: it carries the evidence, which a wallet verifies before answering. The registrar keeps the challenges; they aren't published in the epoch. It replaces the challenged network-credential group in the same epoch, and each member answers once, when it rejoins, by signing the challenge's basename under its transfer credential. A device whose answer is the double spender's pseudonym is evicted and can't register again. The clerk takes no answers (#60).
+   - The groups of every ticket the culprit asked for under the same request pseudonym are revoked (#59), and a wallet refuses a payer or payee whose ticket group is revoked (#67).
    - The security model bounds eviction at detection time, plus one epoch, plus the network's diameter, plus the ticket lifetime.
-6. **Policy has a guide:** tiered ticket lifetimes, spending the shortest first, ticket refresh for persistent payment identities, recommended validation rates, and how partitions differ from outages.
+6. **Design principles** (#49):
+   - no new cryptography where hashing and the ECDAA signatures suffice;
+   - linkage scoped to a basename, and never a revealed secret key, which would make re-spent coins traceable;
+   - revocation by the ticket-group bitfield and ticket lifetimes, with any list bounded by one ticket lifetime;
+   - offline enforcement stops at the bitfield and expiry;
+   - challenges are proven double spends, answered once at rejoin.
+7. **Policy has a guide:** tiered ticket lifetimes, spending the shortest first, ticket refresh for persistent payment identities, recommended validation rates, and how partitions differ from outages.
 
 ## Component by component
 
@@ -69,7 +76,7 @@ Everything else pave takes from Briolette is design, not code, mapped below.
 | **Splits and proof of means** | Split tag, change on the payer's ticket; zero-value splits prove possession | Kernel `Split`; change kept by its holder isn't a hop; zero-value splits prove possession | Same |
 | **The payment protocol** | Initiate (epochs), Gossip, Transact (propose), Transfer, with mint keys per item | Invoice, offer, lacks, propose with standing, judge, pay, ack | Same shape; pave adds standing to the proposal |
 | **Gossip** | The epoch update, exchanged on every handshake | Two tiers: hints and proofs (`protocol/src/gossip.rs`); the trust bundle is a proof; a wallet behind takes the newest epoch on its clerk's signature | Pave's is richer |
-| **Revocation** | Group bitfield; a window for history; a double spender challenged at ticket requests, under a basename only it signed (#60), and every ticket group linked to its pseudonym revoked (#59); wallets refuse revoked payers and recipients (#61) | Revoked groups with their epoch and a window; a double spender's revocation reaches the groups of the tickets it asked for under one request pseudonym that epoch (`cheat_groups`), as upstream's tokenmap links them; standing proofs against the cheat list at refills and payments; payer and recipient tickets both checked; closing a class refuses its refills, and revokes no group, groups being every class's | Same aims. Pave proves non-revocation rather than being challenged, and keeps no map from pseudonym to device (principle 13) |
+| **Revocation** | Group bitfield; a window for history; a double spender's proven challenge answered once at registrar rejoin, under a basename only it signed, and its challenged network-credential group replaced (#60); every ticket group linked to its request pseudonym revoked (#59); wallets refuse a revoked payer or payee (#67) | Revoked groups with their epoch and a window; a double spender's revocation reaches the groups of the tickets it asked for under one request pseudonym that epoch (`cheat_groups`), as upstream's tokenmap links them; standing proofs against the cheat list at refills and payments; payer and recipient tickets both checked; closing a class refuses its refills, and revokes no group, groups being every class's | Differs, being aligned: pave's standing is EPID's non-revoked proof, new cryptography Briolette avoids, and pave checks revoked groups in earlier hops too |
 | **Detection** | Tokenmap and validator, operator-run | A tokenmap is optional; any view makes evidence; a validator is a gap (V1) | Differs: pave detects at every meeting, not centrally |
 | **Eviction bound** | Detection + epoch + diameter + ticket lifetime, tested | Detection, then the earlier of the evidence reaching every counterparty, or reaching the clerk plus the cheat's ticket life ([protocol.md](../spec/protocol.md), "The eviction bound") | Stated. Pave's standing stops a cheat at once wherever the evidence is, with no epoch needed |
 | **Merchant identity** | A fixed ticket certified with a tax id | Merchant tickets tagged with a licence, under a certified stable pseudonym (A7) | Same, plus a respend limit |
@@ -99,8 +106,18 @@ Taken:
 9. **The root offline.** A scope key and an issuer key the bundle names create the town's scopes and issue every budget after founding, on rights the root delegated once; a member takes what they do on their keys, so after the first bundle nothing it checks is the root's.
 10. **A replaced registrar group dropped.** The town's role keys come from an issuer of their own, so a member-registrar rotation moves none; once what the old group's members signed for is dead, the bundle drops it (`drop_group`).
 
-Next:
-1. **More than one trust bundle on a wallet:** mint keys a wallet adds itself, such as another issuer's, as Briolette lets a wallet trust a mint the operator doesn't.
+## Aligning with Briolette
+
+Pave follows Briolette's design wherever Briolette lands. The list, in order:
+
+1. **Revocation as #67 does it:** a wallet refuses a payer or payee whose ticket group is revoked, and not earlier hops; expiry covers those.
+2. **No standing.** Pave's EPID non-revoked proof goes, from payments, refills and swaps: offline, a wallet checks the bitfield and expiry only. The cheat list it proved against, which grew with every piece of evidence, goes with it.
+3. **Eviction as #60 does it.** Pave's double-spend evidence is the proven challenge: a pave split is one record, so two records spending one state are never an honest split. The town's registrar keeps challenges, unpublished, for one ticket lifetime, and replaces the challenged class's access group in the same epoch; each member answers once when it rejoins, signing each challenge's basename, and a device whose answer is the double spender's pseudonym is evicted and never registers again. The clerk takes no answers.
+4. **No pseudonym holds.** A chargeback's trace, and a recovery, revoke the groups of the tickets linked to the pseudonyms concerned (as `cheat_groups` does), bounded by the tickets' lifetimes, rather than holding arbitrary pseudonyms from new tickets: a wallet answers only proven challenges.
+5. **The trust bundle as #63 and #64 propose:** a ticket's lifetime checked against the bundle in force when it was made, wallets keeping the last few bundles, and a bundle sent only when its hash changes.
+6. **A registrar hierarchy (#66):** a registration or rejoin may carry a signature from the registrar above, under a basename of this registrar's own: towns under towns, Briolette's way.
+
+Partition mode, non-double-spend proofs for honest tickets in revoked groups, and tickets as tokens (#68) wait for Briolette to settle them.
 
 ## What else the fork has (`goog-main`)
 
@@ -117,6 +134,6 @@ Next:
 
 ## Where pave chooses differently
 
-- **Decloaking.** The fork's registrar maps a double-spender's pseudonym back to the attested device, auditable because every wallet in a group faces the same basenames. Pave keeps no such map: there is no master unmasking key ([principles.md](principles.md), 13). A double spend links the cheat's own signatures and is answered by standing, which the cheat can't produce under any credential, and by revoking its group. A ban sticks through the nullifier recorded at enrollment, not a device identity.
+- **Decloaking.** The fork's registrar mapped a double spender's pseudonym back to the attested device. Briolette now evicts it by a proven challenge answered once at rejoin (#60), keeping only the device's registration, not a map from pseudonym to device. Pave is moving to that (below); its own standing proofs, which made a cheat prove at every payment, go.
 - **Epochs.** Briolette's epoch is the operator's logical clock, by default daily. Pave's is a kernel sequence, rolled by activity, so an issuer that rolls faster under load shortens its windows without retuning.
 - **Formal models.** The fork has TLA+ for the token lifecycle, gossip convergence, fork detection, revocation and recovery. Pave's models (`CivicKernel`, `CivicGossip` and others) cover its own invariants; they overlap in gossip and revocation and would be worth cross-checking.
