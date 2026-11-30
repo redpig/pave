@@ -2,7 +2,7 @@
 
 Experiments in multifaceted credential protocols.
 
-pave is a small, recursive, local-first fabric of credentials and capabilities for civic use: local work, local credit and local services that keep working offline and don't depend on any one operator behaving well. It generalizes [Briolette](https://github.com/redpig/briolette), an offline digital currency design, so that money, time, votes, certifications and access are all the same kind of object: a capability under a schema.
+pave is a small, recursive, local-first fabric of credentials and capabilities for civic use: local work, local credit and local services that keep working offline and don't depend on any one operator behaving well. It generalizes [Briolette](https://github.com/Briolette/briolette), an offline digital currency design, so that money, time, votes, certifications and access are all the same kind of object: a capability under a schema.
 
 A pavé setting is many small stones set close together to make one surface. Here, the stones are small kernels that anyone can run, joined only by the trust choices of the people using them.
 

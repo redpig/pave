@@ -28,4 +28,4 @@ The three-person `Gos_SafeBadIssuer` and the cheating-issuer `Tier_Small` were n
 
 ## Relation to Briolette's models
 
-Briolette's [`formal/`](https://github.com/redpig/briolette/tree/main/formal) covers its own protocol: one clerk's epochs, fork detection, revocation, recovery and gossip convergence within the network diameter. These models cover what pave changes: several independent sequences, an issuer that may equivocate, recipient-chosen expiry, offline evidence, and two-tier gossip.
+Briolette's [`formal/`](https://github.com/Briolette/briolette/tree/main/formal) covers its own protocol: the token lifecycle, transactions, fork detection and gossip convergence within the network diameter; the redpig fork's `goog-main` adds revocation, recovery and the whole system. These models cover what pave changes: several independent sequences, an issuer that may equivocate, recipient-chosen expiry, offline evidence, and two-tier gossip.

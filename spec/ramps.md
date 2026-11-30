@@ -1,6 +1,6 @@
 # Ramps: moving value in and out (design)
 
-Pave's credit stays credit. A **ramp** is an accountable clerk at the edge of a town that exchanges it for something outside: bitcoin, ether, a stablecoin, or a bank transfer. The kernel doesn't change and doesn't learn what is on the other side. The design follows Briolette's bridge (`src/bridge` and `docs/design/bitcoin_l2.md` in [redpig/briolette](https://github.com/redpig/briolette)), whose `L1Client` already hides which chain is behind it.
+Pave's credit stays credit. A **ramp** is an accountable clerk at the edge of a town that exchanges it for something outside: bitcoin, ether, a stablecoin, or a bank transfer. The kernel doesn't change and doesn't learn what is on the other side. The design follows Briolette's bridge (`src/bridge` and `docs/design/bitcoin_l2.md` on the `goog-main` branch of [redpig/briolette](https://github.com/redpig/briolette/tree/goog-main)), whose `L1Client` already hides which chain is behind it.
 
 ## What a ramp needs from the outside system
 

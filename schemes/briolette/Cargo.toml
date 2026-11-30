@@ -8,7 +8,7 @@ repository.workspace = true
 
 [dependencies]
 pave-kernel = { path = "../../kernel" }
-briolette-crypto = { git = "https://github.com/redpig/briolette", package = "briolette-crypto" }
+briolette-crypto = { git = "https://github.com/Briolette/briolette", rev = "8c664099bcf18513e548315c67ab17035cbc15b5", package = "briolette-crypto" }
 rand = "0.8"
 serde = { version = "1", features = ["derive"] }
 bls12_381_plus = "0.8"

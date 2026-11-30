@@ -328,8 +328,9 @@ dependencies = [
 [[package]]
 name = "briolette-crypto"
 version = "0.1.0"
-source = "git+https://github.com/redpig/briolette#82a067c1673d3b98c71dd2e26d0ec78ef5a38fa9"
+source = "git+https://github.com/Briolette/briolette?rev=8c664099bcf18513e548315c67ab17035cbc15b5#8c664099bcf18513e548315c67ab17035cbc15b5"
 dependencies = [
+ "anyhow",
  "bls12_381_plus",
  "ff",
  "log",

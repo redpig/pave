@@ -1,11 +1,11 @@
 # Pave and Briolette
 
-Pave's credential scheme is Briolette's v1: ECDAA over BLS12-381, from [redpig/briolette](https://github.com/redpig/briolette)'s `briolette-crypto`, pinned in `Cargo.lock` at `82a067c`. That is also the fork's current head, so the cryptography isn't behind. What differs is how much of Briolette's protocol pave uses. This document maps that protocol, component by component, against pave as of that commit.
+Pave's credential scheme is Briolette's v1: ECDAA over BLS12-381, from upstream [Briolette/briolette](https://github.com/Briolette/briolette)'s `briolette-crypto`, pinned in `schemes/briolette/Cargo.toml` at `8c66409`. The v1 functions pave uses have the signatures they had in the redpig fork. What differs is how much of Briolette's protocol pave uses. This document maps that protocol, component by component, against pave.
 
 Sources on the Briolette side:
-- **The design docs:** `docs/design/concepts.md`, `theory_of_operation.md`, `security_model.md`, `policy_guidance.md`, `recovery.md`, `bitcoin_l2.md`, `decentralization.md`, and the credentials architecture.
-- **The protocol:** `src/proto/proto/*.proto`.
-- **The code:** token verification (`src/proto/src/briolette/token.rs`), the wallet, and the clerk, mint, swapper, tokenmap, validator, receiver and bridge.
+- **Upstream, Briolette/briolette:** the crypto, the protocol (`src/proto/proto/*.proto`), token verification (`src/proto/src/briolette/token.rs`), the wallet, clerk, mint, swapper, tokenmap, validator and receiver, `docs/design/concepts.md` and `theory_of_operation.md`, and the formal models of the token lifecycle, transactions, fork detection and gossip.
+- **The redpig fork's `goog-main` branch** (at `82a067c`, pave's earlier pin): the design docs `security_model.md`, `policy_guidance.md`, `recovery.md`, `bitcoin_l2.md` and `decentralization.md`, the bridge, the mobile app, x402 and agent payments, and formal models of revocation and recovery.
+- **Upstream changes since,** landed or in review: a fixed group bitfield layout (#57); ticket lifetimes per network-credential group, with the clerk refusing unlisted groups (#56); double-spend challenges answered at ticket requests, linking only the double spender (#60); revocation of every ticket group linked to the double spender's pseudonym, and wallets refusing revoked payers and recipients (#59, #61); wallets choosing their ticket groups; split signing redone, the card signing its own shares (#58); and a rarely-changing trust bundle split out of the extended epoch data, with a tier table of ticket lifetimes wallets check (#63, #64).
 
 ## What pave uses of the code
 
@@ -62,14 +62,14 @@ Everything else pave takes from Briolette is design, not code, mapped below.
 | **Mint trust** | By key, in the bundle; revocable by dropping the key; a token's base needs nothing older | By key, in the bundle, for the gated schemas (cash, ramp credit), with their definitions; a wallet takes the mint on the key, without the budget chain, so provenance starts at the mint; a dropped key's later mints are refused. Mints issue only to floats (`board/src/float.rs`) | Same |
 | **Treasury and pools** | Mint to a treasury on a long ticket; swappers and recovery hold pools | Floats: a mint issues only to its issuer's float, and everyone is paid from one | Same model, arrived at separately |
 | **Token lifetime** | `valid_until`, set by the mint in the base; historical tickets' expiry not checked | Soft expiry on the last hop; hard expiry from the first ticket's epoch | Differs: pave dates a coin by its first holder's ticket, so a float holding coins must rotate (`FLOAT_LIFE`) |
-| **Tickets** | Group, lifetime, created-on; clerk-signed; per-class lifetimes; refresh keeps the credential | Group, epoch, `max_spend`, `respend`, tag, and a lifetime by class from the bundle; refresh keeps the credential and group | Same |
+| **Tickets** | Group, lifetime, created-on; clerk-signed; per-group lifetimes from a committed tier table, checked by wallets (#56, #63); the wallet chooses its ticket group, so the operator can't partition wallets; refresh keeps the credential | Group, epoch, `max_spend`, `respend`, tag, and a lifetime by class from the bundle; refresh keeps the credential and group | Behind upstream twice: pave's clerk picks the group (`new_group`), and wallets don't check a ticket's lifetime is one the bundle commits to |
 | **Ticket requests** | Signed by the network credential with an epoch basename, a few slots per epoch | Signed by the class's access credential, `REFILL_SLOTS` an epoch | Same |
 | **Network access** | Network credential per vendor group; services rate-limit by pseudonym | Access credential per class (`board/src/nac.rs`) | Same |
 | **Transfers** | Basename = previous signature | Basename = the state spent (kernel) | Same idea |
 | **Splits and proof of means** | Split tag, change on the payer's ticket; zero-value splits prove possession | Kernel `Split`; change kept by its holder isn't a hop; zero-value splits prove possession | Same |
 | **The payment protocol** | Initiate (epochs), Gossip, Transact (propose), Transfer, with mint keys per item | Invoice, offer, lacks, propose with standing, judge, pay, ack | Same shape; pave adds standing to the proposal |
 | **Gossip** | The epoch update, exchanged on every handshake | Two tiers: hints and proofs (`protocol/src/gossip.rs`); the trust bundle is a proof; a wallet behind takes the newest epoch on its clerk's signature | Pave's is richer |
-| **Revocation** | Group bitfield; a window for history; pseudonyms challenged at the clerk and registrar | Revoked groups with their epoch and a window; standing proofs against the cheat list at refills and payments | Same aims. Pave proves non-revocation rather than being challenged, and keeps no map from pseudonym to device (principle 13) |
+| **Revocation** | Group bitfield; a window for history; a double spender challenged at ticket requests, under a basename only it signed (#60), and every ticket group linked to its pseudonym revoked (#59); wallets refuse revoked payers and recipients (#61) | Revoked groups with their epoch and a window; standing proofs against the cheat list at refills and payments; payer and recipient tickets both checked | Same aims. Pave proves non-revocation rather than being challenged, and keeps no map from pseudonym to device (principle 13) |
 | **Detection** | Tokenmap and validator, operator-run | A tokenmap is optional; any view makes evidence; a validator is a gap (V1) | Differs: pave detects at every meeting, not centrally |
 | **Eviction bound** | Detection + epoch + diameter + ticket lifetime, tested | Detection, then the earlier of the evidence reaching every counterparty, or reaching the clerk plus the cheat's ticket life ([protocol.md](../spec/protocol.md), "The eviction bound") | Stated. Pave's standing stops a cheat at once wherever the evidence is, with no epoch needed |
 | **Merchant identity** | A fixed ticket certified with a tax id | Merchant tickets tagged with a licence, under a certified stable pseudonym (A7) | Same, plus a respend limit |
@@ -100,9 +100,11 @@ Taken:
 10. **A replaced registrar group dropped.** The town's role keys come from an issuer of their own, so a member-registrar rotation moves none; once what the old group's members signed for is dead, the bundle drops it (`drop_group`).
 
 Next:
-1. **More than one trust bundle on a wallet:** mint keys a wallet adds itself, such as another issuer's, as Briolette lets a wallet trust a mint the operator doesn't.
+1. **A ticket's lifetime checked against the bundle,** as upstream's tier table is (#63): one of the lifetimes it commits to, from a small table.
+2. **Wallets choosing their ticket groups,** as upstream's do, so the clerk can't partition them.
+3. **More than one trust bundle on a wallet:** mint keys a wallet adds itself, such as another issuer's, as Briolette lets a wallet trust a mint the operator doesn't.
 
-## What else the fork has
+## What else the fork has (`goog-main`)
 
 1. **Hardware attestation at enrollment.** Built in pave as [`board/src/attest.rs`](../board/src/attest.rs), after the fork's `src/registrar/src/attestation.rs`. Pave's checks:
    - every signature in the chain, RSA and P-384 included;
@@ -111,7 +113,7 @@ Next:
    - on Android, the boot is verified and locked, and the attestation is for a trusted app;
    - on Apple, the key id and credential, the counter and the environment.
 2. **The mobile app.** `mobile/` is a Kotlin Multiplatform app: shared Compose screens, UniFFI bindings to the Rust wallet, a QR scanner, Android key attestation and persistence, and `build-rust.sh` for Android and iOS. Pave's [`mobile/`](../mobile) has a C interface and hand-written wrappers not yet built on a device; moving onto that shell, with one UniFFI function over `pave_call`, is the short path to a phone.
-3. **Split signing with a card.** `v1::split` (Brickell–Li style) divides the signing key between the host and a smart card, whose share needs only G1 scalar arithmetic. It's the top tier of [phone-keys.md](phone-keys.md); in pave it would be a second `HolderKey` kind.
+3. **Split signing with a card.** `v1::split` divides the signing key between the host and a smart card, whose share needs only G1 scalar arithmetic; upstream's redesign has the card sign its own shares (#58). It's the top tier of [phone-keys.md](phone-keys.md); in pave it would be a second `HolderKey` kind.
 4. **Regional swap services with bonded pools,** for weeks offline (`docs/design/decentralization.md`).
 5. **x402 and agent-to-agent payments** (`src/x402`, `src/a2a`), which pave's delegated agents would pay through.
 
