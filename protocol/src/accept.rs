@@ -94,11 +94,21 @@ impl Knowledge {
     /// Keep a trust bundle only if known epoch data commits to it.
     pub fn add_bundle(&mut self, b: crate::epochs::TrustBundle) -> bool {
         let h = b.hash();
+        // A table of lifetimes too long to keep its tiers large.
+        if b.lifetimes().len() > crate::epochs::MAX_TIERS {
+            return false;
+        }
         let committed = self.epoch_data.values().any(|d| d.bundle == Some(h));
         if committed {
             self.bundles.insert(h, b);
         }
         committed
+    }
+
+    /// Whether a ticket may carry `lifetime`: one some committed bundle this
+    /// wallet holds sets, or none. With no bundle, anything goes.
+    pub fn lifetime_committed(&self, lifetime: Option<u32>) -> bool {
+        self.bundles.is_empty() || self.bundles.values().any(|b| b.commits_lifetime(lifetime))
     }
 
     /// The trust bundle of the newest epoch this wallet has one for.
@@ -341,6 +351,10 @@ pub fn check<S: Scheme>(
     for (i, cred) in coin.history.iter().enumerate() {
         let t = know.tickets.get(cred).ok_or_else(|| Refusal::NoTicket(cred.clone()))?;
         if !t.verify(view.scheme()) {
+            return Err(Refusal::BadTicket(cred.clone()));
+        }
+        // A lifetime the town never committed to would mark its holder.
+        if !know.lifetime_committed(t.ticket.lifetime) {
             return Err(Refusal::BadTicket(cred.clone()));
         }
         let seq = policy.trusted_clerks.get(&t.clerk).ok_or_else(|| Refusal::UntrustedClerk(t.clerk.clone()))?;

@@ -225,6 +225,63 @@ fn ticket_lifetimes_by_class_and_refresh() {
     town.roll_epoch([before.group].into_iter().collect(), BTreeSet::new()).unwrap();
     meet(&mut sam, &mut town);
     assert!(town.answer_refill(&sam.refresh_request(&town.refill_terms().unwrap(), &[coin.holder.clone()]).unwrap()).unwrap_err().contains("revoked"));
+
+    // A lifetime no committed bundle sets would mark whoever holds it, as
+    // Briolette's committed tier table guards against: an invoice on one
+    // is refused, and so is a coin received on one.
+    // Sam's coin is in the revoked group: Dot pays instead.
+    let mut dot = {
+        let (pending, req) = PendingJoin::generate();
+        let e = town.enroll(&req, "hardware", &[20]).unwrap();
+        let mut n = Node::finish_enrollment(pending, &e, "dot", &dir.join("dot")).unwrap();
+        refill(&mut town, &mut n);
+        n
+    };
+    let sam = &mut dot;
+    refill(&mut town, &mut hal);
+    meet(sam, &mut town);
+    meet(&mut hal, &mut town);
+    let (ck, cc, sch) = (town.operator.as_ref().unwrap().clerk.clone(), town.town.clerk.clone(), town.view.scheme().clone());
+    let odd = |t: &pave_protocol::Ticket| pave_protocol::SignedTicket::issue(&sch, &ck, &cc, pave_protocol::Ticket { lifetime: Some(3), ..t.clone() });
+    let mut inv = hal.invoice_for(5, pave_kernel::hash::Hash([3; 32])).unwrap();
+    inv.ticket = odd(&inv.ticket.ticket);
+    meet(sam, &mut hal);
+    assert!(sam.check_invoice(&inv).unwrap_err().contains("never committed"));
+    let offer = sam.offer(&inv).unwrap();
+    let p = sam.propose(&offer, &hal.lacks(&offer), &pave_protocol::cheat_list(&sam.view)).unwrap();
+    let rec = sam.pay_invoice(&inv, p.state).unwrap();
+    hal.take_payment(&rec).unwrap();
+    let s2 = hal.view.scheme().clone();
+    hal.know.add_ticket(&s2, inv.ticket.clone());
+    let mut cy = join(&mut town, "cy", &dir);
+    meet(&mut cy, &mut hal);
+    assert!(matches!(cy.check(&rec.output(0)), Err(Refusal::BadTicket(_))), "{:?}", cy.check(&rec.output(0)));
+    // A wallet's own tickets carry its class's lifetime: Hal's class sets
+    // none, so a ticket for him with the software class's is refused.
+    let base = hal.know.tickets.values().next().unwrap().ticket.clone();
+    let mine = |n: &Node, life: Option<u32>| pave_protocol::SignedTicket::issue(&sch, &ck, &cc, pave_protocol::Ticket { credential: pave_kernel::Scheme::credential(n.view.scheme(), &n.key), lifetime: life, ..base.clone() });
+    assert_eq!(hal.take_tickets(vec![mine(&hal, Some(2))]), 0);
+    assert_eq!(hal.take_tickets(vec![mine(&hal, None)]), 1);
+    // A new lifetime takes effect when the next epoch publishes it: until
+    // then the clerk stamps the published one, which a wallet takes.
+    assert!(town.set_ticket_life("software", Some(5)).is_ok());
+    let mut sue = {
+        let (pending, req) = PendingJoin::generate();
+        let e = town.enroll(&req, "software", &[]).unwrap();
+        Node::finish_enrollment(pending, &e, "sue", &dir.join("sue")).unwrap()
+    };
+    let t = town.answer_refill(&sue.refill_request(&town.refill_terms().unwrap(), 4).unwrap()).unwrap();
+    assert!(t.iter().all(|t| t.ticket.lifetime == Some(2)), "the published lifetime, not the one to come");
+    assert_eq!(sue.take_tickets(t), 4);
+    // And a bundle with more tiers than a few isn't kept.
+    let op = town.operator.as_mut().unwrap();
+    for i in 0..pave_protocol::MAX_TIERS as u32 {
+        op.trust.classes.push(pave_protocol::ClassPolicy { class: format!("x{i}"), ticket_life: Some(10 + i) });
+    }
+    let before = hal.know.trust().cloned();
+    town.roll_epoch(BTreeSet::new(), BTreeSet::new()).unwrap();
+    meet(&mut hal, &mut town);
+    assert_eq!(hal.know.trust().cloned(), before, "too many tiers: not kept");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -638,7 +638,9 @@ impl Node {
     fn issue_in_group(&mut self, creds: &[Credential], class: &str, group: u32, tag: Option<Tag>, respend: Option<u64>) -> Result<(u32, Vec<SignedTicket>), String> {
         let max_spend = self.town.classes.get(class).ok_or("unknown class")?.max_spend;
         let op = self.operator.as_ref().ok_or("only the town operator issues tickets")?;
-        let lifetime = op.trust.classes.iter().find(|p| p.class == class).and_then(|p| p.ticket_life);
+        // Only a lifetime a published bundle commits to: a new policy takes
+        // effect when the next epoch publishes it.
+        let lifetime = self.know.trust().and_then(|b| b.class_life(class));
         let epoch = head(&self.view, &self.town.sequence).ok_or("no epoch")?.number;
         if creds.iter().any(|c| !self.ticketable(c, epoch)) {
             return Err("a credential of a group the town replaced, past its last epoch: rejoin first".into());
@@ -1299,8 +1301,13 @@ impl Node {
             return Err(format!("unknown class {class}"));
         }
         let op = self.operator.as_mut().ok_or("only the town operator sets ticket policy")?;
-        op.trust.classes.retain(|p| p.class != class);
-        op.trust.classes.push(ClassPolicy { class: class.into(), ticket_life: life });
+        let mut classes = op.trust.classes.clone();
+        classes.retain(|p| p.class != class);
+        classes.push(ClassPolicy { class: class.into(), ticket_life: life });
+        if classes.iter().filter_map(|p| p.ticket_life).collect::<BTreeSet<_>>().len() > MAX_TIERS {
+            return Err(format!("more than {MAX_TIERS} ticket lifetimes: each marks who holds it"));
+        }
+        op.trust.classes = classes;
         self.save()
     }
 
@@ -1360,6 +1367,11 @@ impl Node {
         let mut n = 0;
         for t in tickets {
             let c = t.ticket.credential.clone();
+            // This wallet's own tickets carry its class's lifetime, as some
+            // committed bundle sets it: a clerk can't single it out.
+            if !self.know.bundles.is_empty() && !self.know.bundles.values().any(|b| b.class_life(&self.class) == t.ticket.lifetime) {
+                continue;
+            }
             if self.know.add_ticket(&s, t) && self.mine.insert(c.clone()) {
                 self.pool.push(c);
                 n += 1;

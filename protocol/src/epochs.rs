@@ -10,7 +10,7 @@
 use pave_kernel::hash::hash_of;
 use pave_kernel::{sign, Coin, Credential, Hash, Op, Record, Schema, Scheme, View};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The schema epoch sequences use: one indivisible unit, no expiry of its own.
 pub fn epoch_schema(label: &str) -> Schema {
@@ -128,6 +128,11 @@ pub struct GroupKey {
     pub dropped: bool,
 }
 
+/// The most ticket lifetimes a bundle may set. A ticket's lifetime shows
+/// which tier its holder is in, so there are few, as in Briolette's tier
+/// table: a bundle with more isn't kept.
+pub const MAX_TIERS: usize = 4;
+
 /// A class's access-credential group key, accepted until an epoch.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccessKey {
@@ -170,6 +175,22 @@ impl TrustBundle {
     /// the budget behind it.
     pub fn vouches(&self, rec: &Record) -> bool {
         matches!(&rec.op, Op::Mint { schema, .. } if self.mints.iter().any(|m| m.schema == *schema && m.holder == rec.signer) && self.schemas.iter().any(|s| s.id() == *schema))
+    }
+
+    /// The distinct ticket lifetimes this bundle sets: its tiers.
+    pub fn lifetimes(&self) -> BTreeSet<u32> {
+        self.classes.iter().filter_map(|c| c.ticket_life).collect()
+    }
+
+    /// Whether a ticket may carry `lifetime`: none (the schemas' soft
+    /// expiry), or one of this bundle's tiers.
+    pub fn commits_lifetime(&self, lifetime: Option<u32>) -> bool {
+        lifetime.is_none_or(|l| self.lifetimes().contains(&l))
+    }
+
+    /// The lifetime this bundle gives `class`'s tickets.
+    pub fn class_life(&self, class: &str) -> Option<u32> {
+        self.classes.iter().find(|p| p.class == class).and_then(|p| p.ticket_life)
     }
 
     /// Whether this bundle trusts `holder` for `right`.

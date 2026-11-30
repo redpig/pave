@@ -62,7 +62,7 @@ Everything else pave takes from Briolette is design, not code, mapped below.
 | **Mint trust** | By key, in the bundle; revocable by dropping the key; a token's base needs nothing older | By key, in the bundle, for the gated schemas (cash, ramp credit), with their definitions; a wallet takes the mint on the key, without the budget chain, so provenance starts at the mint; a dropped key's later mints are refused. Mints issue only to floats (`board/src/float.rs`) | Same |
 | **Treasury and pools** | Mint to a treasury on a long ticket; swappers and recovery hold pools | Floats: a mint issues only to its issuer's float, and everyone is paid from one | Same model, arrived at separately |
 | **Token lifetime** | `valid_until`, set by the mint in the base; historical tickets' expiry not checked | Soft expiry on the last hop; hard expiry from the first ticket's epoch | Differs: pave dates a coin by its first holder's ticket, so a float holding coins must rotate (`FLOAT_LIFE`) |
-| **Tickets** | Group, lifetime, created-on; clerk-signed; per-group lifetimes from a committed tier table, checked by wallets (#56, #63); the wallet chooses its ticket group, so the operator can't partition wallets; refresh keeps the credential | Group, epoch, `max_spend`, `respend`, tag, and a lifetime by class from the bundle; refresh keeps the credential and group | Behind upstream twice: pave's clerk picks the group (`new_group`), and wallets don't check a ticket's lifetime is one the bundle commits to |
+| **Tickets** | Group, lifetime, created-on; clerk-signed; per-group lifetimes from a committed tier table, checked by wallets (#56, #63); the wallet chooses its ticket group, so the operator can't partition wallets; refresh keeps the credential | Group, epoch, `max_spend`, `respend`, tag, and a lifetime by class from the bundle; refresh keeps the credential and group | Lifetimes checked as upstream's tier table is: committed, at most `MAX_TIERS`, a wallet's own its class's. Behind upstream once: pave's clerk picks the group (`new_group`) |
 | **Ticket requests** | Signed by the network credential with an epoch basename, a few slots per epoch | Signed by the class's access credential, `REFILL_SLOTS` an epoch | Same |
 | **Network access** | Network credential per vendor group; services rate-limit by pseudonym | Access credential per class (`board/src/nac.rs`) | Same |
 | **Transfers** | Basename = previous signature | Basename = the state spent (kernel) | Same idea |
@@ -100,9 +100,8 @@ Taken:
 10. **A replaced registrar group dropped.** The town's role keys come from an issuer of their own, so a member-registrar rotation moves none; once what the old group's members signed for is dead, the bundle drops it (`drop_group`).
 
 Next:
-1. **A ticket's lifetime checked against the bundle,** as upstream's tier table is (#63): one of the lifetimes it commits to, from a small table.
-2. **Wallets choosing their ticket groups,** as upstream's do, so the clerk can't partition them.
-3. **More than one trust bundle on a wallet:** mint keys a wallet adds itself, such as another issuer's, as Briolette lets a wallet trust a mint the operator doesn't.
+1. **Wallets choosing their ticket groups,** as upstream's do, so the clerk can't partition them.
+2. **More than one trust bundle on a wallet:** mint keys a wallet adds itself, such as another issuer's, as Briolette lets a wallet trust a mint the operator doesn't.
 
 ## What else the fork has (`goog-main`)
 

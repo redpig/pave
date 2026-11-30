@@ -127,6 +127,9 @@ impl Node {
         if !self.trusts_clerk(&inv.ticket.clerk, inv.ticket.ticket.epoch) {
             return Err("the invoice's ticket is from a clerk replaced before it was dated".into());
         }
+        if !self.know.lifetime_committed(inv.ticket.ticket.lifetime) {
+            return Err("the invoice's ticket carries a lifetime the town never committed to".into());
+        }
         if !self.ticketable(&inv.to, inv.ticket.ticket.epoch) {
             return Err("the invoice's credential is in a group the town replaced, ticketed past its last epoch".into());
         }
