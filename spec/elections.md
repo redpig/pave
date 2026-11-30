@@ -12,7 +12,7 @@ The prototype is [`board/src/election.rs`](../board/src/election.rs), with the t
 | **The mint** | A capability to issue the vote schema, derived from the town's root. The election's id is that capability's id |
 | **The election's clock** | Its own tick sequence: a coin its clerk holds, rolled only when a vote coin is reissued, each roll carrying the revoked groups. Nothing depends on the town's epochs |
 | **The window** | Wall-clock dates set by law. The mint and the booths check them; the authority moves them when a court or an ordinance does. The vote schema has no expiry |
-| **A vote coin** | Indivisible, one per holder, spent once. Ticketed in a fresh random group with a tag: (election, pseudonym, district) |
+| **A vote coin** | Indivisible, one per holder, spent once. Ticketed in a random group with a tag: (election, pseudonym, district) |
 | **A booth** | A board server for its district's ballot box |
 | **A ballot** | The coin's `Transfer` to the booth, its receipt the hash of the ballot's binding (as a board post: the ballot box, the choice's hash, a nonce, the election's tick and the booth's clock). The booth takes it by retiring the coin |
 

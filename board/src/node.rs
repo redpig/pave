@@ -88,8 +88,13 @@ pub struct Operator {
     pub access: BTreeMap<String, Issuer>,
     /// Classes no longer served, after a class break, until members re-attest.
     pub closed: BTreeSet<String>,
-    /// The clerk's private map from ticket group to class. It names no one.
-    pub groups: BTreeMap<u32, String>,
+    /// Each ticket a refill issued, by its credential: the epoch and the
+    /// request pseudonym it was asked for under. A double spender's
+    /// revocation reaches every group of the tickets it asked for under the
+    /// same pseudonym that epoch ([`Node::cheat_groups`]); nothing maps a
+    /// group to a class or a wallet. Kept while the tickets can be live.
+    #[serde(default)]
+    pub requested: BTreeMap<Credential, (u32, Vec<u8>)>,
     /// Every group revoked so far, with the epoch it was revoked in;
     /// revocation is cumulative.
     pub revoked: BTreeMap<u32, u32>,
@@ -200,6 +205,10 @@ pub struct RefillBody {
     /// payment address that doesn't need a long-lived ticket.
     #[serde(default)]
     pub refresh: bool,
+    /// The ticket group the wallet chose for each credential; none on a
+    /// refresh, which keeps each ticket's own.
+    #[serde(default)]
+    pub groups: Vec<u32>,
 }
 
 /// The town's answer to a join request.
@@ -513,7 +522,7 @@ impl Node {
             roles,
             access,
             closed: BTreeSet::new(),
-            groups: BTreeMap::new(),
+            requested: BTreeMap::new(),
             revoked: BTreeMap::new(),
             refills: Default::default(),
             merchants: BTreeMap::new(),
@@ -597,22 +606,46 @@ impl Node {
         Ok(sign(self.view.scheme(), &op.issuer, &op.issuer_cred, Op::IssueBudget { authority: op.issuing, schema, amount, to }))
     }
 
-    /// Operator: a fresh random ticket group for a batch from `class`.
-    fn new_group(&mut self, class: &str) -> Result<u32, String> {
-        let op = self.operator.as_mut().ok_or("only the town operator assigns groups")?;
+    /// A ticket group drawn uniformly from those not revoked, as a wallet
+    /// draws its own: for the tickets the town issues itself (enrollment
+    /// credit, its floats). A group says nothing of a class.
+    fn new_group(&mut self, _class: &str) -> Result<u32, String> {
+        let op = self.operator.as_ref().ok_or("only the town operator assigns groups")?;
+        if op.revoked.len() as u32 >= GROUPS - 1 {
+            return Err("every ticket group is revoked".into());
+        }
         loop {
             let g = rand::Rng::gen_range(&mut rand::rngs::OsRng, 1..GROUPS);
-            if op.revoked.contains_key(&g) {
-                continue;
-            }
-            match op.groups.get(&g) {
-                Some(c) if c != class => continue,
-                _ => {
-                    op.groups.insert(g, class.to_string());
-                    return Ok(g);
-                }
+            if !op.revoked.contains_key(&g) {
+                return Ok(g);
             }
         }
+    }
+
+    /// Wallet: a ticket group for each of `n` tickets, each drawn uniformly
+    /// from those this wallet doesn't know to be revoked, as Briolette's
+    /// wallets choose theirs: a clerk that chose could partition wallets
+    /// unseen, and a skewed spread of groups in token histories shows it.
+    fn choose_groups(&self, n: usize) -> Result<Vec<u32>, String> {
+        let usable: Vec<u32> = (1..GROUPS).filter(|g| !self.is_revoked(&self.town.sequence, *g)).collect();
+        if usable.is_empty() {
+            return Err("every ticket group is revoked".into());
+        }
+        Ok((0..n).map(|_| usable[rand::Rng::gen_range(&mut rand::rngs::OsRng, 0..usable.len())]).collect())
+    }
+
+    /// Operator: the ticket groups to revoke for a double spender holding
+    /// `cheat`: those of every ticket asked for under the same request
+    /// pseudonym, in the same epoch, as its own. A ticket the town issued
+    /// itself links only to its own group.
+    pub fn cheat_groups(&self, cheat: &Credential) -> BTreeSet<u32> {
+        let mut out: BTreeSet<u32> = self.know.tickets.get(cheat).map(|t| t.ticket.group).into_iter().collect();
+        if let Some(op) = &self.operator {
+            if let Some(link) = op.requested.get(cheat) {
+                out.extend(op.requested.iter().filter(|(_, l)| *l == link).filter_map(|(c, _)| self.know.tickets.get(c)).map(|t| t.ticket.group));
+            }
+        }
+        out
     }
 
     /// Operator: the clerk certifies a batch of credentials from `class`, in
@@ -1266,6 +1299,14 @@ impl Node {
     }
 
     pub fn refill_request(&mut self, terms: &RefillTerms, count: usize) -> Result<RefillRequest, String> {
+        let groups = self.choose_groups(count)?;
+        self.refill_request_in(terms, groups)
+    }
+
+    /// As [`Node::refill_request`], one ticket in each of `groups`, as this
+    /// wallet chose them.
+    pub fn refill_request_in(&mut self, terms: &RefillTerms, groups: Vec<u32>) -> Result<RefillRequest, String> {
+        let count = groups.len();
         let slot = self.slots.take(&self.town.sequence, terms.epoch as u64, REFILL_SLOTS);
         let s = self.scheme();
         let creds: Vec<Credential> = (0..count).map(|_| s.credential(&self.key)).collect();
@@ -1274,7 +1315,7 @@ impl Node {
             .map(|c| Standing::prove(s, self.key_for(c), c, &terms.cheats).ok_or_else(|| "this wallet is a known cheat".to_string()))
             .collect::<Result<Vec<_>, _>>()?;
         let group = self.town.classes[&self.class].group_public_key.clone();
-        self.refill_spec().sign(&self.access, &group, terms.epoch as u64, slot, RefillBody { creds, standing, refresh: false }, &[], &[], &[])
+        self.refill_spec().sign(&self.access, &group, terms.epoch as u64, slot, RefillBody { creds, standing, refresh: false, groups }, &[], &[], &[])
     }
 
     /// Ask to refresh the tickets of `creds`, which this wallet holds: the
@@ -1291,7 +1332,7 @@ impl Node {
             .map(|c| Standing::prove(s, self.key_for(c), c, &terms.cheats).ok_or_else(|| "this wallet is a known cheat".to_string()))
             .collect::<Result<Vec<_>, _>>()?;
         let group = self.town.classes[&self.class].group_public_key.clone();
-        self.refill_spec().sign(&self.access, &group, terms.epoch as u64, slot, RefillBody { creds: creds.to_vec(), standing, refresh: true }, &[], &[], &[])
+        self.refill_spec().sign(&self.access, &group, terms.epoch as u64, slot, RefillBody { creds: creds.to_vec(), standing, refresh: true, groups: vec![] }, &[], &[], &[])
     }
 
     /// Operator: set a class's ticket lifetime, published in the next
@@ -1338,7 +1379,7 @@ impl Node {
         if op.closed.contains(&class) {
             return Err(format!("class {class} is closed: update the wallet and enroll again"));
         }
-        op.refills.note(req.period, nym);
+        op.refills.note(req.period, nym.clone());
         if b.refresh {
             // Each must be a ticket this town issued, in a group of the
             // requesting class that isn't revoked; it keeps its group.
@@ -1352,14 +1393,36 @@ impl Node {
                 if op.revoked.contains_key(&t.ticket.group) {
                     return Err("that ticket's group is revoked".into());
                 }
-                if op.groups.get(&t.ticket.group) != Some(&class) {
-                    return Err("a ticket refreshes only in its own class".into());
-                }
                 out.extend(self.issue_in_group(std::slice::from_ref(c), &class, t.ticket.group, t.ticket.tag.clone(), t.ticket.respend)?.1);
             }
             return Ok(out);
         }
-        Ok(self.issue_tickets(&b.creds, &class)?.1)
+        // Each ticket in the group the wallet chose, if it may be had.
+        if b.groups.len() != b.creds.len() {
+            return Err("a ticket group for each credential".into());
+        }
+        let op = self.operator.as_ref().unwrap();
+        for g in &b.groups {
+            if *g == 0 || *g >= GROUPS {
+                return Err("a ticket group out of range".into());
+            }
+            if op.revoked.contains_key(g) {
+                return Err("that ticket group is revoked".into());
+            }
+        }
+        let mut out = vec![];
+        for (c, g) in b.creds.iter().zip(&b.groups) {
+            out.extend(self.issue_in_group(std::slice::from_ref(c), &class, *g, None, None)?.1);
+        }
+        // Each ticket remembers what it was asked for under, while it can be
+        // live, so a double spender's revocation reaches its batch.
+        let keep = self.view.schema(&self.town.cash).and_then(|s| s.hard_expiry).unwrap_or(8);
+        let op = self.operator.as_mut().unwrap();
+        op.requested.retain(|_, (e, _)| *e + keep > terms.epoch);
+        for c in &b.creds {
+            op.requested.insert(c.clone(), (terms.epoch, nym.clone()));
+        }
+        Ok(out)
     }
 
     pub fn take_tickets(&mut self, tickets: Vec<SignedTicket>) -> usize {
@@ -1724,8 +1787,9 @@ impl Node {
                 return Err(format!("unknown class {c}"));
             }
         }
-        let class_groups: Vec<u32> = op.groups.iter().filter(|(_, c)| classes.contains(*c)).map(|(g, _)| *g).collect();
-        for g in groups.into_iter().chain(class_groups).chain(ruled) {
+        // A closed class gets no more tickets; its groups are everyone's,
+        // so they aren't revoked with it.
+        for g in groups.into_iter().chain(ruled) {
             op.revoked.entry(g).or_insert(at);
         }
         op.closed.extend(classes);

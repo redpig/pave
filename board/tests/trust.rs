@@ -607,3 +607,56 @@ fn a_new_member_starts_at_the_current_epoch() {
     assert_eq!(pave_protocol::head(&fay.view, &seq).unwrap().number, until + 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ticket_groups_are_the_wallets() {
+    // As in Briolette, a wallet chooses each ticket's group, uniformly from
+    // those not revoked, so the clerk can't partition wallets unseen. The
+    // clerk refuses only a group out of range or revoked. A double
+    // spender's revocation reaches the groups of every ticket it asked for
+    // under the same request pseudonym that epoch.
+    let dir = std::env::temp_dir().join(format!("pave-trust-groups-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut town = Node::init_town(&dir.join("town"), "test").unwrap();
+    town.roll_epoch(BTreeSet::new(), BTreeSet::new()).unwrap();
+    let mut alice = join(&mut town, "alice", &dir);
+    let mut bob = join(&mut town, "bob", &dir);
+    let terms = town.refill_terms().unwrap();
+    let t = town.answer_refill(&alice.refill_request_in(&terms, vec![7, 9, 7]).unwrap()).unwrap();
+    assert_eq!(t.iter().map(|t| t.ticket.group).collect::<Vec<_>>(), vec![7, 9, 7], "the groups the wallet chose");
+    let batch: Vec<_> = t.iter().map(|t| t.ticket.credential.clone()).collect();
+    alice.take_tickets(t);
+    // Chosen at random, a batch spreads over groups.
+    let t = town.answer_refill(&bob.refill_request(&terms, 8).unwrap()).unwrap();
+    assert!(t.iter().map(|t| t.ticket.group).collect::<BTreeSet<_>>().len() > 1);
+    bob.take_tickets(t);
+    for bad in [0, pave_board::node::GROUPS] {
+        assert!(town.answer_refill(&bob.refill_request_in(&terms, vec![bad]).unwrap()).unwrap_err().contains("out of range"));
+    }
+    // A double spender's batch: its groups all, and nothing from another
+    // epoch's request.
+    assert_eq!(town.cheat_groups(&batch[1]), [7, 9].into_iter().collect());
+    town.roll_epoch(BTreeSet::new(), BTreeSet::new()).unwrap();
+    meet(&mut alice, &mut town);
+    let t = town.answer_refill(&alice.refill_request_in(&town.refill_terms().unwrap(), vec![11]).unwrap()).unwrap();
+    alice.take_tickets(t);
+    assert_eq!(town.cheat_groups(&batch[0]), [7, 9].into_iter().collect(), "another epoch's tickets aren't linked");
+    let revoke = town.cheat_groups(&batch[0]);
+    town.roll_epoch(revoke, BTreeSet::new()).unwrap();
+    meet(&mut alice, &mut town);
+    // A revoked group isn't given out again, and isn't chosen.
+    assert!(town.answer_refill(&alice.refill_request_in(&town.refill_terms().unwrap(), vec![9]).unwrap()).unwrap_err().contains("revoked"));
+    let t = town.answer_refill(&alice.refill_request(&town.refill_terms().unwrap(), 4).unwrap()).unwrap();
+    assert!(t.iter().all(|t| ![7, 9].contains(&t.ticket.group)));
+    // With all but three groups revoked, a wallet chooses among those three;
+    // with none left, it doesn't ask.
+    let left: BTreeSet<u32> = [20, 21, 22].into_iter().collect();
+    town.roll_epoch((1..pave_board::node::GROUPS).filter(|g| !left.contains(g)).collect(), BTreeSet::new()).unwrap();
+    meet(&mut alice, &mut town);
+    let t = town.answer_refill(&alice.refill_request(&town.refill_terms().unwrap(), 8).unwrap()).unwrap();
+    assert!(t.iter().all(|t| left.contains(&t.ticket.group)));
+    town.roll_epoch(left, BTreeSet::new()).unwrap();
+    meet(&mut alice, &mut town);
+    assert!(alice.refill_request(&town.refill_terms().unwrap(), 1).unwrap_err().contains("every ticket group"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

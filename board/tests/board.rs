@@ -40,9 +40,9 @@ fn the_whole_story_on_ecdaa() {
     for p in [&mut alice, &mut bob, &mut carol] {
         assert!(p.pool.is_empty());
         let t = town.answer_refill(&p.refill_request(&town.refill_terms().unwrap(), 8).unwrap()).unwrap();
+        // Each ticket's group the wallet's own random choice: a batch spreads.
         let groups: BTreeSet<u32> = t.iter().map(|t| t.ticket.group).collect();
-        assert_eq!(groups.len(), 1, "one random group per batch");
-        assert_ne!(groups.into_iter().next(), Some(p.group), "not the enrollment batch's group");
+        assert!(groups.len() > 1, "a group per ticket, chosen by the wallet");
         assert_eq!(p.take_tickets(t), 8);
     }
     // The class shows only as terms: software wallets' tickets cap one coin at 50.
@@ -190,16 +190,16 @@ fn the_whole_story_on_ecdaa() {
     forged.body.creds.push(carol.receive().unwrap());
     assert!(town.answer_refill(&forged).is_err());
 
-    // A class break: the town closes the software class. Every group it ever
-    // gave that class is revoked, and its wallets get no tickets until they
-    // re-enroll. Hardware wallets carry on.
-    let before = town.operator.as_ref().unwrap().revoked.len();
+    // A class break: the town closes the software class. Its wallets get no
+    // tickets until they re-enroll, and no one joins it; hardware wallets
+    // carry on. Ticket groups are every class's, as in Briolette, so none
+    // is revoked with it.
+    let mut sid = join(&mut town, "sid", "software", &dir, &[]);
+    let before = town.operator.as_ref().unwrap().revoked.clone();
     town.roll_epoch(BTreeSet::new(), ["software".to_string()].into_iter().collect()).unwrap();
-    let op = town.operator.as_ref().unwrap();
-    let software: BTreeSet<u32> = op.groups.iter().filter(|(_, c)| *c == "software").map(|(g, _)| *g).collect();
-    assert!(software.iter().all(|g| op.revoked.contains_key(g)) && op.revoked.len() > before);
-    assert!(op.groups.iter().filter(|(_, c)| *c == "hardware").all(|(g, _)| !op.revoked.contains_key(g)));
+    assert_eq!(town.operator.as_ref().unwrap().revoked, before);
     let terms = town.refill_terms().unwrap();
+    assert!(town.answer_refill(&sid.refill_request(&terms, 2).unwrap()).unwrap_err().contains("closed"));
     let mut dave = join(&mut town, "dave", "hardware", &dir, &[]);
     assert!(dave.pool.is_empty());
     let t = town.answer_refill(&dave.refill_request(&terms, 2).unwrap()).unwrap();
