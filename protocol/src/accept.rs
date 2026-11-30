@@ -141,9 +141,6 @@ pub struct Policy {
     pub require_standing: bool,
     /// Honor `max_spend` on the sender's and holder's tickets.
     pub honor_ticket_caps: bool,
-    /// How many of an issuer's epochs before a revocation a ticket in the
-    /// revoked group still taints a coin's history.
-    pub revocation_window: u32,
     /// This recipient retires what it takes (a ramp cashing out, the
     /// town's swapper), so it may take coins over a respend limit: they go
     /// no further.
@@ -153,13 +150,11 @@ pub struct Policy {
     pub trusted_mints: bool,
 }
 
-/// The default revocation window, in the issuer's epochs.
-pub const REVOCATION_WINDOW: u32 = 2;
 
 impl Policy {
     /// The default wallet policy: honor everything, don't wait on hints.
     pub fn wallet(trusted_clerks: BTreeMap<Credential, Hash>) -> Self {
-        Policy { trusted_clerks, honor_expiry: true, honor_transfer_limit: true, refuse_known_cheats: true, wait_on_hints: false, require_standing: true, honor_ticket_caps: true, revocation_window: REVOCATION_WINDOW, retires: false, trusted_mints: true }
+        Policy { trusted_clerks, honor_expiry: true, honor_transfer_limit: true, refuse_known_cheats: true, wait_on_hints: false, require_standing: true, honor_ticket_caps: true, retires: false, trusted_mints: true }
     }
 }
 
@@ -385,10 +380,9 @@ pub fn check<S: Scheme>(
         }
         if let Some(d) = h.data {
             let data = know.epoch_data.get(&d).ok_or(Refusal::EpochDataMissing(d))?;
-            if let Some(&at) = data.revoked.get(&t.ticket.group) {
-                if last_hop(cred) || crate::epochs::taints(t.ticket.epoch, at, policy.revocation_window) {
-                    return Err(Refusal::Revoked { credential: cred.clone(), group: t.ticket.group });
-                }
+            // The payer, not earlier hops: those are left to expiry (#67).
+            if last_hop(cred) && data.revoked.contains_key(&t.ticket.group) {
+                return Err(Refusal::Revoked { credential: cred.clone(), group: t.ticket.group });
             }
         }
     }

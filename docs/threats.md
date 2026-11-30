@@ -163,11 +163,11 @@ We do not assume that any role behaves well (principle 10), that devices are tam
 | C4a | A caught cheat gets fresh tickets | Every requested credential needs standing against every cheat the clerk knows of | n/a | Challenge test: sign the cheat's earlier request basename and show a different pseudonym | Built **+**: standing reveals nothing, while a challenge answer can link an honest wallet's requests across epochs |
 | C5 | Replay an old epoch as current | The head is the longest valid chain of rolls, so an older epoch can't replace a newer one | n/a | Epoch monotonicity | Built |
 | C6 | A holder stays offline to dodge revocation | A sender's ticket past `soft_expiry` is refused, and every coin dies at `hard_expiry` from its mint-time ticket | n/a | Elastic ticket lifetimes (short, medium, long); `T_evict = T_detect + 1 + D + T_life`; refresh | Built (per schema); Gap: per-ticket elastic lifetimes and refresh |
-| C6a | An accomplice with a fresh ticket carries a coin held on a stale one onward | Bounded by hard expiry and the hop cap | Revocation within the window | Same exposure | Accepted, as in Briolette (decision D1) |
+| C6a | An accomplice with a fresh ticket carries a coin held on a stale one onward | Bounded by hard expiry and the hop cap | Revocation of the payer's group | Same exposure | Accepted, as in Briolette (decision D1) |
 | C7 | The clerk key is compromised | Offline signing of rolls; separate keys for tickets and epochs | Rotate keys through epoch data; trust in the old key ends with the roll | Repeated key fields; the state key can be air-gapped | Gap: rotation |
 | C8 | The clerk refuses tickets to someone | Several clerks and sequences; recipients choose (principle 9) | n/a | One clerk | Modeled |
 | C9 | Spend more than the ticket allows | `max_spend` on tickets, set from the class's terms; recipients check the sender's and holder's tickets | Server-side velocity sums | `max_spend`; velocity | **Fixed** (mutation `nocap`); Gap: velocity |
-| C10 | Revocation strands honest holders downstream | A revoked group always stops the last hop, but earlier hops only if their ticket was issued within the recipient's window (2 of the issuer's epochs by default) before the revocation | Swap for a fresh coin | Within a revocation epoch window only | **Fixed** (decision D2; mutation `nowindow`) |
+| C10 | Revocation strands honest holders downstream | A revoked group stops only the payer and the payee, never earlier hops, as Briolette does (#67) | Swap for a fresh coin | Payer and payee only (#67) | **Fixed** (decision D2; `revocation_stops_the_payer_not_earlier_hops`) |
 | C11 | Expiry applied to the whole history caps a coin's life | Soft expiry on the last hop only; hard expiry from the mint-time ticket | n/a | Current ticket only, plus token `valid_until` | **Fixed** (decision D1; mutations `softall`, `nohard`). `hard_expiry` was previously never enforced |
 
 ---
@@ -388,7 +388,7 @@ Evidence and standing don't handle this alone. Evidence catches every double spe
 | Bound | Lower-assurance classes get shorter ticket lifetimes, smaller `max_spend` and fewer tickets per epoch, so each extracted identity is worth little | GroupPolicy per NAC group; elastic lifetimes; per-NAC ticket budgets | Partial: per-class `max_spend`, ticket requests limited per epoch, schema-level expiry and hop limits; Gap: per-class lifetimes and budgets |
 | Detect | The first double spend that surfaces names the credential | Tokenmap, once tokens are uploaded | Built **+**: any two holders who meet detect it, with no service |
 | Contain one cheat | Standing: wherever its evidence has reached, a caught identity can't spend any coin under any credential, and no one else is affected | Group revocation, with collateral on the group | Built **+** |
-| Contain | The clerk maps each randomized ticket group to the class (attestation tier and model) that requested it. When evidence piles up in one class, the clerk revokes every group of that class in the next epoch and closes the class to new tickets, and recipients refuse those tickets | Groups ↔ NAC group; class revocation | Built (`roll` with `revoke_class`); taints coins only within the revocation window (D2) |
+| Contain | When evidence piles up in one class, the town closes it to new tickets and enrollment. Ticket groups are every class's, since wallets choose them, so none is revoked with it; its tickets live out their lifetime, which the class's tier sets | Replace the NAC group; groups no longer mapped to a NAC group | Built (`roll` with a closed class) |
 | Recover | Honest members of the broken class update and enroll again under a new class, then swap stranded coins. Standing replaces the challenge test | Challenge test; re-registration after update; recovery | Partial: re-enrollment works; Gap: attestation of the update, and the swapper |
 
 Where pave can do better once this is built:
@@ -573,12 +573,6 @@ With the test town's numbers (an epoch is a day, `soft_expiry` 4, `hard_expiry` 
 
 The cost: an undetected double-spent copy can circulate for up to `hard_expiry` epochs (and `offline_transfers` hops) instead of `soft_expiry`, and an accomplice with a fresh ticket can carry on a coin held on a stale one (C6a).
 
-### D2. How far back does a revoked group taint a coin?
+### D2. How far back does a revoked group stop a coin?
 
-A revoked group always stops the last hop. Earlier in the history it stops a coin only if that ticket was issued within `w` epochs before the revocation. This is Briolette's windowed rule.
-
-On day 1 Carol (group 1188) honestly pays Dave, on day 2 Dave pays Erin, and on day 3 the town revokes 1188. With `w` = 2, Carol's ticket from day 0 is older than day 3 − 2, so Frank accepts Erin's coin. The rule before stranded Erin, and closing a class stranded every coin that had ever touched it.
-
-`w` is each recipient's setting (`Policy::revocation_window`, default 2), counted in the issuer's own epochs. There is no separate window setting for volume: an issuer that rolls epochs faster under heavy traffic narrows the window in time, and lengthens it when traffic is light. The same cadence also shortens ticket lifetimes, since `soft_expiry` counts the same epochs.
-
-Standing stops an individual cheat wherever its evidence reaches, so the window matters mainly for class breaks.
+Only to the payer and the payee: Briolette's rule (#67). On day 1 Carol (group 1188) honestly pays Dave, on day 2 Dave pays Erin, and on day 3 the town revokes 1188. Frank accepts Erin's coin, since Carol's ticket is an earlier hop; but no one takes a coin Carol sends, or pays Carol on a ticket in 1188. Earlier hops are left to expiry: every coin dies at its hard expiry, counted from its first ticket. Pave checked earlier hops within a window of epochs before; that window is gone, as Briolette's code has it.

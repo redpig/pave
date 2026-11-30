@@ -456,36 +456,26 @@ fn ticket_caps_are_honored() {
     assert_eq!(check(&site.view, &site.know, &onward, &small.cred, &lax), Ok(()));
 }
 
-/// Decision D2 (fault `nowindow`): a revoked group always stops the last hop,
-/// but stops earlier hops only if their ticket was issued within the
-/// recipient's window before the revocation, counted in the issuer's epochs.
+/// As in Briolette (#67): a revoked group stops the payer, the coin's last
+/// hop, however recently or long ago its ticket was issued, and never an
+/// earlier hop: those are left to expiry.
 #[test]
-fn revocation_taints_history_only_within_its_window() {
+fn revocation_stops_the_payer_not_earlier_hops() {
     let mut w = world();
     let (a, b, c) = (person(), person(), person());
-    w.ticket(&a, w.seq_x, 42); // issued at epoch 0
+    w.ticket(&a, w.seq_x, 42);
     let coin = w.mint_to(&a, 10);
-    roll_on(&mut w.site, &w.clerk_x, w.seq_x, &[]);
-    roll_on(&mut w.site, &w.clerk_x, w.seq_x, &[]);
-    w.ticket(&b, w.seq_x, 1); // issued at epoch 2
+    w.ticket(&b, w.seq_x, 1);
     w.ticket(&c, w.seq_x, 1);
     let coin = pay(&mut w.site, &a, coin, &b);
     let coin = pay(&mut w.site, &b, coin, &c);
-    // Group 42 revoked at epoch 3.
-    roll_with(&mut w.site, &w.clerk_x, w.seq_x, [(42, 3)].into_iter().collect());
-    // Window 2: a's epoch-0 ticket is older than 3 - 2 = 1, so the honest
-    // coin that passed through a long ago is fine.
-    assert_eq!(w.policy().revocation_window, 2);
+    // Group 42 revoked the very next epoch: A's ticket is an earlier hop.
+    roll_with(&mut w.site, &w.clerk_x, w.seq_x, [(42, 1)].into_iter().collect());
     assert_eq!(check(&w.site.view, &w.site.know, &coin, &b.cred, &w.policy()), Ok(()));
-    // Window 3 reaches back to epoch 0: the coin is refused.
-    let wide = Policy { revocation_window: 3, ..w.policy() };
-    assert_eq!(check(&w.site.view, &w.site.know, &coin, &b.cred, &wide), Err(Refusal::Revoked { credential: a.cred.clone(), group: 42 }));
-
-    // But the last hop is always stopped, however narrow the window.
+    // The payer is stopped.
     let d = person();
     w.ticket(&d, w.seq_x, 7);
     let fresh = w.mint_to(&d, 5);
-    roll_with(&mut w.site, &w.clerk_x, w.seq_x, [(42, 3), (7, 4)].into_iter().collect());
-    let none = Policy { revocation_window: 0, ..w.policy() };
-    assert!(matches!(check(&w.site.view, &w.site.know, &fresh, &d.cred, &none), Err(Refusal::Revoked { group: 7, .. })));
+    roll_with(&mut w.site, &w.clerk_x, w.seq_x, [(42, 1), (7, 2)].into_iter().collect());
+    assert!(matches!(check(&w.site.view, &w.site.know, &fresh, &d.cred, &w.policy()), Err(Refusal::Revoked { group: 7, .. })));
 }

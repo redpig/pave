@@ -34,13 +34,9 @@ pub struct EpochData {
     /// Ticket groups this issuer has revoked, for its own tickets only, each
     /// with the epoch it was revoked in.
     ///
-    /// A ticket in a revoked group always stops the coin it is sending or
-    /// receiving. Further back in a coin's history, it stops the coin only
-    /// if it was issued within the recipient's window before the revocation
-    /// (`Policy::revocation_window`): recent hops through a bad group, not
-    /// coins that passed through long before the trouble. The window is in
-    /// the issuer's own epochs, so an issuer that rolls faster when volume is
-    /// high shortens it in wall time without anyone changing a setting.
+    /// A ticket in a revoked group stops the payer sending under it and the
+    /// payee receiving under it, as in Briolette (#67); earlier hops are left
+    /// to expiry.
     pub revoked: BTreeMap<u32, u32>,
     /// The hash of the issuer's trust bundle in force: what it trusts, as
     /// Briolette's extended epoch data is committed by its hash. Left out
@@ -204,11 +200,6 @@ impl TrustBundle {
     }
 }
 
-/// Does a ticket issued in epoch `issued`, in a group revoked in epoch `at`,
-/// taint a coin's history under a window of `window` epochs?
-pub fn taints(issued: u32, at: u32, window: u32) -> bool {
-    issued.saturating_add(window) >= at
-}
 
 impl EpochData {
     pub fn hash(&self) -> Hash {

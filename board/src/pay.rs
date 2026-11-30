@@ -127,6 +127,11 @@ impl Node {
         if !self.trusts_clerk(&inv.ticket.clerk, inv.ticket.ticket.epoch) {
             return Err("the invoice's ticket is from a clerk replaced before it was dated".into());
         }
+        // A payee whose ticket group is revoked is refused before the payer
+        // gives anything up (#67).
+        if self.is_revoked(&inv.ticket.ticket.sequence, inv.ticket.ticket.group) {
+            return Err(format!("the invoice's ticket group {} is revoked", inv.ticket.ticket.group));
+        }
         if !self.know.lifetime_committed(inv.ticket.ticket.lifetime) {
             return Err("the invoice's ticket carries a lifetime the town never committed to".into());
         }

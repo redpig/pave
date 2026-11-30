@@ -155,7 +155,9 @@ fn the_whole_story_on_ecdaa() {
     meet(&mut bob, &mut town);
     town.roll_epoch([carol.group].into_iter().collect(), BTreeSet::new()).unwrap();
     gossip_to(&town, &mut alice);
-    let carol_cred = alice.view.coin(&paid_alice).unwrap().history[0].clone();
+    // The payer is the one stopped: Carol, who sent it.
+    let h = alice.view.coin(&paid_alice).unwrap().history.clone();
+    let carol_cred = h[h.len() - 2].clone();
     let no_standing = Policy { require_standing: false, ..alice.policy() };
     assert!(matches!(check(&alice.view, &alice.know, &paid_alice, &carol_cred, &no_standing), Err(Refusal::Revoked { group, .. }) if group == carol.group));
 

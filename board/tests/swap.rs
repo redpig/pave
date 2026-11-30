@@ -55,7 +55,7 @@ fn swaps() {
     let mut town = Node::init_town(&dir.join("town"), "test").unwrap();
     let mut alice = join(&mut town, "alice", "hardware", &dir, &[100]);
     let mut bob = join(&mut town, "bob", "hardware", &dir, &[20]);
-    let mut carol = join(&mut town, "carol", "software", &dir, &[20, 20]);
+    let mut carol = join(&mut town, "carol", "software", &dir, &[20, 20, 20]);
 
     // Carol pays Bob honestly, before anything goes wrong.
     let carols = carol.my_coins();
@@ -63,14 +63,22 @@ fn swaps() {
     meet(&mut carol, &mut bob);
     assert_eq!(bob.check(&to_bob), Ok(()));
 
-    // 1. Tainted: the town revokes Carol's enrollment group. Bob's coin from
-    //    her was issued within the window, so recipients refuse it offline;
-    //    the swapper holds it, then pays once the hold is over.
+    // 1. Revoked: the town revokes Carol's enrollment group. As in Briolette
+    //    (#67), that stops Carol as a payer, not coins she passed on before:
+    //    Bob is refused the coin with Carol as its sender, but as its holder
+    //    he swaps it at once. A coin Carol swaps herself is held, then paid
+    //    once the hold is over.
     town.roll_epoch([carol.group].into_iter().collect(), BTreeSet::new()).unwrap();
     gossip_to(&town, &mut bob);
+    gossip_to(&town, &mut carol);
     refill(&mut town, &mut bob);
+    refill(&mut town, &mut carol);
     assert!(matches!(bob.check(&to_bob), Err(Refusal::Revoked { .. })));
-    let (owed, out) = swap(&mut town, &mut bob, to_bob).unwrap();
+    let (_, out) = swap(&mut town, &mut bob, to_bob).unwrap();
+    assert!(matches!(out, SwapOutcome::Paid { .. }), "{out:?}");
+    bob.take_swap(&out).unwrap().unwrap();
+    let hers = carol.my_coins().into_iter().find(|c| carol.know.tickets.get(&c.holder).is_some_and(|t| t.ticket.group == carol.group)).unwrap().state;
+    let (owed, out) = swap(&mut town, &mut carol, hers).unwrap();
     let SwapOutcome::Held { until } = out else { panic!("expected a hold, got {out:?}") };
     assert!(matches!(town.collect_swap(&owed).unwrap(), SwapOutcome::Held { .. }), "not before the hold is over");
     for _ in 0..SWAP_HOLD {
@@ -78,9 +86,9 @@ fn swaps() {
     }
     let _ = until;
     let out = town.collect_swap(&owed).unwrap();
-    let fresh = bob.take_swap(&out).unwrap().unwrap();
-    gossip_to(&town, &mut bob);
-    assert_eq!(bob.check(&fresh), Ok(()));
+    let fresh = carol.take_swap(&out).unwrap().unwrap();
+    gossip_to(&town, &mut carol);
+    assert_eq!(carol.check(&fresh), Ok(()));
 
     // 2. Expired: Alice's credit passes its hard expiry (8 epochs from mint).
     for _ in 0..8 {

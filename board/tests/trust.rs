@@ -644,6 +644,13 @@ fn ticket_groups_are_the_wallets() {
     let revoke = town.cheat_groups(&batch[0]);
     town.roll_epoch(revoke, BTreeSet::new()).unwrap();
     meet(&mut alice, &mut town);
+    // An invoice on a ticket in a revoked group is refused: the payee is
+    // stopped too, before the payer gives anything up (#67).
+    meet(&mut bob, &mut town);
+    let mut inv = alice.invoice_for(1, pave_kernel::hash::Hash([5; 32])).unwrap();
+    inv.to = batch[0].clone();
+    inv.ticket = alice.know.tickets[&batch[0]].clone();
+    assert!(bob.check_invoice(&inv).unwrap_err().contains("revoked"));
     // A revoked group isn't given out again, and isn't chosen.
     assert!(town.answer_refill(&alice.refill_request_in(&town.refill_terms().unwrap(), vec![9]).unwrap()).unwrap_err().contains("revoked"));
     let t = town.answer_refill(&alice.refill_request(&town.refill_terms().unwrap(), 4).unwrap()).unwrap();
