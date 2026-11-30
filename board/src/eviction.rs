@@ -39,6 +39,9 @@ pub struct Device {
     /// Every access group it has been in.
     pub groups: Vec<Vec<u8>>,
     pub evicted: bool,
+    /// The person it's bound to, by a registrar above's pseudonym here.
+    #[serde(default)]
+    pub user: Option<Vec<u8>>,
 }
 
 /// A proven challenge: a double spend's evidence, on the access group of the
@@ -89,7 +92,7 @@ impl Node {
             Some(d) if d.evicted => Err("an evicted device doesn't register again".into()),
             Some(_) => Err("that device is registered already".into()),
             None => {
-                op.devices.insert(id, Device { transfer, class: class.into(), groups: vec![group], evicted: false });
+                op.devices.insert(id, Device { transfer, class: class.into(), groups: vec![group], evicted: false, user: None });
                 Ok(())
             }
         }
@@ -182,7 +185,12 @@ impl Node {
             caught |= s.nym(sig).as_deref() == Some(c.evidence.nym.as_slice());
         }
         if caught {
-            self.operator.as_mut().unwrap().devices.get_mut(&id).unwrap().evicted = true;
+            let op = self.operator.as_mut().unwrap();
+            op.devices.get_mut(&id).unwrap().evicted = true;
+            // Its person registers no other device here.
+            if let Some(u) = device.user.as_ref().and_then(|u| op.users.get_mut(u)) {
+                u.evicted = true;
+            }
             self.save()?;
             return Err("evicted: this device double spent".into());
         }

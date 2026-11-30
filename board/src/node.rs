@@ -107,6 +107,12 @@ pub struct Operator {
     /// the hold restores them.
     #[serde(default)]
     pub held_groups: BTreeSet<u32>,
+    /// The registrars above this one whose signatures enrollment needs.
+    #[serde(default)]
+    pub upstream: crate::upstream::UpstreamPolicy,
+    /// The people devices are bound to, by their pseudonyms here.
+    #[serde(default)]
+    pub users: BTreeMap<Vec<u8>, crate::upstream::User>,
     /// Every group revoked so far, with the epoch it was revoked in;
     /// revocation is cumulative.
     pub revoked: BTreeMap<u32, u32>,
@@ -172,6 +178,10 @@ pub struct Join {
     /// attestation grants.
     #[serde(default)]
     pub attestation: Option<crate::attest::Attestation>,
+    /// A registrar above's signature over this request, if the town asks
+    /// for one (board/src/upstream.rs).
+    #[serde(default)]
+    pub upstream: Option<crate::upstream::Upstream>,
 }
 
 /// The wallet's side of a join until the town answers. Keep it secret.
@@ -185,7 +195,7 @@ impl PendingJoin {
     pub fn generate() -> (PendingJoin, Join) {
         let (t, tr) = PendingKey::generate(&join_nonce());
         let (a, ar) = PendingKey::generate(&join_nonce());
-        (PendingJoin { transfer: t, access: a }, Join { transfer: tr, access: ar, attestation: None })
+        (PendingJoin { transfer: t, access: a }, Join { transfer: tr, access: ar, attestation: None, upstream: None })
     }
 }
 
@@ -313,6 +323,9 @@ pub struct Have {
     pub records: BTreeSet<crate::pay::Prefix>,
     pub evidence: BTreeSet<crate::pay::Prefix>,
     pub epochs: BTreeSet<crate::pay::Prefix>,
+    /// Trust bundles held, so a peer sends one only when it's new (#64).
+    #[serde(default)]
+    pub bundles: BTreeSet<crate::pay::Prefix>,
 }
 
 /// What two nodes swap when they meet: records, and what travels with a
@@ -540,6 +553,8 @@ impl Node {
             devices: BTreeMap::new(),
             challenges: vec![],
             held_groups: BTreeSet::new(),
+            upstream: Default::default(),
+            users: BTreeMap::new(),
             trust: TrustBundle { mints: vec![MintKey { schema: cash_schema().id(), holder: mc.clone(), until: None }], clerks: vec![ClerkKey { clerk: cc.clone(), sequence: seq.output(0), until: None }], classes: vec![], old_access: vec![], services: vec![], groups: vec![town.group_public_key.clone(), roles_group.clone()], old_groups: vec![], schemas: vec![cash_schema()], authorities: vec![RightKey { right: rights::CREATE_SCOPE.into(), holder: sc.clone() }, RightKey { right: rights::ISSUE.into(), holder: ic.clone() }] },
             attest: Default::default(),
             root,
@@ -703,6 +718,7 @@ impl Node {
     /// credit minted to ticketed credentials. Everything else the wallet gets
     /// later through anonymous refills.
     pub fn enroll(&mut self, join: &Join, class: &str, credits: &[u64]) -> Result<Enrollment, String> {
+        let user = self.check_upstream(join)?;
         let op = self.operator.as_mut().ok_or("only the town operator can enroll")?;
         if op.closed.contains(class) {
             return Err(format!("class {class} is closed"));
@@ -727,6 +743,9 @@ impl Node {
             None => pave_kernel::hash::hash_of("pave/device/join/v1", &join.transfer.public_key),
         };
         self.register_device(id, Credential(transfer.credential.clone()), class, access_group)?;
+        if let Some(nym) = user {
+            self.bind_user(nym, id);
+        }
         let creds: Vec<Credential> = credits.iter().map(|_| randomize(&transfer.credential)).collect();
         let group = if creds.is_empty() { 0 } else { self.issue_tickets(&creds, class)?.0 };
         // Its credit's tickets link to this enrollment alone.
@@ -1045,6 +1064,7 @@ impl Node {
             records: self.view.records().iter().chain(self.view.conflicts().iter()).map(|r| prefix(&r.id())).collect(),
             evidence: self.view.evidence().map(|e| prefix(&e.basename)).collect(),
             epochs: self.know.epoch_data.keys().map(prefix).collect(),
+            bundles: self.know.bundles.keys().map(prefix).collect(),
         }
     }
 
@@ -1057,6 +1077,7 @@ impl Node {
         b.conflicts.retain(|r| !have.records.contains(&prefix(&r.id())));
         b.evidence.retain(|e| !have.evidence.contains(&prefix(&e.basename)));
         b.epoch_data.retain(|d| !have.epochs.contains(&prefix(&d.hash())));
+        b.bundles.retain(|t| !have.bundles.contains(&prefix(&t.hash())));
         let named: BTreeSet<&Credential> = b.records.iter().chain(b.conflicts.iter()).flat_map(|r| std::iter::once(&r.signer).chain(op_recipients(&r.op))).collect();
         b.tickets.retain(|t| named.contains(&t.ticket.credential));
         b

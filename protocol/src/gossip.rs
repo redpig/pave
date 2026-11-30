@@ -119,8 +119,15 @@ pub fn absorb_hints(know: &mut Knowledge, hints: &[Hint]) {
 /// What a wallet asks a peer for.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Want {
-    /// The records of a sequence after `have`, up to the hinted epoch.
-    Epochs { sequence: [u8; 8], have: u32 },
+    /// The records of a sequence after `have`, up to the hinted epoch, and
+    /// the trust bundle they commit to unless it's the one the asker names
+    /// (#64: a bundle is sent only when it changes).
+    Epochs {
+        sequence: [u8; 8],
+        have: u32,
+        #[serde(default)]
+        bundle: Option<[u8; 8]>,
+    },
     /// Evidence for a state matching this prefix.
     Evidence { state: [u8; 10] },
 }
@@ -145,7 +152,8 @@ pub fn wants<S: Scheme>(
                 let differs = mine.as_ref().is_some_and(|m| m.number == number && prefix::<8>(&m.state) != tag);
                 if number > have || differs {
                     let have = if differs { number.saturating_sub(1) } else { have };
-                    let w = Want::Epochs { sequence, have };
+                    let bundle = know.trust().map(|b| prefix::<8>(&b.hash()));
+                    let w = Want::Epochs { sequence, have, bundle };
                     if !out.contains(&w) {
                         out.push(w);
                     }
@@ -176,7 +184,7 @@ pub fn serve<S: Scheme>(view: &View<S>, know: &Knowledge, carries: &BTreeSet<Has
     let mut out = Vec::new();
     for w in wants {
         match w {
-            Want::Epochs { sequence, have } => {
+            Want::Epochs { sequence, have, bundle: known } => {
                 let Some(seq) = carries.iter().find(|s| prefix::<8>(s) == *sequence) else { continue };
                 let recs = chain_since(view, seq, *have);
                 if recs.is_empty() {
@@ -190,11 +198,13 @@ pub fn serve<S: Scheme>(view: &View<S>, know: &Knowledge, carries: &BTreeSet<Has
                     })
                     .map(|d| Proof::EpochData(d.clone()))
                     .collect();
-                // The newest bundle those epochs commit to travels with them.
+                // The newest bundle those epochs commit to travels with them,
+                // unless the asker has it already.
                 let bundle = data.iter().rev().find_map(|p| match p {
                     Proof::EpochData(d) => d.bundle.and_then(|h| know.bundles.get(&h)),
                     _ => None,
                 });
+                let bundle = bundle.filter(|b| Some(prefix::<8>(&b.hash())) != *known);
                 let bundle = bundle.map(|b| Proof::Bundle(Box::new(b.clone())));
                 out.push(Proof::Records(recs));
                 out.extend(data);

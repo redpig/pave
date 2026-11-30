@@ -30,7 +30,8 @@ Constants: People {a, b, m}, Bad {m}; a is in class hw, b and m in class sw; Gro
 
 | Config | Result |
 |---|---|
-| Safe | Running: see below |
+| Safe, MaxHops 2 (`Rev_Safe2`) | No error, 1,653,206 distinct states, depth 18 (exhaustive) |
+| Safe, MaxHops 3 (`Rev_Safe`) | No error in 46 million distinct states to depth 13 in an hour, not exhausted; no error in 2.6 million states of random traces to depth 40 (`-simulate`) |
 | Bug fakeevidence (a site keeps evidence on an honest credential) | NoFalseFlag violated |
 | Bug nolasthop (the payer's own revoked ticket doesn't stop the coin) | Contained violated |
 | Bug history (a revoked group anywhere in the history stops the coin) | NoStranding violated |

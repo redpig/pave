@@ -48,6 +48,7 @@ pub mod pay;
 pub mod ramp;
 pub mod recovery;
 pub mod eviction;
+pub mod upstream;
 pub mod rejoin;
 pub mod report;
 pub mod request;

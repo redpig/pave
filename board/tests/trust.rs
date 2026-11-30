@@ -273,6 +273,39 @@ fn ticket_lifetimes_by_class_and_refresh() {
     let t = town.answer_refill(&sue.refill_request(&town.refill_terms().unwrap(), 4).unwrap()).unwrap();
     assert!(t.iter().all(|t| t.ticket.lifetime == Some(2)), "the published lifetime, not the one to come");
     assert_eq!(sue.take_tickets(t), 4);
+    // Once the next epoch publishes it, a lifetime is checked against the
+    // bundle in force when the ticket was made (#63): the old tier on a
+    // ticket made now is refused; on one made before, it isn't.
+    let before = pave_protocol::head(&hal.view, &town.town.sequence).unwrap().number;
+    town.roll_epoch(BTreeSet::new(), BTreeSet::new()).unwrap();
+    meet(&mut hal, &mut town);
+    let now = pave_protocol::head(&hal.view, &town.town.sequence).unwrap().number;
+    assert!(hal.know.lifetime_committed(Some(5), now) && !hal.know.lifetime_committed(Some(2), now));
+    assert!(hal.know.lifetime_committed(Some(2), before), "the tier in force when it was made");
+    // A bundle travels only when it changes (#64): asking for epochs names
+    // the one held, and a peer that has it gets none.
+    town.roll_epoch(BTreeSet::new(), BTreeSet::new()).unwrap();
+    let hints = pave_protocol::gossip::hints(&town.view, &town.know, &town.carries());
+    pave_protocol::gossip::absorb_hints(&mut hal.know, &hints);
+    let wants = pave_protocol::gossip::wants(&hal.view, &hal.know, &hal.carries(), &hal.watch());
+    let proofs = pave_protocol::gossip::serve(&town.view, &town.know, &town.carries(), &wants);
+    assert!(!proofs.is_empty() && !proofs.iter().any(|p| matches!(p, pave_protocol::Proof::Bundle(_))), "the same bundle: not sent");
+    assert!(town.bundle_for(&hal.have()).bundles.is_empty());
+    town.set_service("clerk", "town.example:4000").unwrap();
+    town.roll_epoch(BTreeSet::new(), BTreeSet::new()).unwrap();
+    let hints = pave_protocol::gossip::hints(&town.view, &town.know, &town.carries());
+    pave_protocol::gossip::absorb_hints(&mut hal.know, &hints);
+    let wants = pave_protocol::gossip::wants(&hal.view, &hal.know, &hal.carries(), &hal.watch());
+    let proofs = pave_protocol::gossip::serve(&town.view, &town.know, &town.carries(), &wants);
+    assert!(proofs.iter().any(|p| matches!(p, pave_protocol::Proof::Bundle(_))), "a changed bundle: sent");
+    pave_protocol::gossip::absorb(&mut hal.view, &mut hal.know, proofs);
+    // And a wallet keeps only its last few, however many there have been.
+    for i in 0..10 {
+        town.set_service("clerk", &format!("town.example:{i}")).unwrap();
+        town.roll_epoch(BTreeSet::new(), BTreeSet::new()).unwrap();
+        meet(&mut hal, &mut town);
+    }
+    assert_eq!(hal.know.bundles.len(), pave_protocol::accept::KEPT_BUNDLES);
     // And a bundle with more tiers than a few isn't kept.
     let op = town.operator.as_mut().unwrap();
     for i in 0..pave_protocol::MAX_TIERS as u32 {

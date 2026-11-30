@@ -130,7 +130,7 @@ impl Node {
         if self.is_revoked(&inv.ticket.ticket.sequence, inv.ticket.ticket.group) {
             return Err(format!("the invoice's ticket group {} is revoked", inv.ticket.ticket.group));
         }
-        if !self.know.lifetime_committed(inv.ticket.ticket.lifetime) {
+        if !self.know.lifetime_committed(inv.ticket.ticket.lifetime, inv.ticket.ticket.epoch) {
             return Err("the invoice's ticket carries a lifetime the town never committed to".into());
         }
         if !self.ticketable(&inv.to, inv.ticket.ticket.epoch) {

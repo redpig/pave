@@ -48,14 +48,36 @@ impl Knowledge {
         let committed = self.epoch_data.values().any(|d| d.bundle == Some(h));
         if committed {
             self.bundles.insert(h, b);
+            // The last few: enough to check a ticket by the bundle in force
+            // when it was made, for as long as tickets live.
+            let mut by_epoch: Vec<(u32, Hash)> = self.epoch_data.values().filter_map(|d| d.bundle.map(|b| (d.number, b))).collect();
+            by_epoch.sort();
+            let mut keep: BTreeSet<Hash> = BTreeSet::new();
+            for (_, b) in by_epoch.into_iter().rev() {
+                if keep.len() == KEPT_BUNDLES {
+                    break;
+                }
+                keep.insert(b);
+            }
+            self.bundles.retain(|k, _| keep.contains(k));
         }
         committed
     }
 
-    /// Whether a ticket may carry `lifetime`: one some committed bundle this
-    /// wallet holds sets, or none. With no bundle, anything goes.
-    pub fn lifetime_committed(&self, lifetime: Option<u32>) -> bool {
-        self.bundles.is_empty() || self.bundles.values().any(|b| b.commits_lifetime(lifetime))
+    /// Whether a ticket made at `epoch` may carry `lifetime`: one the
+    /// bundle in force then sets (#63), or, if this wallet doesn't hold that
+    /// bundle, one some committed bundle it holds sets. With none, anything goes.
+    pub fn lifetime_committed(&self, lifetime: Option<u32>, epoch: u32) -> bool {
+        match self.trust_at(epoch) {
+            Some(b) => b.commits_lifetime(lifetime),
+            None => self.bundles.is_empty() || self.bundles.values().any(|b| b.commits_lifetime(lifetime)),
+        }
+    }
+
+    /// The trust bundle in force at `epoch`: the newest one this wallet has
+    /// whose epoch is no later.
+    pub fn trust_at(&self, epoch: u32) -> Option<&crate::epochs::TrustBundle> {
+        self.epoch_data.values().filter(|d| d.number <= epoch).filter_map(|d| d.bundle.and_then(|h| self.bundles.get(&h)).map(|b| (d.number, b))).max_by_key(|(n, _)| *n).map(|(_, b)| b)
     }
 
     /// The trust bundle of the newest epoch this wallet has one for.
@@ -95,6 +117,9 @@ pub struct Policy {
     pub trusted_mints: bool,
 }
 
+
+/// How many trust bundles a wallet keeps: its newest epochs' (#64).
+pub const KEPT_BUNDLES: usize = 8;
 
 impl Policy {
     /// The default wallet policy: honor everything, don't wait on hints.
@@ -286,7 +311,7 @@ pub fn check<S: Scheme>(
             return Err(Refusal::BadTicket(cred.clone()));
         }
         // A lifetime the town never committed to would mark its holder.
-        if !know.lifetime_committed(t.ticket.lifetime) {
+        if !know.lifetime_committed(t.ticket.lifetime, t.ticket.epoch) {
             return Err(Refusal::BadTicket(cred.clone()));
         }
         let seq = policy.trusted_clerks.get(&t.clerk).ok_or_else(|| Refusal::UntrustedClerk(t.clerk.clone()))?;
