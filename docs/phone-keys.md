@@ -26,7 +26,7 @@ This document says what phones can and can't do for each, how pave uses that, an
 That is the phone half of the class break: one exploit, every phone of a model, every key copied. Pave can't prevent that on a phone alone, so it bounds it:
 
 - **Classes.** Each assurance level is its own class, with its own ticket terms. A phone-only wallet gets small `max_spend`, few tickets per epoch and short lifetimes.
-- **Standing and evidence.** These stop each copied identity everywhere its first double spend has reached.
+- **Evidence and eviction.** Evidence stops the credential each copied identity double spent under, everywhere it reaches. The next roll revokes that identity's linked ticket groups and closes its class's access group, and the device is evicted when it rejoins.
 - **Class closure.** Closing a broken model's class stops new tickets and taints its recent coins.
 
 **Rollback resistance differs by platform.**

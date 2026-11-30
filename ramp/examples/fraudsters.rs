@@ -56,26 +56,16 @@ fn meet(a: &mut Node, b: &mut Node) {
     a.absorb_bundle(&bb);
     a.outbox.clear();
     b.outbox.clear();
-    let (sa, sb) = (a.standings(), b.standings());
-    b.absorb_standings(sa);
-    a.absorb_standings(sb);
 }
 
 /// The payee's verdict on paying `inv` from the payer's first coin that
-/// covers it, after the payer shows standing if asked. A payer that can't
-/// show it is refused.
+/// covers it.
 fn verdict(payer: &mut Node, payee: &mut Node, inv: &Invoice) -> PayVerdict {
     payer.check_invoice(inv).unwrap();
     let offer = payer.offer(inv).unwrap();
     let lacks = payee.lacks(&offer);
-    let Ok(mut p) = payer.propose(&offer, &lacks, &pave_protocol::cheat_list(&payer.view)) else { return PayVerdict::Refuse("no standing to show".into()) };
-    let mut v = payee.judge(&p);
-    if let PayVerdict::NeedStanding(list) = v {
-        let Ok(q) = payer.propose(&offer, &[], &list) else { return PayVerdict::Refuse("no standing against the cheats it's asked about".into()) };
-        p = q;
-        v = payee.judge(&p);
-    }
-    v
+    let Ok(p) = payer.propose(&offer, &lacks) else { return PayVerdict::Refuse("nothing to offer".into()) };
+    payee.judge(&p)
 }
 
 /// The payer's side of an accepted payment, up to the signed record.
@@ -173,6 +163,14 @@ impl Town {
             let wants = gossip::wants(&p.view, &p.know, &p.carries(), &p.watch());
             let proofs = gossip::serve(&town.view, &town.know, &town.carries(), &wants);
             gossip::absorb(&mut p.view, &mut p.know, proofs);
+            // A double spend closed its class's access group: honest
+            // members rejoin, answering the challenge, as in Briolette.
+            if p.must_rejoin() {
+                let groups = vec![p.town.classes[&p.class].group_public_key.clone()];
+                let (pending, r) = p.access_rejoin(&town.challenges_for(&groups)).unwrap();
+                let (reply, group) = town.answer_access_rejoin(&r).unwrap();
+                p.finish_access_rejoin(pending, &reply, &group).unwrap();
+            }
             let t = town.answer_refill(&p.refill_request(&town.refill_terms().unwrap(), 16).unwrap()).unwrap();
             p.take_tickets(t);
         }
@@ -380,16 +378,17 @@ fn uncertified_scam() -> Outcome {
     assert!(s.fair > 0, "{s:?}");
     assert!(s.paid() > 0, "a young town's reserve covers only as far as it's free: {s:?}");
     see("ramp", &format!("vic's chargeback follows the money to the baker: {} from its coverage, {} in good faith, {} its own", dollars(s.covered), dollars(s.fair), dollars(s.paid())));
-    // The pop-up, in the middle, is reported and held from new tickets.
+    // The pop-up, in the middle, is reported and held: the groups of the
+    // tickets it asked for with that payment's are revoked from the next roll.
     let holds: Vec<_> = ev.iter().filter_map(|e| match e { CardEvent::Hold { record } => Some(record.clone()), _ => None }).collect();
     assert_eq!(holds.len(), 1, "{ev:?}");
-    t.town.hold(&holds[0]).unwrap();
-    let terms = t.town.refill_terms().unwrap();
-    assert!(shop.refill_request(&terms, 4).is_err());
-    see("town", "holds the pop-up's pseudonym: it can't get new tickets until it comes forward and is cleared");
+    let held = t.town.hold(&holds[0]).unwrap().groups;
+    assert!(!held.is_empty());
+    let _ = &shop;
+    see("town", "holds the pop-up: from the next epoch, the groups of the tickets it asked for with that payment's are revoked, until it comes forward and is cleared");
     outcome(
         "An uncertified scam shop passes visitors' money on to an honest business",
-        "at the baker's door, which shows how much came to the payer as a payment and refuses more than its cap; at its cash-out, by the reversal; and the people in the middle are held from new tickets until they come forward".into(),
+        "at the baker's door, which shows how much came to the payer as a payment and refuses more than its cap; at its cash-out, by the reversal; and the people in the middle are held: their linked ticket groups are revoked until they come forward".into(),
         format!("the reserve, in good faith, {} (and {} of the baker's coverage), as far as it was free; the baker {}. A town this young has little free in its reserve unless its treasury or an insurer funds it, which would have covered the baker in full", dollars(s.fair), dollars(s.covered), dollars(s.paid())),
         "RP20, RP27, RP33",
     )
@@ -484,12 +483,22 @@ fn double_spend() -> Outcome {
     let why = refused(verdict(&mut diner, &mut t.rampn, &inv));
     assert!(t.rampn.view.evidence().next().is_some(), "the two payments make evidence where they meet");
     see("ramp", &format!("the café cashed out first; the diner's coin is refused ({why}), and the two records are evidence"));
-    // The evidence travels: the café hears it and refuses Vic from then on.
+    // The evidence travels. Offline it stops the credential Vic double
+    // spent under; his change sits under another, which still passes. At
+    // the town's next roll the groups of the tickets he asked for with it
+    // are revoked and his class is challenged: the café, hearing the epoch,
+    // refuses his next payment, and Vic is evicted when he rejoins.
     meet(&mut cafe, &mut t.rampn);
+    meet(&mut t.town, &mut t.rampn);
+    t.epoch(&mut [&mut cafe]);
     let inv = cafe.invoice_in(t.schema, 100, Hash([3; 32])).unwrap();
     meet(&mut vic, &mut cafe);
     let again = refused(verdict(&mut vic, &mut cafe, &inv));
-    see("cafe", &format!("refuses Vic's next payment ({again})"));
+    see("cafe", &format!("refuses Vic's next payment, once the town's epoch revokes his linked groups ({again})"));
+    let groups = vec![vic.town.classes[&vic.class].group_public_key.clone()];
+    let (_, r) = vic.access_rejoin(&t.town.challenges_for(&groups)).unwrap();
+    assert!(t.town.answer_access_rejoin(&r).unwrap_err().contains("evicted"));
+    see("town", "evicts Vic's device when it rejoins: its answer to the challenge is the double spender's pseudonym");
     // The diner claims for the coin no one will take, and Vic's card pays.
     let coin = diner.my_coins_in(&t.schema)[0].state;
     let claim = spend_claim(&mut diner, &t.schema, &coin).unwrap();
@@ -502,7 +511,7 @@ fn double_spend() -> Outcome {
     assert_eq!(t.psp.paid("diner-acct"), 1_500);
     outcome(
         "Two copies of a wallet spend the same credit offline",
-        "where the two payments' records first meet (here, at the ramp): evidence naming the cheat, which every wallet that hears it then refuses".into(),
+        "where the two payments' records first meet (here, at the ramp): evidence naming the credential, which every wallet that hears it refuses; at the town's next roll, the cheat's linked ticket groups revoked, and its device evicted when it rejoins".into(),
         format!("the cheat's card, {}: the diner claims for the coin no one takes, and the ramp charges the card whose credit was spent twice, and bars it. A card that declines pays from its next top-up, which isn't credited", dollars(1_500)),
         "K3, RP32",
     )

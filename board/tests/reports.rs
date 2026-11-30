@@ -243,19 +243,11 @@ fn reports() {
     let i = &town.issues()[&fake_issue];
     assert_eq!((i.reporters, i.discounted), (0, 1));
 
-    // A wallet that ignores the ruling and asks on the terms from before it
-    // is refused by the mint.
-    let before = pave_board::bulletin::TokenTerms { ruled: vec![], ..town.token_terms().unwrap() };
+    // A ruling isn't a proven double spend, so nothing singles Carol out
+    // beyond it, as in Briolette: she still gets a token, within the slots.
     let fresh_c = carol.view.scheme().credential(&carol.key);
-    let stale_req = carol.token_request(&before, std::slice::from_ref(&fresh_c), None).unwrap();
-    assert!(town.answer_tokens(&stale_req).unwrap_err().contains("ruled"));
-    // The ruling puts her tag on the mint's list: she can't get tokens any
-    // more, for anything, since she can't show standing against it, and
-    // nothing about that says who she is.
-    carol.sync_with(&mut town);
-    carol.report(key.clone(), "2026-11-25", "still blocked", None).unwrap();
-    let s = carol.sync_with(&mut town);
-    assert!(s.refused.iter().any(|e| e.contains("ruled")), "{s:?}");
+    let again = carol.token_request(&town.token_terms().unwrap(), std::slice::from_ref(&fresh_c), None).unwrap();
+    assert!(town.answer_tokens(&again).is_ok());
     // At the next roll its ticket group is revoked, which stops the other
     // token she already held.
     let group = town.copy(&scope).unwrap().group(&fake_report).unwrap();

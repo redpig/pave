@@ -24,9 +24,6 @@ fn meet(a: &mut Node, b: &mut Node) {
     a.absorb_bundle(&bb);
     a.outbox.clear();
     b.outbox.clear();
-    let (sa, sb) = (a.standings(), b.standings());
-    b.absorb_standings(sa);
-    a.absorb_standings(sb);
 }
 
 fn member(town: &mut Node, d: &Dispatch) -> MemberCard {

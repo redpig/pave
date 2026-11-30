@@ -40,9 +40,6 @@ pub fn meet(a: &mut Node, b: &mut Node) {
     a.absorb_bundle(&bb);
     a.outbox.clear();
     b.outbox.clear();
-    let (sa, sb) = (a.standings(), b.standings());
-    b.absorb_standings(sa);
-    a.absorb_standings(sb);
 }
 
 /// The payer's side of a payment, up to the signed record.
@@ -50,15 +47,8 @@ pub fn pay_record(payer: &mut Node, payee: &mut Node, inv: &Invoice) -> pave_ker
     payer.check_invoice(inv).unwrap();
     let offer = payer.offer(inv).unwrap();
     let lacks: Vec<Prefix> = payee.lacks(&offer);
-    let mut p = payer
-        .propose(&offer, &lacks, &pave_protocol::cheat_list(&payer.view))
-        .unwrap();
-    let mut v = payee.judge(&p);
-    if let PayVerdict::NeedStanding(list) = v {
-        p = payer.propose(&offer, &[], &list).unwrap();
-        v = payee.judge(&p);
-    }
-    assert_eq!(v, PayVerdict::Accept);
+    let p = payer.propose(&offer, &lacks).unwrap();
+    assert_eq!(payee.judge(&p), PayVerdict::Accept);
     payer.pay_invoice(inv, offer.state).unwrap()
 }
 

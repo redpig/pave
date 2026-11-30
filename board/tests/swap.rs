@@ -4,7 +4,7 @@
 use pave_board::node::{Node, PendingJoin};
 use pave_board::swap::{SwapOutcome, Verdict, SWAP_HOLD};
 use pave_kernel::Op;
-use pave_protocol::{cheat_list, gossip, Refusal};
+use pave_protocol::{gossip, Refusal};
 use std::collections::BTreeSet;
 
 fn join(town: &mut Node, name: &str, class: &str, dir: &std::path::Path, credits: &[u64]) -> Node {
@@ -26,9 +26,6 @@ fn meet(a: &mut Node, b: &mut Node) {
     a.absorb_bundle(&bb);
     a.outbox.clear();
     b.outbox.clear();
-    let (sa, sb) = (a.standings(), b.standings());
-    b.absorb_standings(sa);
-    a.absorb_standings(sb);
 }
 
 fn gossip_to(from: &Node, to: &mut Node) {
@@ -41,7 +38,7 @@ fn gossip_to(from: &Node, to: &mut Node) {
 
 /// The whole swap, in process. Returns the outcome.
 fn swap(town: &mut Node, p: &mut Node, state: pave_kernel::Hash) -> Result<(pave_kernel::Credential, SwapOutcome), String> {
-    let q = town.quote(&p.quote_request(state, &cheat_list(&town.view))?)?;
+    let q = town.quote(&p.quote_request(state)?)?;
     let req = p.swap_request(&q)?;
     let to = req.to.clone();
     let out = town.answer_swap(&req)?;
@@ -98,7 +95,7 @@ fn swaps() {
     let old = alice.my_coins()[0].state;
     assert!(matches!(alice.check(&old), Err(Refusal::Expired { .. }) | Err(Refusal::CoinExpired { .. })));
     refill(&mut town, &mut alice); // fresh tickets to receive the new coin on
-    let quote = town.quote(&alice.quote_request(old, &[]).unwrap()).unwrap();
+    let quote = town.quote(&alice.quote_request(old).unwrap()).unwrap();
     assert_eq!(quote.verdict, Verdict::Pay);
     assert!(quote.verify(alice.view.scheme()));
     let req = alice.swap_request(&quote).unwrap();
@@ -111,23 +108,22 @@ fn swaps() {
     assert!(matches!(retire.op, Op::Retire { .. }));
     assert!(matches!(&pay.op, Op::Split { parts, .. } if parts[0].0 == 100), "paid from the float, not minted: {:?}", pay.op);
     // The coin can't be swapped twice.
-    assert!(alice.quote_request(old, &[]).is_err());
+    assert!(alice.quote_request(old).is_err());
 
-    // 3. A cheat is refused: Carol double-spends, the evidence reaches the
-    //    town, and she can't prove she isn't the cheat for any coin.
+    // 3. A double spend: Carol pays one coin to Alice and to Bob. The copy
+    //    the town sees first stands; the other is evidence, and the swapper
+    //    won't take it. Carol can't swap a coin she paid away.
     let other = carol.my_coins()[0].state;
     let first = carol.cheat(other, alice.receive().unwrap()).unwrap();
     meet(&mut carol, &mut alice);
-    carol.cheat(other, bob.receive().unwrap()).unwrap();
+    let second = carol.cheat(other, bob.receive().unwrap()).unwrap();
     meet(&mut carol, &mut bob);
-    meet(&mut alice, &mut bob);
     meet(&mut alice, &mut town);
-    assert!(!cheat_list(&town.view).is_empty());
-    assert!(carol.quote_request(first, &cheat_list(&town.view)).is_err());
-    // Asking with an empty list only gets the list back.
-    let q = carol.quote_request(other, &[]).ok().map(|r| town.quote(&r));
-    if let Some(Ok(q)) = q {
-        assert!(matches!(q.verdict, Verdict::NeedStanding(_) | Verdict::Refuse(_)));
-    }
+    meet(&mut alice, &mut bob);
+    meet(&mut bob, &mut town);
+    assert_eq!(town.view.evidence().count(), 1);
+    assert!(carol.quote_request(other).map_or(true, |r| town.quote(&r).is_err()), "spent, as the town sees it");
+    assert!(town.view.coin(&first).is_some());
+    assert!(town.quote(&bob.quote_request(second).unwrap()).unwrap_err().contains("already spent"));
     let _ = std::fs::remove_dir_all(&dir);
 }

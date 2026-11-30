@@ -10,13 +10,12 @@
 //!
 //! - **Expired coins** (soft or hard) are swapped at once. Expiry exists to
 //!   force a coin back online, and this is where it comes back.
-//! - **Coins tainted by a revoked group**, inside the window, are held for
-//!   [`SWAP_HOLD`] epochs and paid only if no evidence against their sender
-//!   has surfaced by then. An honest holder waits a little; a class
-//!   breaker's clones have time to be caught.
-//! - **Known cheats and double spends** are refused: the sender needs
-//!   standing against every cheat the swapper knows, and the transfer must
-//!   be the only use of the old coin the swapper has seen.
+//! - **Coins from a holder in a revoked group** are held for [`SWAP_HOLD`]
+//!   epochs and paid only if no evidence against it has surfaced by then.
+//!   An honest holder waits a little; a class breaker's clones have time to
+//!   be caught.
+//! - **Known double spends** are refused: the credential a double spend was
+//!   signed under, and any coin the swapper has seen used twice.
 //!
 //! Two steps, so a holder never signs its coin away before it knows the
 //! answer: a quote on the coin as it stands, then the transfer. The quote is
@@ -25,17 +24,16 @@
 
 use crate::node::{apply_ok, Bundle, Node, S};
 use pave_kernel::{Credential, Hash, Op, Record, Scheme, Sig};
-use pave_protocol::{check, cheat_list, head, Policy, Refusal, Standing};
+use pave_protocol::{check, head, Policy, Refusal};
 use serde::{Deserialize, Serialize};
 
 /// Epochs a coin tainted by a revoked group waits before it is paid.
 pub const SWAP_HOLD: u32 = 2;
 
-/// Step 1, from the holder: the coin as it stands, and the holder's standing.
+/// Step 1, from the holder: the coin as it stands.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct QuoteRequest {
     pub state: Hash,
-    pub standing: Standing,
     /// The coin's provenance.
     pub bundle: Bundle,
 }
@@ -44,8 +42,6 @@ pub struct QuoteRequest {
 pub enum Verdict {
     Pay,
     Hold { until: u32 },
-    /// Prove standing against these cheats and ask again.
-    NeedStanding(Vec<(Vec<u8>, Vec<u8>)>),
     Refuse(String),
 }
 
@@ -107,12 +103,10 @@ impl Node {
         Ok(head(&self.view, &self.town.sequence).ok_or("no epoch")?.number)
     }
 
-    /// Holder: ask for a quote on the coin at `state`, with standing against
-    /// `cheats` (start with the cheats this wallet knows of).
-    pub fn quote_request(&self, state: Hash, cheats: &[(Vec<u8>, Vec<u8>)]) -> Result<QuoteRequest, String> {
-        let holder = self.view.coin(&state).filter(|c| self.mine.contains(&c.holder)).ok_or("not a coin this wallet holds")?.holder.clone();
-        let standing = Standing::prove(self.view.scheme(), self.key_for(&holder), &holder, cheats).ok_or("this wallet is a known cheat")?;
-        Ok(QuoteRequest { state, standing, bundle: self.bundle() })
+    /// Holder: ask for a quote on the coin at `state`.
+    pub fn quote_request(&self, state: Hash) -> Result<QuoteRequest, String> {
+        self.view.coin(&state).filter(|c| self.mine.contains(&c.holder)).ok_or("not a coin this wallet holds")?;
+        Ok(QuoteRequest { state, bundle: self.bundle() })
     }
 
     fn verdict(&mut self, state: &Hash, sender: &Credential) -> Verdict {
@@ -124,14 +118,8 @@ impl Node {
         if self.retired_hop(state).is_some() {
             return Verdict::Refuse("a hop ticketed in a group the town replaced, past its last epoch".into());
         }
-        // Standing against known cheats, and against the pseudonyms the
-        // town holds (a recovered wallet's, those a chargeback ran through).
-        let cheats = self.refill_terms().map(|t| t.cheats).unwrap_or_else(|_| cheat_list(&self.view));
         if self.view.flagged().contains(sender) {
             return Verdict::Refuse("a known cheat".into());
-        }
-        if !self.know.standing.get(sender).is_some_and(|st| st.covers(&cheats)) {
-            return Verdict::NeedStanding(cheats);
         }
         // The usual acceptance, except expiry: bringing expired coins back
         // is what a swapper is for.
@@ -155,9 +143,6 @@ impl Node {
         }
         self.absorb_bundle(&req.bundle);
         let s = self.view.scheme().clone();
-        if req.standing.verify(&s) {
-            self.know.add_standing(&s, req.standing.clone());
-        }
         let sender = self.view.coin(&req.state).ok_or("unknown coin, or already spent")?.holder.clone();
         let verdict = self.verdict(&req.state, &sender);
         let swapper = s.credential(&self.key);
@@ -222,9 +207,7 @@ impl Node {
         if now < h.until {
             return Ok(SwapOutcome::Held { until: h.until });
         }
-        let cheats = cheat_list(&self.view);
-        let stood = self.know.standing.get(&h.sender).is_some_and(|st| st.covers(&cheats));
-        if self.view.flagged().contains(&h.sender) || !stood {
+        if self.view.flagged().contains(&h.sender) {
             return Err("refused: evidence against the sender surfaced during the hold".into());
         }
         self.operator.as_mut().unwrap().held.retain(|x| x.state != h.state);

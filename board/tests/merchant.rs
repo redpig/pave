@@ -26,9 +26,6 @@ fn meet(a: &mut Node, b: &mut Node) {
     a.absorb_bundle(&bb);
     a.outbox.clear();
     b.outbox.clear();
-    let (sa, sb) = (a.standings(), b.standings());
-    b.absorb_standings(sa);
-    a.absorb_standings(sb);
 }
 
 /// The payee's verdict on paying `inv` from the payer's first coin that covers it.
@@ -36,12 +33,8 @@ fn verdict(payer: &mut Node, payee: &mut Node, inv: &Invoice) -> PayVerdict {
     payer.check_invoice(inv).unwrap();
     let offer = payer.offer(inv).unwrap();
     let lacks = payee.lacks(&offer);
-    let mut p = payer.propose(&offer, &lacks, &pave_protocol::cheat_list(&payer.view)).unwrap();
-    let mut v = payee.judge(&p);
-    if let PayVerdict::NeedStanding(list) = v {
-        p = payer.propose(&offer, &[], &list).unwrap();
-        v = payee.judge(&p);
-    }
+    let p = payer.propose(&offer, &lacks).unwrap();
+    let v = payee.judge(&p);
     v
 }
 
@@ -127,11 +120,11 @@ fn certified_merchants() {
     refused(verdict(&mut cafe, &mut baker, &inv), "OverRespend");
     // Nor can the town's swapper reissue it fresh: that would wash the limit off.
     let big_coin = cafe.my_coins().into_iter().find(|c| c.amount == 800).unwrap().state;
-    let q = town.quote(&cafe.quote_request(big_coin, &[]).unwrap()).unwrap();
+    let q = town.quote(&cafe.quote_request(big_coin).unwrap()).unwrap();
     assert!(matches!(&q.verdict, pave_board::swap::Verdict::Refuse(e) if e.contains("cash-out")), "{:?}", q.verdict);
     // Ordinary cash swaps as before.
     let plain = bob.my_coins()[0].state;
-    let q = town.quote(&bob.quote_request(plain, &[]).unwrap()).unwrap();
+    let q = town.quote(&bob.quote_request(plain).unwrap()).unwrap();
     assert_eq!(q.verdict, pave_board::swap::Verdict::Pay);
 
     // Nor do they in pieces: split to two of the café's own credentials,
@@ -143,7 +136,7 @@ fn certified_merchants() {
     let inv = baker.invoice_for(400, memo).unwrap();
     refused(verdict(&mut cafe, &mut baker, &inv), "OverRespend");
     let piece = cafe.my_coins().into_iter().find(|c| c.amount == 400).unwrap().state;
-    let q = town.quote(&cafe.quote_request(piece, &[]).unwrap()).unwrap();
+    let q = town.quote(&cafe.quote_request(piece).unwrap()).unwrap();
     assert!(matches!(&q.verdict, pave_board::swap::Verdict::Refuse(e) if e.contains("cash-out")), "a piece too: {:?}", q.verdict);
 
     // What a spent state was worth is reckoned from the records that made

@@ -94,7 +94,19 @@ pub struct Operator {
     /// same pseudonym that epoch ([`Node::cheat_groups`]); nothing maps a
     /// group to a class or a wallet. Kept while the tickets can be live.
     #[serde(default)]
-    pub requested: BTreeMap<Credential, (u32, Vec<u8>)>,
+    pub requested: BTreeMap<Credential, (u32, Vec<u8>, String)>,
+    /// Every device the registrar enrolled, by its identity
+    /// (board/src/eviction.rs).
+    #[serde(default)]
+    pub devices: BTreeMap<Hash, crate::eviction::Device>,
+    /// Every proven challenge: double spends, each on the access group its
+    /// double spender's class had. Kept, not published.
+    #[serde(default)]
+    pub challenges: Vec<crate::eviction::Challenge>,
+    /// Ticket groups revoked only because a hold covers them, so clearing
+    /// the hold restores them.
+    #[serde(default)]
+    pub held_groups: BTreeSet<u32>,
     /// Every group revoked so far, with the epoch it was revoked in;
     /// revocation is cumulative.
     pub revoked: BTreeMap<u32, u32>,
@@ -126,9 +138,6 @@ pub struct Operator {
     /// What the town trusts, published by hash in each epoch's data.
     #[serde(default)]
     pub trust: TrustBundle,
-    /// Pseudonyms of members that rejoined after a registrar rotation.
-    #[serde(default)]
-    pub rejoined: BTreeSet<Vec<u8>>,
     /// What device attestations the town trusts, and which classes only an
     /// attestation grants. See [`crate::attest`].
     #[serde(default)]
@@ -184,8 +193,6 @@ impl PendingJoin {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RefillTerms {
     pub epoch: u32,
-    /// Every cheat the clerk knows of: each requested credential needs standing against all of them.
-    pub cheats: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 /// An anonymous ticket request. It is signed with a fresh randomization of
@@ -194,12 +201,11 @@ pub struct RefillTerms {
 /// nothing links it to the wallet's tickets, its other requests or its name.
 pub type RefillRequest = crate::request::Request<RefillBody>;
 
-/// What a ticket request asks for: credentials, each with standing against
-/// every cheat the clerk knows of.
+/// What a ticket request asks for: credentials, each in a group the
+/// wallet chose.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RefillBody {
     pub creds: Vec<Credential>,
-    pub standing: Vec<Standing>,
     /// Re-ticket credentials this wallet already holds tickets for, keeping
     /// each one's credential and group, with a fresh epoch: a persistent
     /// payment address that doesn't need a long-lived ticket.
@@ -248,7 +254,6 @@ pub struct Saved {
     #[serde(default)]
     pub bundles: Vec<TrustBundle>,
     pub hints: Vec<Hint>,
-    pub standing: Vec<Standing>,
     pub operator: Option<Operator>,
     pub outbox: Vec<Record>,
     pub cheat_states: Vec<Hash>,
@@ -532,7 +537,9 @@ impl Node {
             dispatches: BTreeMap::new(),
             held: vec![],
             holds: vec![],
-            rejoined: BTreeSet::new(),
+            devices: BTreeMap::new(),
+            challenges: vec![],
+            held_groups: BTreeSet::new(),
             trust: TrustBundle { mints: vec![MintKey { schema: cash_schema().id(), holder: mc.clone(), until: None }], clerks: vec![ClerkKey { clerk: cc.clone(), sequence: seq.output(0), until: None }], classes: vec![], old_access: vec![], services: vec![], groups: vec![town.group_public_key.clone(), roles_group.clone()], old_groups: vec![], schemas: vec![cash_schema()], authorities: vec![RightKey { right: rights::CREATE_SCOPE.into(), holder: sc.clone() }, RightKey { right: rights::ISSUE.into(), holder: ic.clone() }] },
             attest: Default::default(),
             root,
@@ -710,9 +717,25 @@ impl Node {
             }
         }
         let transfer = op.registrar.issue(&join.transfer)?;
-        let access = op.access.get(class).ok_or("unknown class")?.issue(&join.access)?;
+        let issuer = op.access.get(class).ok_or("unknown class")?;
+        let access = issuer.issue(&join.access)?;
+        let access_group = issuer.group_public_key.clone();
+        // The device registers once: by its attested key, else its join's.
+        let id = match &join.attestation {
+            Some(crate::attest::Attestation::Android { chain }) => pave_kernel::hash::hash_of("pave/device/android/v1", &chain.first().map(|c| c.to_vec()).unwrap_or_default()),
+            Some(crate::attest::Attestation::Apple { key_id, .. }) => pave_kernel::hash::hash_of("pave/device/apple/v1", &key_id.to_vec()),
+            None => pave_kernel::hash::hash_of("pave/device/join/v1", &join.transfer.public_key),
+        };
+        self.register_device(id, Credential(transfer.credential.clone()), class, access_group)?;
         let creds: Vec<Credential> = credits.iter().map(|_| randomize(&transfer.credential)).collect();
         let group = if creds.is_empty() { 0 } else { self.issue_tickets(&creds, class)?.0 };
+        // Its credit's tickets link to this enrollment alone.
+        let epoch = head(&self.view, &self.town.sequence).map_or(0, |h| h.number);
+        let link = id.0.to_vec();
+        let op = self.operator.as_mut().unwrap();
+        for c in &creds {
+            op.requested.insert(c.clone(), (epoch, link.clone(), class.to_string()));
+        }
         // Paid from the town's float, never minted to the member: the
         // minter signs only refills (board/src/float.rs).
         let cash = self.town.cash;
@@ -920,7 +943,6 @@ impl Node {
             bundles: saved.bundles,
         });
         pave_protocol::gossip::absorb_hints(&mut node.know, &saved.hints);
-        node.absorb_standings(saved.standing);
         node.open_boards()?;
         for (scope, posts) in saved.boards {
             node.absorb_posts(&scope, &posts);
@@ -945,7 +967,6 @@ impl Node {
             epoch_data: self.know.epoch_data.values().cloned().collect(),
             bundles: self.know.bundles.values().cloned().collect(),
             hints: self.know.hints.iter().copied().collect(),
-            standing: self.know.standing.values().cloned().collect(),
             operator: self.operator.clone(),
             outbox: self.outbox.clone(),
             cheat_states: self.cheat_states.iter().copied().collect(),
@@ -1096,30 +1117,6 @@ impl Node {
             }
         }
         self.view.evidence().map(|e| e.basename).filter(|h| !before.contains(h)).collect()
-    }
-
-    /// Standing for every credential this wallet has paid others from,
-    /// against every cheat it knows of. A cheat gets none: its key is on the
-    /// list, whichever credential it asks about.
-    pub fn standings(&self) -> Vec<Standing> {
-        let list = cheat_list(&self.view);
-        if list.is_empty() {
-            return vec![];
-        }
-        let paid_from: BTreeSet<&Credential> = self
-            .view
-            .records()
-            .iter()
-            .chain(self.outbox.iter())
-            .filter(|r| self.mine.contains(&r.signer) && op_recipients(&r.op).iter().any(|c| !self.mine.contains(*c)))
-            .map(|r| &r.signer)
-            .collect();
-        paid_from.into_iter().filter_map(|c| Standing::prove(self.scheme(), self.key_for(c), c, &list)).collect()
-    }
-
-    pub fn absorb_standings(&mut self, v: Vec<Standing>) -> usize {
-        let s = self.view.scheme().clone();
-        v.into_iter().filter(|st| self.know.add_standing(&s, st.clone())).count()
     }
 
     pub fn policy(&self) -> Policy {
@@ -1281,13 +1278,7 @@ impl Node {
     /// Operator: what a ticket request must meet this epoch.
     pub fn refill_terms(&self) -> Result<RefillTerms, String> {
         let epoch = head(&self.view, &self.town.sequence).ok_or("no epoch")?.number;
-        let mut cheats = cheat_list(&self.view);
-        if let Some(op) = &self.operator {
-            cheats.extend(op.holds.iter().map(|h| (h.basename.clone(), h.nym.clone())));
-        }
-        cheats.sort();
-        cheats.dedup();
-        Ok(RefillTerms { epoch, cheats })
+        Ok(RefillTerms { epoch })
     }
 
     /// Ask for `count` more tickets, anonymously: fresh credentials, each
@@ -1310,12 +1301,8 @@ impl Node {
         let slot = self.slots.take(&self.town.sequence, terms.epoch as u64, REFILL_SLOTS);
         let s = self.scheme();
         let creds: Vec<Credential> = (0..count).map(|_| s.credential(&self.key)).collect();
-        let standing = creds
-            .iter()
-            .map(|c| Standing::prove(s, self.key_for(c), c, &terms.cheats).ok_or_else(|| "this wallet is a known cheat".to_string()))
-            .collect::<Result<Vec<_>, _>>()?;
         let group = self.town.classes[&self.class].group_public_key.clone();
-        self.refill_spec().sign(&self.access, &group, terms.epoch as u64, slot, RefillBody { creds, standing, refresh: false, groups }, &[], &[], &[])
+        self.refill_spec().sign(&self.access, &group, terms.epoch as u64, slot, RefillBody { creds, refresh: false, groups }, &[], &[])
     }
 
     /// Ask to refresh the tickets of `creds`, which this wallet holds: the
@@ -1326,13 +1313,8 @@ impl Node {
             return Err("not a credential of this wallet's".into());
         }
         let slot = self.slots.take(&self.town.sequence, terms.epoch as u64, REFILL_SLOTS);
-        let s = self.scheme();
-        let standing = creds
-            .iter()
-            .map(|c| Standing::prove(s, self.key_for(c), c, &terms.cheats).ok_or_else(|| "this wallet is a known cheat".to_string()))
-            .collect::<Result<Vec<_>, _>>()?;
         let group = self.town.classes[&self.class].group_public_key.clone();
-        self.refill_spec().sign(&self.access, &group, terms.epoch as u64, slot, RefillBody { creds: creds.to_vec(), standing, refresh: true, groups: vec![] }, &[], &[], &[])
+        self.refill_spec().sign(&self.access, &group, terms.epoch as u64, slot, RefillBody { creds: creds.to_vec(), refresh: true, groups: vec![] }, &[], &[])
     }
 
     /// Operator: set a class's ticket lifetime, published in the next
@@ -1363,18 +1345,12 @@ impl Node {
             return Err(format!("stale request: the clerk is at epoch {}", terms.epoch));
         }
         let b = &req.body;
-        if b.creds.is_empty() || b.creds.len() > MAX_BATCH || b.standing.len() != b.creds.len() {
-            return Err(format!("ask for 1 to {MAX_BATCH} tickets, each with standing"));
+        if b.creds.is_empty() || b.creds.len() > MAX_BATCH {
+            return Err(format!("ask for 1 to {MAX_BATCH} tickets"));
         }
         let groups = self.access_groups();
-        let v = self.refill_spec().verify(req, groups.iter().map(|(n, g)| (n, g)), &[], &[])?;
+        let v = self.refill_spec().verify(req, groups.iter().map(|(n, g)| (n, g)), &[])?;
         let (class, nym) = (v.group, v.nym);
-        let s = self.view.scheme().clone();
-        for (c, st) in b.creds.iter().zip(&b.standing) {
-            if st.credential != *c || !st.covers(&terms.cheats) || !st.verify(&s) {
-                return Err("a credential lacks standing".into());
-            }
-        }
         let op = self.operator.as_mut().ok_or("only the town operator issues tickets")?;
         if op.closed.contains(&class) {
             return Err(format!("class {class} is closed: update the wallet and enroll again"));
@@ -1418,9 +1394,9 @@ impl Node {
         // live, so a double spender's revocation reaches its batch.
         let keep = self.view.schema(&self.town.cash).and_then(|s| s.hard_expiry).unwrap_or(8);
         let op = self.operator.as_mut().unwrap();
-        op.requested.retain(|_, (e, _)| *e + keep > terms.epoch);
+        op.requested.retain(|_, (e, _, _)| *e + keep > terms.epoch);
         for c in &b.creds {
-            op.requested.insert(c.clone(), (terms.epoch, nym.clone()));
+            op.requested.insert(c.clone(), (terms.epoch, nym.clone(), class.clone()));
         }
         Ok(out)
     }
@@ -1781,7 +1757,22 @@ impl Node {
         let at = head(&self.view, &self.town.sequence).ok_or("no epoch")?.number + 1;
         // Rulings revoke the ticket groups of the posts they rule on.
         let ruled = self.boards.get(&self.town.reports.scope).map(crate::report::ruled_groups).unwrap_or_default();
+        // New double spends: proven challenges, their classes' access groups
+        // replaced, and their linked ticket groups revoked.
+        let cheats = self.challenge_new(at);
         let op = self.operator.as_mut().ok_or("only the town operator rolls epochs")?;
+        // A revocation lapses once every ticket issued in the group before
+        // it has expired, so the list stays bounded by a ticket lifetime.
+        let life = op.trust.schemas.iter().filter_map(|s| s.soft_expiry).max().unwrap_or(4);
+        op.revoked.retain(|_, r| at < *r + life);
+        // Holds revoke the groups of the batches a chargeback ran through.
+        let held: BTreeSet<u32> = op.holds.iter().flat_map(|h| h.groups.iter().copied()).collect();
+        for g in held {
+            if !op.revoked.contains_key(&g) {
+                op.revoked.insert(g, at);
+                op.held_groups.insert(g);
+            }
+        }
         for c in &classes {
             if !op.access.contains_key(c) {
                 return Err(format!("unknown class {c}"));
@@ -1789,7 +1780,7 @@ impl Node {
         }
         // A closed class gets no more tickets; its groups are everyone's,
         // so they aren't revoked with it.
-        for g in groups.into_iter().chain(ruled) {
+        for g in groups.into_iter().chain(ruled).chain(cheats) {
             op.revoked.entry(g).or_insert(at);
         }
         op.closed.extend(classes);
@@ -1821,7 +1812,7 @@ impl Node {
         let coin = self.view.coin(state).ok_or(Refusal::UnknownState)?;
         let n = coin.history.len();
         let sender = if n >= 2 { coin.history[n - 2].clone() } else { coin.holder.clone() };
-        let mut policy = Policy { require_standing: !self.mine.contains(&sender), ..self.policy() };
+        let mut policy = self.policy();
         policy.trusted_clerks.extend(extra.iter().cloned());
         check(&self.view, &self.know, state, &sender, &policy)
     }
@@ -1830,9 +1821,7 @@ impl Node {
         let coin = self.view.coin(state).ok_or(Refusal::UnknownState)?;
         let n = coin.history.len();
         let sender = if n >= 2 { coin.history[n - 2].clone() } else { coin.holder.clone() };
-        // This wallet can always prove its own standing.
-        let policy = Policy { require_standing: !self.mine.contains(&sender), ..self.policy() };
-        check(&self.view, &self.know, state, &sender, &policy)
+        check(&self.view, &self.know, state, &sender, &self.policy())
     }
 
     /// The ticket group behind a credential, if this wallet has its ticket.

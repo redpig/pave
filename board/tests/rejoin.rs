@@ -45,7 +45,7 @@ fn pay(from: &mut Node, to: &mut Node, amount: u64, memo: u8) -> Result<(), Stri
     from.check_invoice(&inv)?;
     let offer = from.offer(&inv)?;
     let lacks = to.lacks(&offer);
-    let p = from.propose(&offer, &lacks, &pave_protocol::cheat_list(&from.view))?;
+    let p = from.propose(&offer, &lacks)?;
     match to.judge(&p) {
         PayVerdict::Accept => {}
         v => return Err(format!("{v:?}")),
@@ -77,28 +77,26 @@ fn a_replaced_group_rejoins_before_its_last_epoch() {
     let own = pave_kernel::Scheme::credential(town.view.scheme(), &town.key);
     assert_eq!(town.view.scheme().group_of(&own.0), Some(&roles));
 
-    // Alice rejoins. Two requests carry the same pseudonym: once only.
+    // Alice rejoins, answering the registrar's challenges (none yet) under
+    // the transfer credential it issued her device. Once: the device's
+    // record moves to her new credential.
     meet(&mut alice, &mut town);
-    let terms = town.refill_terms().unwrap();
-    let (pending, req) = alice.rejoin_request(&terms.cheats).unwrap();
-    let (_, again) = alice.rejoin_request(&terms.cheats).unwrap();
+    let challenges = town.rejoin_challenges(&alice.transfer_credential());
+    let (pending, req) = alice.rejoin_request(&challenges).unwrap();
+    let (_, again) = alice.rejoin_request(&challenges).unwrap();
     let reply = town.answer_rejoin(&req).unwrap();
-    assert!(town.answer_rejoin(&again).unwrap_err().contains("already rejoined"));
+    assert!(town.answer_rejoin(&again).unwrap_err().contains("not a device"));
     alice.finish_rejoin(pending, &req.group, &reply).unwrap();
     // What it prefetched for the old key is dropped: new holdings go under the new one.
     assert!(alice.receive().is_err(), "no old-group credential to receive on");
-    assert!(alice.rejoin_request(&terms.cheats).err().unwrap().contains("already"));
-    // Refused: a request not signed by the credential it names; one whose
-    // standing is another credential's; one for a group other than the
-    // town's current one.
+    assert!(alice.rejoin_request(&[]).err().unwrap().contains("already"));
+    // Refused: a request naming another device's credential, which it
+    // can't sign under; one for a group other than the town's current one.
     meet(&mut bob, &mut town);
-    let (_, mut forged) = bob.rejoin_request(&terms.cheats).unwrap();
-    forged.cred = bob.receive().unwrap();
-    assert!(town.answer_rejoin(&forged).unwrap_err().contains("isn't signed"));
-    let (_, mut mixed) = bob.rejoin_request(&terms.cheats).unwrap();
-    mixed.standing = bob.rejoin_request(&terms.cheats).unwrap().1.standing;
-    assert!(town.answer_rejoin(&mixed).unwrap_err().contains("standing"));
-    let (_, mut elsewhere) = bob.rejoin_request(&terms.cheats).unwrap();
+    let (_, mut forged) = bob.rejoin_request(&[]).unwrap();
+    forged.answers.transfer = req.answers.transfer.clone();
+    assert!(town.answer_rejoin(&forged).is_err());
+    let (_, mut elsewhere) = bob.rejoin_request(&[]).unwrap();
     elsewhere.group = old.clone();
     assert!(town.answer_rejoin(&elsewhere).unwrap_err().contains("current group"));
 
@@ -115,7 +113,7 @@ fn a_replaced_group_rejoins_before_its_last_epoch() {
     }
     meet(&mut bob, &mut town);
     assert!(refill(&mut town, &mut bob).unwrap_err().contains("rejoin first"));
-    let (_, late) = bob.rejoin_request(&town.refill_terms().unwrap().cheats).unwrap();
+    let (_, late) = bob.rejoin_request(&town.rejoin_challenges(&bob.transfer_credential())).unwrap();
     assert!(town.answer_rejoin(&late).unwrap_err().contains("too late"));
     meet(&mut alice, &mut town);
     refill(&mut town, &mut alice).unwrap();
@@ -141,7 +139,7 @@ fn a_replaced_group_rejoins_before_its_last_epoch() {
     // and the town's swapper won't take it.
     let offer = dee.offer(&inv).unwrap();
     let lacks = bob.lacks(&offer);
-    let p = dee.propose(&offer, &lacks, &pave_protocol::cheat_list(&dee.view)).unwrap();
+    let p = dee.propose(&offer, &lacks).unwrap();
     let rec = dee.pay_invoice(&inv, p.state).unwrap();
     bob.take_payment(&rec).unwrap();
     let late_coin = rec.output(0);
@@ -149,7 +147,7 @@ fn a_replaced_group_rejoins_before_its_last_epoch() {
     let err = pay(&mut bob, &mut alice, 130, 5).unwrap_err();
     assert!(err.contains("replaced"), "{err}");
     meet(&mut bob, &mut town);
-    let q = town.quote(&bob.quote_request(late_coin, &town.refill_terms().unwrap().cheats).unwrap()).unwrap();
+    let q = town.quote(&bob.quote_request(late_coin).unwrap()).unwrap();
     assert!(matches!(&q.verdict, pave_board::swap::Verdict::Refuse(e) if e.contains("replaced")), "{:?}", q.verdict);
 
     // Once every coin an old-group member signed for is dead, the town

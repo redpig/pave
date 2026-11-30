@@ -5,7 +5,6 @@
 
 use pave_board::node::{Node, PendingJoin};
 use pave_board::recovery::COOLING_OFF;
-use pave_protocol::cheat_list;
 use std::collections::BTreeSet;
 
 fn join(town: &mut Node, name: &str, dir: &std::path::Path, credits: &[u64]) -> Node {
@@ -83,14 +82,13 @@ fn a_lost_wallet_is_recovered() {
     assert_eq!(alice2.view.coin(&pay.output(0)).map(|c| c.amount), Some(300), "not the 200 she paid on");
     assert!(town.recover(&claim).unwrap_err().contains("nothing to recover"), "once");
 
-    // Her old phone turns up. It can't swap the dead coins back, nor get
-    // new tickets: the binding's pseudonym is held.
+    // Her old phone turns up. It can't swap the dead coins back, and they're
+    // past spending. No pseudonym is held from new tickets: a wallet
+    // answers only proven double-spend challenges.
     meet(&mut alice, &mut town);
     let old = alice.my_coins()[0].state;
-    let q = town.quote(&alice.quote_request(old, &cheat_list(&town.view)).unwrap()).unwrap();
+    let q = town.quote(&alice.quote_request(old).unwrap()).unwrap();
     assert!(matches!(&q.verdict, pave_board::swap::Verdict::Refuse(e) if e.contains("recovered")), "{:?}", q.verdict);
-    let terms = town.refill_terms().unwrap();
-    assert!(alice.refill_request(&terms, 2).is_err(), "held from new tickets");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

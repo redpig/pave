@@ -2,7 +2,7 @@
 
 A board is an online service someone runs: a town's job board, its civic reports board, a co-op's dispatch board. Content goes straight to a board server and lives there, as posts to any website would. Pave adds two things: who may post, and a binding anyone can check.
 
-Boards are not carried between wallets. Wallets meeting offline carry value, epochs, standing and evidence, because a recipient wants those and has to check them without reaching anyone. A post's audience is the board, so it goes to the board.
+Boards are not carried between wallets. Wallets meeting offline carry value, epochs and evidence, because a recipient wants those and has to check them without reaching anyone. A post's audience is the board, so it goes to the board.
 
 The prototype is [`board/src/bulletin.rs`](../board/src/bulletin.rs). The job board ([`board.rs`](../board/src/board.rs)) and civic reports ([`report.rs`](../board/src/report.rs)) are built on it, with tests in [`board/tests/board.rs`](../board/tests/board.rs) and [`board/tests/reports.rs`](../board/tests/reports.rs).
 
@@ -11,7 +11,7 @@ The prototype is [`board/src/bulletin.rs`](../board/src/bulletin.rs). The job bo
 A board is a clerk. Posting uses only what the town already has: access credentials, tickets, a mint, transfers and retires.
 
 - **The board mint.** A role holding a capability to issue post tokens, derived from the town's root. Post tokens are a schema of their own: indivisible, one per holder, not passed on, expiring in 4 epochs. Ordinary wallets don't accept them; board servers do. So one mint can serve many boards, and a board can add servers without coordinating them.
-- **Getting tokens.** A wallet asks the mint anonymously, as it asks for tickets: signed with a fresh randomization of its access credential, with (sequence, epoch, slot) as basename. A wallet's first 8 requests an epoch, of up to 16 tokens each, can't be linked to each other; each later one reuses a slot, so the mint serves it and sees it is the same holder as an earlier request. The mint learns the class and nothing else. It names the credentials it wants to post as, each with standing against known double spenders. The mint tickets them in one fresh random group and mints each a token, from a budget of its own so a token's history is a few records long.
+- **Getting tokens.** A wallet asks the mint anonymously, as it asks for tickets: signed with a fresh randomization of its access credential, with (sequence, epoch, slot) as basename. A wallet's first 8 requests an epoch, of up to 16 tokens each, can't be linked to each other; each later one reuses a slot, so the mint serves it and sees it is the same holder as an earlier request. The mint learns the class and nothing else. It names the credentials it wants to post as. The mint tickets them in one fresh random group and mints each a token, from a budget of its own so a token's history is a few records long.
 - **Posting.** A post is a `Transfer` of the token to a board server, signed by the credential holding it. Its receipt is the hash of the post's binding:
 
 | Field | Says |
@@ -58,8 +58,8 @@ Readers trust the mint for tags as they trust the clerk for tickets: a rogue min
 
 A profile's ruling against a counted post uses the same tools:
 
-- **Its tag goes on the mint's list.** Every later token request needs standing of its access credential against the list. The ruled person can't produce it, for any purpose; nobody else is affected or identified.
 - **Its ticket group is revoked at the next roll**, which stops any other token from the same request.
+- **Nothing more singles the author out.** A ruling isn't a proven double spend, so the author isn't evicted and nothing is held against their later requests; the request slots still bound how many tokens anyone gets. Nobody is identified.
 
 ## Servers and copies
 
@@ -114,7 +114,7 @@ Public reports of problems in the street, such as a sidewalk blocked without a p
 
 **Cells.** A cell is a geohash of 7 characters, about 150 m on a side. That is the only location made public.
 
-**Rulings.** A report the moderator rules malicious stops counting. Its tag goes on the mint's list and its ticket group is revoked at the next roll (see Rulings above), so its reporter can't post again.
+**Rulings.** A report the moderator rules malicious stops counting. Its ticket group is revoked at the next roll (see Rulings above), so its reporter's other tokens from that request stop too.
 
 **Permits.** An issue is *covered* when a mirrored permit's cell matches and its dates include the day it was seen, and *nearby* when a permit covers a neighboring area that day. A reply that points to a permit changes the issue's status only if that permit covers the issue's area on the day it opened.
 
@@ -130,7 +130,7 @@ Public reports of problems in the street, such as a sidewalk blocked without a p
 ## Not built yet
 
 - Several servers for one board, and comparing them. The mint and the servers are separate roles in the design; the prototype's town runs both.
-- Rulings from boards other than reports feeding the mint's list.
+- Rulings from boards other than reports revoking their posts' groups.
 - A vouch schema of its own: today a vouch coin is a zero-value coin of the payment's schema, so it expires and can be transferred like one. It should never expire and never move.
 - Showing vouch coins to a client directly, with a holding proof, and rulings against false vouches.
 - Kernel scope rules restricting who may post (`senders`), for boards limited to holders of a capability.

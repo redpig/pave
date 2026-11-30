@@ -19,7 +19,7 @@ They were measured on one core of a 2.3 GHz Xeon build machine, not a phone. The
 | Sign with a basename (a pseudonym that links on reuse) | 146 B | 1.8 ms |
 | Verify | | 6.3 ms |
 
-**A payment, by how many hands the coin has passed through.** What crosses is the coin with its history and the payment record. The payee's checks (every signature in the history, standing, tickets) grow with it. A coin may make five offline transfers before it must be swapped with the town, which bounds both.
+**A payment, by how many hands the coin has passed through.** What crosses is the coin with its history and the payment record. The payee's checks (every signature in the history, tickets) grow with it. A coin may make five offline transfers before it must be swapped with the town, which bounds both.
 
 | Hops | Bytes | Payee checks |
 |---|---|---|

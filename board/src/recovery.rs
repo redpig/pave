@@ -18,10 +18,12 @@
 //!   then. It must also still be unspent in the town's view, not swapped or
 //!   paid on, and not recovered before. Its worth is paid from the town's
 //!   float.
-//! - **After.** The binding's pseudonym is held from new tickets and from
-//!   the town's swapper: a holder who wasn't really lost, or a thief with
-//!   the phone, can't swap the dead coins back as well. Until a claim, the
-//!   holder can cancel its binding with the same pseudonym.
+//! - **After.** The swapper refuses the recovered coins: a holder who
+//!   wasn't really lost, or a thief with the phone, can't swap the dead
+//!   coins back as well, and they're past spending. No pseudonym is held
+//!   from new tickets: a wallet answers only proven double-spend challenges
+//!   (board/src/eviction.rs). Until a claim, the holder can cancel its
+//!   binding with the same pseudonym.
 //! - **Any issuer.** A ramp recovers its own credit the same way, from its
 //!   own float ([`Node::recover_in`]); the holder registers the binding and
 //!   its holdings of that credit with the ramp. The payment's receipt
@@ -30,7 +32,6 @@
 //!   still unspent, and recovered once.
 
 use crate::node::Node;
-use crate::ramp::Hold;
 use pave_kernel::hash::{encode, hash_of, Hash};
 use pave_kernel::{Credential, Record, Scheme, Sig};
 use pave_protocol::{head, SignedTicket};
@@ -219,12 +220,6 @@ impl Node {
         }
         let cash = self.town.cash;
         let pay = self.recover_in(claim, &cash, crate::float::CASH_FLOAT)?;
-        let b = self.recovery.bindings.get_mut(&claim.binding).unwrap();
-        if !b.held {
-            b.held = true;
-            let h = Hold { record: claim.binding, basename: recovery_basename(&claim.binding), nym: b.nym.clone() };
-            self.operator.as_mut().unwrap().holds.push(h);
-        }
         self.save()?;
         Ok(pay)
     }

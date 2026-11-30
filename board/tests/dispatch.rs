@@ -23,9 +23,6 @@ fn meet(a: &mut Node, b: &mut Node) {
     a.absorb_bundle(&bb);
     a.outbox.clear();
     b.outbox.clear();
-    let (sa, sb) = (a.standings(), b.standings());
-    b.absorb_standings(sa);
-    a.absorb_standings(sb);
 }
 
 fn member(town: &mut Node, d: &Dispatch) -> MemberCard {
@@ -140,25 +137,19 @@ fn dispatch() {
     meet(&mut zoe, &mut shop);
     assert_eq!(shop.pay_couriers(&m).unwrap().len(), 2, "Ana and Ben, at their shift keys");
 
-    // A ban outlasts the day: Ben is ruled out by a key he took under. His
-    // later shift requests need standing against it, and his issued keys
-    // are revoked on the dispatch's own ticks, so nobody takes from him and
-    // he takes nothing.
-    let ben_day = check_in(&mut town, &ben, &d, &cb).unwrap();
+    // A ruling stops the request's keys: Ben is ruled out by a key he took
+    // under, and that request's group is revoked on the dispatch's own
+    // ticks, so nobody takes from him under those keys. A ruling isn't a
+    // proven double spend, so nothing more singles him out: he checks in
+    // and asks for keys again, within the slots.
     let bens_key = shop.custody(&m).steps.iter().filter_map(|s| if let pave_board::parcel::Step::Take { by } = s { Some(by.clone()) } else { None }).nth(1).unwrap();
     town.rule_courier(&d.id, &bens_key).unwrap();
-    assert!(shift(&mut town, &mut ben, &d, &cb, 1).unwrap_err().contains("ruled"));
-    // Asking on the terms from before the ruling doesn't help, for shift
-    // keys on the day credential he already has or for checking in again.
-    let stale = (today, vec![]);
-    let req = ben.shift_request(&d, &cb, &ben_day, &stale, 1).unwrap();
-    assert!(town.answer_shift(&req).unwrap_err().contains("ruled"));
-    let (_, again) = ben.check_in(&d, &cb, &stale).unwrap();
-    assert!(town.answer_check_in(&again).unwrap_err().contains("ruled"));
     meet(&mut ben, &mut town);
     let m2 = shop.ship("books", "dn5bpsb", "dn5bpth", zoe.receive().unwrap(), 3).unwrap();
     let m2 = shop.name_dispatch(&m2.parcel, d.clone()).unwrap();
     assert!(carry(&mut shop, &mut ben, &d, &m2).unwrap_err().contains("Revoked"));
+    // And he can ask for keys again: a ruling stops keys, not the courier.
+    shift(&mut town, &mut ben, &d, &cb, 1).unwrap();
 
     // A courier's wallet that skips the gate and hands a parcel to a
     // non-member's key: the shop pays only the dispatched couriers.

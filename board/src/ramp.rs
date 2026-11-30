@@ -25,7 +25,7 @@ use pave_kernel::hash::{hash_of, Hash};
 use pave_kernel::{Credential, Op, Record, Schema, Scheme};
 use pave_protocol::accept::ancestry;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A ramp's backed credit: one unit is one of the outside system's smallest
 /// units (a satoshi, a cent).
@@ -467,15 +467,14 @@ impl Travelled {
     }
 }
 
-/// A pseudonym held from new tickets: the signer of `record`, under the
-/// state it spent, which is what a standing proof is checked against.
+/// A hold on the signer of `record`: the ticket groups of every ticket
+/// asked for in the same request as its own, revoked from the next roll, as
+/// Briolette revokes a double spender's linked groups. No pseudonym is held:
+/// a wallet answers only proven double-spend challenges.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hold {
     pub record: Hash,
-    #[serde(with = "serde_bytes")]
-    pub basename: Vec<u8>,
-    #[serde(with = "serde_bytes")]
-    pub nym: Vec<u8>,
+    pub groups: BTreeSet<u32>,
 }
 
 impl Node {
@@ -560,18 +559,21 @@ impl Node {
             .collect()
     }
 
-    /// Town: hold the signer of `rec` from new tickets: a refill must show
-    /// standing against it, which only that wallet can't. Until cleared.
+    /// Town: hold the signer of `rec`: the groups of the tickets it asked
+    /// for with its own are revoked from the next roll. Until cleared, or
+    /// until those tickets would have expired anyway.
     pub fn hold(&mut self, rec: &Record) -> Result<Hold, String> {
         let state = *rec.op.consumes().first().ok_or("a record that spends nothing")?;
-        let s = self.view.scheme().clone();
         let sig = rec.sigs.first().ok_or("an unsigned record")?;
-        if !s.verify(&rec.signer, &rec.op.signing_bytes(), Some(state.as_bytes()), sig) {
+        if !self.view.scheme().verify(&rec.signer, &rec.op.signing_bytes(), Some(state.as_bytes()), sig) {
             return Err("the record isn't signed by its signer".into());
         }
-        let nym = s.nym(sig).ok_or("the signature carries no pseudonym")?;
-        let op = self.operator.as_mut().ok_or("only the town holds pseudonyms")?;
-        let h = Hold { record: rec.id(), basename: state.as_bytes().to_vec(), nym };
+        let groups = self.cheat_groups(&rec.signer);
+        if groups.is_empty() {
+            return Err("no ticket of the town's for its signer".into());
+        }
+        let op = self.operator.as_mut().ok_or("only the town holds")?;
+        let h = Hold { record: rec.id(), groups };
         if !op.holds.contains(&h) {
             op.holds.push(h.clone());
         }
@@ -579,10 +581,18 @@ impl Node {
         Ok(h)
     }
 
-    /// Town: clear a hold, once its signer has come forward.
+    /// Town: clear a hold, once its signer has come forward: the groups it
+    /// alone revoked are restored at the next roll.
     pub fn clear_hold(&mut self, record: &Hash) -> Result<(), String> {
         let op = self.operator.as_mut().ok_or("only the town clears holds")?;
-        op.holds.retain(|h| h.record != *record);
+        let Some(i) = op.holds.iter().position(|h| h.record == *record) else { return Ok(()) };
+        let h = op.holds.remove(i);
+        let still: BTreeSet<u32> = op.holds.iter().flat_map(|h| h.groups.iter().copied()).collect();
+        for g in h.groups.difference(&still) {
+            if op.held_groups.remove(g) {
+                op.revoked.remove(g);
+            }
+        }
         self.save()
     }
 }

@@ -3,8 +3,8 @@
 //!
 //! A request is signed by a fresh randomization of a group credential (an
 //! access class, a voter roll, a co-op's members) over the spec, the period,
-//! the slot, the request time, a profile-specific body and the signer's
-//! standing. What the basename links is the spec's [`Linkage`]:
+//! the slot, the request time and a profile-specific body. What the
+//! basename links is the spec's [`Linkage`]:
 //!
 //! - [`Linkage::Slots`]: (domain, scope, period, slot), a budget of requests
 //!   per period that can't be linked to each other, then linked ones (see
@@ -20,10 +20,8 @@
 //! nothing). The spec is data, so an app can build any mint's requests from
 //! a profile's description alone.
 
-use crate::bulletin::Cheat;
 use pave_kernel::hash::{encode, Hash};
 use pave_kernel::{Credential, Scheme, Sig};
-use pave_protocol::Standing;
 use pave_scheme_briolette::{BrioletteV1, HolderKey};
 use serde::{Deserialize, Serialize};
 
@@ -60,8 +58,6 @@ pub struct Request<B> {
     pub at: u64,
     pub body: B,
     pub signer: Credential,
-    /// The signer's standing against the mint's ruled list.
-    pub standing: Standing,
     pub sig: Sig,
     pub also: Vec<Also>,
 }
@@ -105,25 +101,24 @@ impl RequestSpec {
         }
     }
 
-    fn bytes<B: Serialize>(&self, period: u64, slot: u32, at: u64, body: &B, standing: &Standing) -> Vec<u8> {
-        encode(&("pave/request/v1", &self.domain, self.scope, period, slot, at, body, standing))
+    fn bytes<B: Serialize>(&self, period: u64, slot: u32, at: u64, body: &B) -> Vec<u8> {
+        encode(&("pave/request/v2", &self.domain, self.scope, period, slot, at, body))
     }
 
-    /// Sign a request with `key`, a member of the group `group`, proving
-    /// standing against `ruled`. `basenames` adds signatures by the same
-    /// credential under other basenames; `shown` adds signatures by
-    /// credentials of other groups, each a (key, group key).
+    /// Sign a request with `key`, a member of the group `group`.
+    /// `basenames` adds signatures by the same credential under other
+    /// basenames; `shown` adds signatures by credentials of other groups,
+    /// each a (key, group key).
     #[allow(clippy::too_many_arguments)]
-    pub fn sign<B: Serialize>(&self, key: &HolderKey, group: &[u8], period: u64, slot: u32, body: B, ruled: &[Cheat], basenames: &[Vec<u8>], shown: &[(&HolderKey, &[u8])]) -> Result<Request<B>, String> {
-        self.sign_at(now_ms(), key, group, period, slot, body, ruled, basenames, shown)
+    pub fn sign<B: Serialize>(&self, key: &HolderKey, group: &[u8], period: u64, slot: u32, body: B, basenames: &[Vec<u8>], shown: &[(&HolderKey, &[u8])]) -> Result<Request<B>, String> {
+        self.sign_at(now_ms(), key, group, period, slot, body, basenames, shown)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn sign_at<B: Serialize>(&self, at: u64, key: &HolderKey, group: &[u8], period: u64, slot: u32, body: B, ruled: &[Cheat], basenames: &[Vec<u8>], shown: &[(&HolderKey, &[u8])]) -> Result<Request<B>, String> {
+    fn sign_at<B: Serialize>(&self, at: u64, key: &HolderKey, group: &[u8], period: u64, slot: u32, body: B, basenames: &[Vec<u8>], shown: &[(&HolderKey, &[u8])]) -> Result<Request<B>, String> {
         let a = BrioletteV1::of(group.to_vec());
         let signer = a.credential(key);
-        let standing = Standing::prove(&a, key, &signer, ruled).ok_or("ruled out: no standing against the mint's list")?;
-        let msg = self.bytes(period, slot, at, &body, &standing);
+        let msg = self.bytes(period, slot, at, &body);
         let sig = a.sign(key, &signer, &msg, Some(&self.basename(period, slot)));
         let mut also: Vec<Also> = basenames.iter().map(|b| Also::Basename { basename: b.clone(), sig: a.sign(key, &signer, &msg, Some(b)) }).collect();
         for (k, g) in shown {
@@ -132,13 +127,13 @@ impl RequestSpec {
             let sig = s.sign(k, &credential, &msg, None);
             also.push(Also::Shown { credential, sig });
         }
-        Ok(Request { period, slot, at, body, signer, standing, sig, also })
+        Ok(Request { period, slot, at, body, signer, sig, also })
     }
 
     /// Check a request at the mint: the slot within the budget, fresh if the
     /// spec asks, signed by a member of one of `groups` (name, group key),
-    /// standing against `ruled`, and each extra signature as `expect` says.
-    pub fn verify<'a, B: Serialize>(&self, req: &Request<B>, groups: impl IntoIterator<Item = (&'a String, &'a Vec<u8>)>, ruled: &[Cheat], expect: &[Expect]) -> Result<Verified, String> {
+    /// and each extra signature as `expect` says.
+    pub fn verify<'a, B: Serialize>(&self, req: &Request<B>, groups: impl IntoIterator<Item = (&'a String, &'a Vec<u8>)>, expect: &[Expect]) -> Result<Verified, String> {
         match self.linkage {
             Linkage::Slots(n) if req.slot >= n => return Err(format!("slots are 0 to {}", n - 1)),
             Linkage::Period | Linkage::Scope if req.slot != 0 => return Err("this request has no slots".into()),
@@ -149,7 +144,7 @@ impl RequestSpec {
                 return Err("a stale request".into());
             }
         }
-        let msg = self.bytes(req.period, req.slot, req.at, &req.body, &req.standing);
+        let msg = self.bytes(req.period, req.slot, req.at, &req.body);
         let bsn = self.basename(req.period, req.slot);
         let (group, a) = groups
             .into_iter()
@@ -157,10 +152,6 @@ impl RequestSpec {
             .find(|(_, a)| a.verify(&req.signer, &msg, Some(&bsn), &req.sig))
             .ok_or("not signed by a member")?;
         let nym = a.nym(&req.sig).ok_or("no pseudonym")?;
-        let st = &req.standing;
-        if st.credential != req.signer || !st.covers(ruled) || !st.verify(&a) {
-            return Err("ruled out: no standing against the mint's list".into());
-        }
         if req.also.len() != expect.len() {
             return Err("missing or extra signatures".into());
         }
@@ -200,36 +191,36 @@ mod tests {
         // Slots: within the budget, the same holder's slots give unrelated
         // pseudonyms; one slot twice gives the same one.
         let s = spec(Linkage::Slots(2), None);
-        let a = s.verify(&s.sign(&k, &roll.group_public_key, 1, 0, 1u8, &[], &[], &[]).unwrap(), g(), &[], &[]).unwrap();
-        let b = s.verify(&s.sign(&k, &roll.group_public_key, 1, 1, 1u8, &[], &[], &[]).unwrap(), g(), &[], &[]).unwrap();
-        let c = s.verify(&s.sign(&k, &roll.group_public_key, 1, 0, 2u8, &[], &[], &[]).unwrap(), g(), &[], &[]).unwrap();
+        let a = s.verify(&s.sign(&k, &roll.group_public_key, 1, 0, 1u8, &[], &[]).unwrap(), g(), &[]).unwrap();
+        let b = s.verify(&s.sign(&k, &roll.group_public_key, 1, 1, 1u8, &[], &[]).unwrap(), g(), &[]).unwrap();
+        let c = s.verify(&s.sign(&k, &roll.group_public_key, 1, 0, 2u8, &[], &[]).unwrap(), g(), &[]).unwrap();
         assert_ne!(a.nym, b.nym);
         assert_eq!(a.nym, c.nym);
-        assert!(s.verify(&s.sign(&k, &roll.group_public_key, 1, 2, 1u8, &[], &[], &[]).unwrap(), g(), &[], &[]).is_err());
+        assert!(s.verify(&s.sign(&k, &roll.group_public_key, 1, 2, 1u8, &[], &[]).unwrap(), g(), &[]).is_err());
 
         // A request without slots takes only slot 0.
         let p = spec(Linkage::Period, None);
-        assert!(p.verify(&p.sign(&k, &roll.group_public_key, 1, 3, 1u8, &[], &[], &[]).unwrap(), g(), &[], &[]).unwrap_err().contains("no slots"));
+        assert!(p.verify(&p.sign(&k, &roll.group_public_key, 1, 3, 1u8, &[], &[]).unwrap(), g(), &[]).unwrap_err().contains("no slots"));
 
         // Freshness, when the spec asks for it.
         let f = spec(Linkage::Scope, Some(1000));
-        let old = f.sign_at(now_ms() - 5000, &k, &roll.group_public_key, 0, 0, 1u8, &[], &[], &[]).unwrap();
-        assert!(f.verify(&old, g(), &[], &[]).unwrap_err().contains("stale"));
-        assert!(f.verify(&f.sign(&k, &roll.group_public_key, 0, 0, 1u8, &[], &[], &[]).unwrap(), g(), &[], &[]).is_ok());
+        let old = f.sign_at(now_ms() - 5000, &k, &roll.group_public_key, 0, 0, 1u8, &[], &[]).unwrap();
+        assert!(f.verify(&old, g(), &[]).unwrap_err().contains("stale"));
+        assert!(f.verify(&f.sign(&k, &roll.group_public_key, 0, 0, 1u8, &[], &[]).unwrap(), g(), &[]).is_ok());
 
         // Extra signatures: exactly what the mint expects, under the basename
         // it expects, or by a member of the group it names.
         let want = b"purpose one".to_vec();
-        let r = s.sign(&k, &roll.group_public_key, 1, 0, 1u8, &[], std::slice::from_ref(&want), &[]).unwrap();
-        assert!(s.verify(&r, g(), &[], &[Expect::Basename(want.clone())]).unwrap().also[0].is_some());
-        assert!(s.verify(&r, g(), &[], &[]).unwrap_err().contains("missing or extra"));
-        let wrong = s.sign(&k, &roll.group_public_key, 1, 0, 1u8, &[], &[b"purpose two".to_vec()], &[]).unwrap();
-        assert!(s.verify(&wrong, g(), &[], &[Expect::Basename(want)]).is_err());
-        let shown = s.sign(&k, &roll.group_public_key, 1, 0, 1u8, &[], &[], &[(&o, &other.group_public_key)]).unwrap();
-        assert!(s.verify(&shown, g(), &[], &[Expect::Shown(&other.group_public_key)]).is_ok());
-        assert!(s.verify(&shown, g(), &[], &[Expect::Shown(&roll.group_public_key)]).is_err());
+        let r = s.sign(&k, &roll.group_public_key, 1, 0, 1u8, std::slice::from_ref(&want), &[]).unwrap();
+        assert!(s.verify(&r, g(), &[Expect::Basename(want.clone())]).unwrap().also[0].is_some());
+        assert!(s.verify(&r, g(), &[]).unwrap_err().contains("missing or extra"));
+        let wrong = s.sign(&k, &roll.group_public_key, 1, 0, 1u8, &[b"purpose two".to_vec()], &[]).unwrap();
+        assert!(s.verify(&wrong, g(), &[Expect::Basename(want)]).is_err());
+        let shown = s.sign(&k, &roll.group_public_key, 1, 0, 1u8, &[], &[(&o, &other.group_public_key)]).unwrap();
+        assert!(s.verify(&shown, g(), &[Expect::Shown(&other.group_public_key)]).is_ok());
+        assert!(s.verify(&shown, g(), &[Expect::Shown(&roll.group_public_key)]).is_err());
 
         // Not a member: another group's key.
-        assert!(s.verify(&s.sign(&o, &other.group_public_key, 1, 0, 1u8, &[], &[], &[]).unwrap(), g(), &[], &[]).is_err());
+        assert!(s.verify(&s.sign(&o, &other.group_public_key, 1, 0, 1u8, &[], &[]).unwrap(), g(), &[]).is_err());
     }
 }

@@ -61,13 +61,13 @@ impl Node {
         let s = self.view.scheme().clone();
         let creds = (0..count).map(|_| s.credential(&self.key)).collect();
         let group = self.town.classes[&self.class].group_public_key.clone();
-        self.merchant_spec().sign(&self.access, &group, epoch as u64, 0, MerchantBody { licence: licence.into(), creds }, &[], &[], &[])
+        self.merchant_spec().sign(&self.access, &group, epoch as u64, 0, MerchantBody { licence: licence.into(), creds }, &[], &[])
     }
 
     /// The class and pseudonym a merchant request shows.
     fn merchant_nym(&self, req: &MerchantRequest) -> Result<(String, Vec<u8>), String> {
         let groups = self.access_groups();
-        let v = self.merchant_spec().verify(req, groups.iter().map(|(n, g)| (n, g)), &[], &[])?;
+        let v = self.merchant_spec().verify(req, groups.iter().map(|(n, g)| (n, g)), &[])?;
         Ok((v.group, v.nym))
     }
 

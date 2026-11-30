@@ -41,10 +41,10 @@
 //!   with the purpose as basename. The pseudonym is the same for one person
 //!   and one purpose and unrelated across purposes; the mint puts it and the
 //!   class in the ticket's tag, so readers count distinct tags.
-//! - **Rulings use the same tools.** A ruled post's tag goes on the mint's
-//!   list: every later token request needs standing against it, which the
-//!   ruled person can't produce and nobody else is affected by. Its ticket
-//!   group is revoked at the next roll, which stops its other tokens.
+//! - **Rulings use the same tools.** A ruled post's ticket group is revoked
+//!   at the next roll, which stops its other tokens, as Briolette revokes
+//!   groups. A ruling isn't a proven double spend, so nothing more singles
+//!   its author out: the slots still bound how many tokens anyone asks for.
 //! - **Identities are the author's choice.** A post may also carry a
 //!   signature by one of the author's stable credentials over the binding.
 //!   A wallet keeps one per privacy tier: one shared with a few people, one
@@ -60,13 +60,10 @@ use crate::node::{apply_ok, Node, S};
 use crate::pay::{prefix, Prefix};
 use pave_kernel::hash::{encode, hash_bytes, hash_of, Hash};
 use pave_kernel::{Applied, Credential, Genesis, Kind, Op, Record, Schema, Scheme, Sig, View};
-use pave_protocol::{cheat_list, head, Policy, SignedTicket, Standing, Tag};
+use pave_protocol::{head, Policy, SignedTicket, Tag};
 use pave_scheme_briolette::BrioletteV1;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-
-/// A (basename, pseudonym) pair, as on a ruled list.
-pub type Cheat = (Vec<u8>, Vec<u8>);
 
 /// Largest content a server takes for one post.
 pub const MAX_CONTENT: usize = 64 * 1024;
@@ -227,10 +224,6 @@ pub struct Clock {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TokenTerms {
     pub epoch: u32,
-    /// Every double spender the mint knows of: each credential needs standing against them.
-    pub cheats: Vec<Cheat>,
-    /// Every ruled tag: the access credential needs standing against them.
-    pub ruled: Vec<Cheat>,
 }
 
 /// An anonymous token request.
@@ -241,7 +234,6 @@ pub type TokenRequest = crate::request::Request<TokenBody>;
 pub struct TokenBody {
     /// The credentials to post as, one token each (repeat one for more).
     pub creds: Vec<Credential>,
-    pub standing: Vec<Standing>,
     /// Count the holder once for this purpose: then the request is also
     /// signed under the purpose's basename.
     pub purpose: Option<Hash>,
@@ -286,10 +278,6 @@ impl Item<'_> {
     /// person for it.
     pub fn counted(&self, purpose: &Hash) -> Option<(String, Vec<u8>)> {
         self.tag.filter(|t| &t.purpose == purpose).map(|t| (t.class.clone(), t.nym.clone()))
-    }
-    /// The ruled-list entry that would rule this post's author out.
-    pub fn cheat(&self) -> Option<Cheat> {
-        self.tag.map(|t| (count_basename(&t.purpose), t.nym.clone()))
     }
 }
 
@@ -540,12 +528,7 @@ impl Node {
     /// Mint: what a token request must meet this epoch.
     pub fn token_terms(&self) -> Result<TokenTerms, String> {
         self.operator.as_ref().ok_or("only the mint issues tokens")?;
-        Ok(TokenTerms { epoch: self.epoch(), cheats: cheat_list(&self.view), ruled: self.ruled_tags() })
-    }
-
-    /// Every tag a board's ruling put on the mint's list.
-    pub fn ruled_tags(&self) -> Vec<Cheat> {
-        self.boards.get(&self.town.reports.scope).map(crate::report::ruled).unwrap_or_default()
+        Ok(TokenTerms { epoch: self.epoch() })
     }
 
     /// Ask for a token for each of `creds`, anonymously, counted for
@@ -557,40 +540,28 @@ impl Node {
 
     pub fn token_request(&mut self, terms: &TokenTerms, creds: &[Credential], purpose: Option<Hash>) -> Result<TokenRequest, String> {
         let slot = self.slots.take(&self.town.post_mint.output(0), terms.epoch as u64, TOKEN_SLOTS);
-        let s = self.view.scheme();
-        let standing = creds
-            .iter()
-            .map(|c| Standing::prove(s, self.key_for(c), c, &terms.cheats).ok_or_else(|| "this wallet is a known cheat".to_string()))
-            .collect::<Result<Vec<_>, _>>()?;
         let group = self.town.classes[&self.class].group_public_key.clone();
         let basenames: Vec<Vec<u8>> = purpose.iter().map(count_basename).collect();
-        self.token_spec().sign(&self.access, &group, terms.epoch as u64, slot, TokenBody { creds: creds.to_vec(), standing, purpose }, &terms.ruled, &basenames, &[])
+        self.token_spec().sign(&self.access, &group, terms.epoch as u64, slot, TokenBody { creds: creds.to_vec(), purpose }, &basenames, &[])
     }
 
     /// Mint: answer an anonymous token request. The access signature shows
     /// the class; its pseudonym is fresh per slot, and links a request past
-    /// the slots to an earlier one; standing
-    /// keeps double spenders' credentials and ruled authors out; a purpose
-    /// signature gives the tickets a tag.
+    /// the slots to an earlier one; a purpose signature gives the tickets a
+    /// tag.
     pub fn answer_tokens(&mut self, req: &TokenRequest) -> Result<TokenGrant, String> {
         let terms = self.token_terms()?;
         if req.period != terms.epoch as u64 {
             return Err(format!("stale request: the mint is at epoch {}", terms.epoch));
         }
         let b = &req.body;
-        if b.creds.is_empty() || b.creds.len() > MAX_TOKENS || b.standing.len() != b.creds.len() {
-            return Err(format!("ask for 1 to {MAX_TOKENS} tokens, each with standing"));
+        if b.creds.is_empty() || b.creds.len() > MAX_TOKENS {
+            return Err(format!("ask for 1 to {MAX_TOKENS} tokens"));
         }
         let groups = self.access_groups();
         let expect: Vec<crate::request::Expect> = b.purpose.iter().map(|p| crate::request::Expect::Basename(count_basename(p))).collect();
-        let v = self.token_spec().verify(req, groups.iter().map(|(n, g)| (n, g)), &terms.ruled, &expect)?;
+        let v = self.token_spec().verify(req, groups.iter().map(|(n, g)| (n, g)), &expect)?;
         let (class, nym) = (v.group, v.nym);
-        let s = self.view.scheme().clone();
-        for (c, st) in b.creds.iter().zip(&b.standing) {
-            if st.credential != *c || !st.covers(&terms.cheats) || !st.verify(&s) {
-                return Err("a credential lacks standing".into());
-            }
-        }
         let tag = match (b.purpose, v.also.first()) {
             (Some(p), Some(Some(n))) => Some(Tag { purpose: p, nym: n.clone(), class: class.clone() }),
             _ => None,
@@ -705,7 +676,7 @@ impl Node {
         if let Some(t) = &sub.ticket {
             self.know.add_ticket(&s, t.clone());
         }
-        let policy = Policy { require_standing: false, honor_ticket_caps: false, ..self.policy() };
+        let policy = Policy { honor_ticket_caps: false, ..self.policy() };
         pave_protocol::check(&self.view, &self.know, state, &sub.record.signer, &policy).map_err(|e| format!("token refused: {e:?}"))?;
         apply_ok(&mut self.view, &sub.record)?;
         let taken = self.guard(pave_kernel::sign(&s, self.key_for(&host), &host, Op::Retire { state: sub.record.output(0) }))?;

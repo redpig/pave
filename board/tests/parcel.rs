@@ -21,9 +21,6 @@ fn meet(a: &mut Node, b: &mut Node) {
     a.outbox.clear();
     b.outbox.clear();
     // As real meets do: proofs that the credentials each sent from aren't known cheats.
-    let (sa, sb) = (a.standings(), b.standings());
-    b.absorb_standings(sa);
-    a.absorb_standings(sb);
 }
 
 fn balance(n: &Node) -> u64 {
@@ -110,10 +107,12 @@ fn parcels() {
     meet(&mut ben, &mut dan);
     assert_eq!(ben.view.flagged().len(), 1);
     assert_eq!(dan.view.flagged(), ben.view.flagged());
-    // Ben now won't take a parcel from Ana, under any credential she uses.
+    // Offline, as in Briolette, that stops the key Ana double handed under,
+    // and nothing else: a parcel she holds under another key still passes
+    // to Ben, until the town revokes her linked groups or her tickets expire.
     ana.hand_off(&m3.parcel, ben.receive().unwrap()).unwrap();
     meet(&mut ana, &mut ben);
-    assert!(ben.take_parcel(&m3).unwrap_err().contains("NoStanding"), "she can't prove she isn't the cheat");
+    ben.take_parcel(&m3).unwrap();
     ben.hand_off(&m2.parcel, zoe_at).unwrap();
     meet(&mut ben, &mut zoe);
     zoe.confirm_delivery(&m2).unwrap();

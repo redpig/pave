@@ -5,7 +5,7 @@
 use pave_board::board::Status;
 use pave_board::node::{Node, PendingJoin};
 use pave_protocol::gossip;
-use pave_protocol::{check, Policy, Refusal};
+use pave_protocol::{check, Refusal};
 use std::collections::BTreeSet;
 
 fn meet(a: &mut Node, b: &mut Node) {
@@ -14,9 +14,6 @@ fn meet(a: &mut Node, b: &mut Node) {
     a.absorb_bundle(&bb);
     a.outbox.clear();
     b.outbox.clear();
-    let (sa, sb) = (a.standings(), b.standings());
-    b.absorb_standings(sa);
-    a.absorb_standings(sb);
 }
 
 /// Two-tier gossip from `from` to `to`, in process.
@@ -36,6 +33,7 @@ fn the_whole_story_on_ecdaa() {
     let mut alice = join(&mut town, "alice", "hardware", &dir, &[100]);
     let mut bob = join(&mut town, "bob", "hardware", &dir, &[20]);
     let mut carol = join(&mut town, "carol", "software", &dir, &[20, 20]);
+    let mut sam = join(&mut town, "sam", "software", &dir, &[]);
     // Enrollment tickets carry only the credit; the rest come anonymously.
     for p in [&mut alice, &mut bob, &mut carol] {
         assert!(p.pool.is_empty());
@@ -136,30 +134,68 @@ fn the_whole_story_on_ecdaa() {
     }
     assert_eq!(bob.check(&to_bob), Err(Refusal::KnownCheat));
 
-    // Carol's other coin is held under an unlinkable credential, but alice
-    // now knows of a cheat, so she asks the sender to prove it isn't one.
-    // Carol can't, under any credential. No town, no revocation list.
+    // Carol's other coin is held under an unlinkable credential. Offline,
+    // as in Briolette, enforcement stops at the credential the double
+    // spend was signed under, the bitfield and expiry: it gets through.
     let paid_alice = carol.spend(other, alice.receive().unwrap()).unwrap();
     meet(&mut carol, &mut alice);
-    assert!(carol.standings().is_empty(), "the cheat has no standing to give");
-    assert!(matches!(alice.check(&paid_alice), Err(Refusal::NoStanding(_))));
+    assert_eq!(alice.check(&paid_alice), Ok(()));
 
-    // An honest payer proves it without being linked to anything.
+    // An honest payer proves nothing.
     let bobs = bob.my_coins();
     let from_bob = bob.spend(bobs[0].state, alice.receive().unwrap()).unwrap();
     meet(&mut bob, &mut alice);
     assert_eq!(alice.check(&from_bob), Ok(()));
 
-    // The town can still revoke carol's ticket group, for recipients that
-    // haven't met the evidence; the epoch reaches alice by gossip.
+    // With the evidence, the town's next roll revokes carol's linked ticket
+    // groups, her enrollment's; the epoch reaches alice by gossip, and a
+    // coin carol pays is refused.
     meet(&mut bob, &mut town);
-    town.roll_epoch([carol.group].into_iter().collect(), BTreeSet::new()).unwrap();
+    town.roll_epoch(BTreeSet::new(), BTreeSet::new()).unwrap();
     gossip_to(&town, &mut alice);
-    // The payer is the one stopped: Carol, who sent it.
     let h = alice.view.coin(&paid_alice).unwrap().history.clone();
     let carol_cred = h[h.len() - 2].clone();
-    let no_standing = Policy { require_standing: false, ..alice.policy() };
-    assert!(matches!(check(&alice.view, &alice.know, &paid_alice, &carol_cred, &no_standing), Err(Refusal::Revoked { group, .. }) if group == carol.group));
+    assert!(matches!(check(&alice.view, &alice.know, &paid_alice, &carol_cred, &alice.policy()), Err(Refusal::Revoked { group, .. }) if group == carol.group));
+
+    // And it challenges carol's device, as Briolette does (#60): her
+    // class's access group is replaced at once, so her ticket requests
+    // fail. Rejoining, each member answers the challenge once; carol's
+    // answer is the double spender's pseudonym, and she's evicted. sam,
+    // honest, in the same class, rejoins.
+    let replaced = vec![carol.town.classes["software"].group_public_key.clone()];
+    let challenges = town.challenges_for(&replaced);
+    assert_eq!(challenges.len(), 1);
+    meet(&mut carol, &mut town);
+    meet(&mut sam, &mut town);
+    assert!(carol.must_rejoin() && sam.must_rejoin());
+    assert!(town.answer_refill(&carol.refill_request(&town.refill_terms().unwrap(), 2).unwrap()).is_err());
+    // Nor can she answer with someone else's signature: Sam's answer
+    // doesn't verify under her credential.
+    let (_, borrowed) = sam.access_rejoin(&challenges).unwrap();
+    let (_, mut cr) = carol.access_rejoin(&challenges).unwrap();
+    cr.answers.answers[0].1 = borrowed.answers.answers[0].1.clone();
+    assert!(town.answer_access_rejoin(&cr).unwrap_err().contains("doesn't verify"));
+    let (_, cr) = carol.access_rejoin(&challenges).unwrap();
+    assert!(town.answer_access_rejoin(&cr).unwrap_err().contains("evicted"));
+    let (_, cr) = carol.access_rejoin(&challenges).unwrap();
+    assert!(town.answer_access_rejoin(&cr).unwrap_err().contains("evicted"), "for good");
+    let (_, cr) = carol.access_rejoin(&[]).unwrap();
+    assert!(town.answer_access_rejoin(&cr).unwrap_err().starts_with("evicted"), "evicted, whatever it answers");
+    // A rejoin must answer every challenge; a wallet answers only proven
+    // ones; and nobody rejoins as another device without its key.
+    let (_, none) = sam.access_rejoin(&[]).unwrap();
+    assert!(town.answer_access_rejoin(&none).unwrap_err().contains("unanswered"));
+    let mut unproven = challenges[0].clone();
+    unproven.evidence.second = unproven.evidence.first.clone();
+    assert!(sam.access_rejoin(&[unproven]).err().unwrap().contains("not answered"));
+    let (_, mut posing) = sam.access_rejoin(&challenges).unwrap();
+    posing.answers.transfer = alice.transfer_credential();
+    assert!(town.answer_access_rejoin(&posing).is_err());
+    let (pending, sr) = sam.access_rejoin(&challenges).unwrap();
+    let (reply, group) = town.answer_access_rejoin(&sr).unwrap();
+    sam.finish_access_rejoin(pending, &reply, &group).unwrap();
+    let t = town.answer_refill(&sam.refill_request(&town.refill_terms().unwrap(), 2).unwrap()).unwrap();
+    assert_eq!(sam.take_tickets(t), 2);
 
     // Refills are anonymous, each batch in a fresh random group. A wallet's
     // first REFILL_SLOTS requests an epoch can't be linked to each other;
@@ -182,12 +218,9 @@ fn the_whole_story_on_ecdaa() {
     assert!(town.answer_refill(&bad).unwrap_err().contains("slots"));
     assert!(town.answer_refill(&alice.refill_request(&terms, 4).unwrap()).is_ok(), "others aren't affected");
 
-    // The cheat can't get tickets: no standing against the clerk's evidence.
+    // A tampered request fails.
     meet(&mut alice, &mut town);
     let terms = town.refill_terms().unwrap();
-    assert!(!terms.cheats.is_empty());
-    assert!(carol.refill_request(&terms, 4).is_err());
-    // A tampered request fails.
     let mut forged = alice.refill_request(&terms, 2).unwrap();
     forged.body.creds.push(carol.receive().unwrap());
     assert!(town.answer_refill(&forged).is_err());
@@ -208,6 +241,10 @@ fn the_whole_story_on_ecdaa() {
     assert_eq!(dave.take_tickets(t), 2);
     let (pending, req) = PendingJoin::generate();
     assert!(town.enroll(&req, "software", &[]).is_err(), "closed to new members too");
+    // A device registers once.
+    let (_, req) = PendingJoin::generate();
+    town.enroll(&req, "hardware", &[]).unwrap();
+    assert!(town.enroll(&req, "hardware", &[]).err().unwrap().contains("registered already"));
     drop(pending);
 
     // Saved state replays to the same wallet.

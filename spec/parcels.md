@@ -35,7 +35,7 @@ Membership is enforced where custody moves:
 | Take | The usual coin checks with the dispatch's clerk also trusted, which refuses a revoked key; the take goes to one of the courier's shift keys |
 | Pay | Only couriers at shift keys are paid |
 
-**Bans outlast the day.** A ruling puts the (basename, pseudonym) of the request the courier's key came from on dispatch's ruled list. Both check-ins and shift requests are signed by the member credential, so every later one needs its standing against the list, on any day and under any slot, which the ruled courier can't produce. The ruling also revokes that request's group on dispatch's ticks, so nobody takes a parcel from those keys and they take nothing. Keys from the courier's other requests that day are unlinkable to the ruled one and keep working until they're used.
+**A ban stops the request's keys.** A ruling revokes the group of the request the courier's key came from on dispatch's ticks, so nobody takes a parcel from those keys and they take nothing. A ruling isn't a proven double spend, so nothing more singles the courier out: later check-ins and shift requests aren't refused, and the slots still bound how many shift keys a member gets a day. Keys from the courier's other requests that day are unlinkable to the ruled one and keep working until they're used.
 
 ## Lost phones
 
@@ -75,7 +75,7 @@ A party (the addressee, the shipper, a courier in its custody) can dispute deliv
 
 - **Taking is the acknowledgment.** A handoff is the giver's word; the take is a record only the taker can sign, so the giver can show the handoff happened. A courier takes a parcel only after checking the manifest and running its usual coin checks.
 - **Delivery can't be claimed.** A parcel is delivered only when the manifest's addressee retires it. A courier who retires it himself has lost it, visibly.
-- **A double handoff is a double spend.** Handing one parcel to two people uses one state twice: kernel evidence that leads to the courier's ticket group. Once a courier knows of it, the cheat can't hand them anything else, under any credential, because the cheat can't prove standing.
+- **A double handoff is a double spend.** Handing one parcel to two people uses one state twice: kernel evidence that leads to the courier's ticket group. Once a courier knows of it, it refuses the key the double handoff was signed under. The cheat's other keys are unlinkable to that one and pass until a ruling revokes their group or their tickets expire.
 - **Pay.** Once the addressee has retired the parcel, the shipper pays the signer of every handoff after its own, `pay_per_hop` each, with a receipt naming the parcel and courier. Each courier is paid once, and never a courier caught handing the parcel to two people.
 
 ## Not built yet

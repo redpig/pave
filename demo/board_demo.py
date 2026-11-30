@@ -164,24 +164,24 @@ def main():
         print(f"  bob's wallet now refuses that coin: {RED}{r['refusal']}{OFF}")
         print(f"  first seen wins: each keeps the copy they saw first; the loser holds proof for a claim")
 
-        say("5. Carol's other coin is unlinkable, but she can't prove she isn't the cheat")
+        say("5. Carol's other coin is unlinkable: offline, it still passes, as in Briolette")
         paid = carol("spend", state=other, to=alice("receive", quiet=True)["credential"])["state"]
         carol.meet(alice)
         r = alice("check", quiet=True, state=paid)
-        print(f"  alice knows of a cheat, so she asks the sender to prove it isn't one")
-        print(f"  carol can't, under any credential: {RED}{r['refusal']}{OFF}")
+        print(f"  enforcement offline stops at the credential she double spent under, the bitfield and expiry")
+        print(f"  alice takes carol's other coin: accept {GREEN}{r['accept']}{OFF}")
         bobs = bob("whoami", quiet=True)["coins"]
         honest = next(c for c in bobs if c["state"] != to_bob)  # not the copy carol double-spent to him
         from_bob = bob("spend", state=honest["state"], to=alice("receive", quiet=True)["credential"])["state"]
         bob.meet(alice)
         r = alice("check", quiet=True, state=from_bob)
-        print(f"  bob pays alice; his 144-byte proof links him to nothing: accept {GREEN}{r['accept']}{OFF}")
-        print(f"  no town and no revocation list, and nobody else is affected")
+        print(f"  bob pays alice, proving nothing extra: accept {GREEN}{r['accept']}{OFF}")
 
-        say("6. The town also revokes Carol's ticket group; the epoch spreads by two-tier gossip")
+        say("6. The town's next roll revokes Carol's linked ticket groups and challenges her class")
         bob.meet(town)  # Bob reports in when he's next online
-        epoch = town("roll", revoke=[carol.group])["epoch"]
-        print(f"  town rolls to epoch {epoch}, revoking group {carol.group}, for wallets that only hear from the town")
+        epoch = town("roll")["epoch"]
+        print(f"  town rolls to epoch {epoch}: the groups of the tickets carol asked for with hers are revoked,")
+        print(f"  and her class's access group is replaced: a proven challenge, kept by the registrar")
         g = alice("gossip", quiet=True, peer=town.addr)
         print(f"  alice ⇄ town gossip: hints {g['compressed_bytes']} B (one packet), "
               f"{g['wants']} want(s), proofs {g['extended_bytes']} B")
@@ -190,11 +190,11 @@ def main():
         g = bob("gossip", quiet=True, peer=alice.addr)
         print(f"  again: {g['wants']} wants — quiet once everyone is current")
 
-        say("7. Carol can't get new tickets: she can't prove she isn't the cheat")
+        say("7. Carol can't get new tickets: her access group is closed until she rejoins, and her answer evicts her")
         r = carol("refill", quiet=True, may_fail=True, peer=town.addr, count=8)
         print(f"  carol's refill: {RED}{r.get('error', r)}{OFF}")
         got = bob("refill", quiet=True, peer=town.addr, count=8)["tickets"]
-        print(f"  bob's refill: {GREEN}{got} tickets{OFF}, with standing proofs that link him to nothing")
+        print(f"  bob's refill, another class: {GREEN}{got} tickets{OFF}")
 
         say("8. A flaw is found in the software wallet: the town closes that class")
         r = town("roll", revoke_class=["software"])

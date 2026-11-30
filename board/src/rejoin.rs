@@ -8,10 +8,11 @@
 //! either.
 //!
 //! - **Rejoin.** Before then, a member asks the new registrar for a
-//!   credential, signed under its old one with a basename for the new
-//!   group: a pseudonym that's the same however often it asks, so it
-//!   rejoins once, and with standing against the cheat list, so a known
-//!   cheat can't. The town learns nothing else.
+//!   credential, answering every proven challenge on the groups it has
+//!   been in, as Briolette's rejoin does (#60; board/src/eviction.rs): the
+//!   registrar checks the answers against the transfer credential it issued
+//!   the device, evicts a double spender, and moves the device's record to
+//!   its new credential, so it rejoins once.
 //! - **Two keys.** The wallet's new key takes every fresh credential; its
 //!   old one stays to spend what it already holds. Those coins pass on, or
 //!   swap, as any coin does while its ticket lasts.
@@ -24,20 +25,10 @@
 //!   epoch.
 
 use crate::node::Node;
-use pave_kernel::hash::{encode, hash_of};
-use pave_kernel::{Credential, Scheme, Sig};
-use pave_protocol::Standing;
+use crate::eviction::{Answers, Challenge};
+use pave_kernel::Credential;
 use pave_scheme_briolette::{join_nonce, BrioletteV1, HolderKey, JoinReply, JoinRequest, PendingKey};
 use serde::{Deserialize, Serialize};
-
-/// The basename a rejoin to `group` is signed under.
-pub fn rejoin_basename(group: &[u8]) -> Vec<u8> {
-    hash_of("pave/rejoin/nym/v1", &group.to_vec()).0.to_vec()
-}
-
-fn rejoin_bytes(group: &[u8], req: &JoinRequest) -> Vec<u8> {
-    encode(&("pave/rejoin/v1", group, &req.public_key, &req.nonce))
-}
 
 /// A member's request to join the town's new group.
 #[derive(Clone, Serialize, Deserialize)]
@@ -45,11 +36,8 @@ pub struct Rejoin {
     /// The new group, as the newest bundle names it.
     pub group: Vec<u8>,
     pub transfer: JoinRequest,
-    /// A fresh credential of the old key, its signature under
-    /// [`rejoin_basename`], and its standing.
-    pub cred: Credential,
-    pub sig: Sig,
-    pub standing: Standing,
+    /// Its answers to the challenges, under the transfer credential it was issued.
+    pub answers: Answers,
 }
 
 impl Node {
@@ -102,48 +90,48 @@ impl Node {
         self.save()
     }
 
-    /// Member: ask to rejoin the town's newest group, with standing against
-    /// `cheats` (the clerk's refill terms).
-    pub fn rejoin_request(&self, cheats: &[(Vec<u8>, Vec<u8>)]) -> Result<(PendingKey, Rejoin), String> {
+    /// Registrar: the challenges the device issued `transfer` must answer:
+    /// those on every access group it has been in.
+    pub fn rejoin_challenges(&self, transfer: &Credential) -> Vec<Challenge> {
+        let groups = self.operator.as_ref().and_then(|op| op.devices.values().find(|d| d.transfer == *transfer)).map(|d| d.groups.clone()).unwrap_or_default();
+        self.challenges_for(&groups)
+    }
+
+    /// This wallet's base transfer credential, as its registrar issued it.
+    pub fn transfer_credential(&self) -> Credential {
+        Credential(self.key.base_credential().to_vec())
+    }
+
+    /// Member: ask to rejoin the town's newest group, answering
+    /// `challenges` (the registrar's [`Node::rejoin_challenges`]).
+    pub fn rejoin_request(&self, challenges: &[Challenge]) -> Result<(PendingKey, Rejoin), String> {
         let group = self.know.trust().and_then(|b| b.groups.last()).cloned().ok_or("no trust bundle naming the town's groups")?;
         if self.view.scheme().group_public_key == group {
             return Err("already in the town's newest group".into());
         }
         let (pending, transfer) = PendingKey::generate(&join_nonce());
-        let s = self.view.scheme();
-        let cred = s.credential(&self.key);
-        let sig = s.sign(&self.key, &cred, &rejoin_bytes(&group, &transfer), Some(&rejoin_basename(&group)));
-        let standing = Standing::prove(s, &self.key, &cred, cheats).ok_or("this wallet is a known cheat")?;
-        Ok((pending, Rejoin { group, transfer, cred, sig, standing }))
+        let answers = self.answer(challenges, &transfer)?;
+        Ok((pending, Rejoin { group, transfer, answers }))
     }
 
     /// Town: let a member of a replaced group rejoin, once, before that
-    /// group's last epoch.
+    /// group's last epoch, if its answers clear it.
     pub fn answer_rejoin(&mut self, r: &Rejoin) -> Result<JoinReply, String> {
         let now = self.epoch_now()?;
-        let terms = self.refill_terms()?;
         let s = self.view.scheme().clone();
         let op = self.operator.as_ref().ok_or("only the town's registrar rejoins members")?;
         if r.group != op.registrar.group_public_key {
             return Err("not the town's current group".into());
         }
-        let old = s.group_of(&r.cred.0).filter(|g| **g != r.group).cloned().ok_or("not a credential of a group the town replaced")?;
+        let old = s.group_of(&r.answers.transfer.0).filter(|g| **g != r.group).cloned().ok_or("not a credential of a group the town replaced")?;
         let last = op.trust.old_groups.iter().find(|g| g.group == old).map(|g| g.until).ok_or("not a group the town replaced")?;
         if now >= last {
             return Err("too late: that group's members could rejoin only until its last epoch".into());
         }
-        if !s.verify(&r.cred, &rejoin_bytes(&r.group, &r.transfer), Some(&rejoin_basename(&r.group)), &r.sig) {
-            return Err("the rejoin isn't signed".into());
-        }
-        let nym = s.nym(&r.sig).ok_or("the rejoin carries no pseudonym")?;
-        if r.standing.credential != r.cred || !r.standing.covers(&terms.cheats) || !r.standing.verify(&s) {
-            return Err("the rejoin lacks standing".into());
-        }
-        let reply = op.registrar.issue(&r.transfer)?;
+        let id = self.check_answers(&r.answers, &r.transfer)?;
         let op = self.operator.as_mut().unwrap();
-        if !op.rejoined.insert(nym) {
-            return Err("that member has already rejoined".into());
-        }
+        let reply = op.registrar.issue(&r.transfer)?;
+        op.devices.get_mut(&id).unwrap().transfer = Credential(reply.credential.clone());
         self.save()?;
         Ok(reply)
     }

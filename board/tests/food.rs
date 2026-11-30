@@ -33,9 +33,6 @@ fn meet(a: &mut Node, b: &mut Node) {
     a.absorb_bundle(&bb);
     a.outbox.clear();
     b.outbox.clear();
-    let (sa, sb) = (a.standings(), b.standings());
-    b.absorb_standings(sa);
-    a.absorb_standings(sb);
 }
 
 fn balance(n: &Node) -> u64 {
@@ -46,12 +43,8 @@ fn pay(payer: &mut Node, payee: &mut Node, inv: &Invoice) {
     payer.check_invoice(inv).unwrap();
     let offer = payer.offer(inv).unwrap();
     let lacks: Vec<Prefix> = payee.lacks(&offer);
-    let mut p = payer.propose(&offer, &lacks, &pave_protocol::cheat_list(&payer.view)).unwrap();
-    let mut v = payee.judge(&p);
-    if let PayVerdict::NeedStanding(list) = v {
-        p = payer.propose(&offer, &[], &list).unwrap();
-        v = payee.judge(&p);
-    }
+    let p = payer.propose(&offer, &lacks).unwrap();
+    let v = payee.judge(&p);
     assert_eq!(v, PayVerdict::Accept);
     let rec = payer.pay_invoice(inv, offer.state).unwrap();
     let ack = payee.take_payment(&rec).unwrap();

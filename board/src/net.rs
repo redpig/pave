@@ -9,9 +9,9 @@ use crate::bulletin::{Clock, Submission, TokenGrant, TokenRequest, TokenTerms};
 use crate::node::{Bundle, Have, Node, RefillRequest, RefillTerms};
 use crate::pay::{Ack, Invoice, Offer, PayVerdict, Prefix, Proposal};
 use pave_kernel::Record;
-use crate::swap::{Quote, QuoteRequest, SwapOutcome, SwapRequest, Verdict};
+use crate::swap::{Quote, QuoteRequest, SwapOutcome, SwapRequest};
 use pave_kernel::{Credential, Hash};
-use pave_protocol::{SignedTicket, Standing};
+use pave_protocol::SignedTicket;
 use pave_protocol::gossip::{self, Hint, Proof, Want};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
@@ -48,8 +48,6 @@ pub enum Wire {
     Verdict(PayVerdict),
     Payment(Box<Record>),
     Ack(Box<Ack>),
-    /// Proofs that the credentials a wallet paid from aren't known cheats.
-    Standing(Vec<Standing>),
     /// Boards: the server's clock, post tokens from the mint, a post and the
     /// server's retire of its token, and fetching what a reader lacks from
     /// any node holding a copy.
@@ -213,10 +211,6 @@ pub fn serve_peer(node: Arc<Mutex<Node>>, mut s: TcpStream, service: &str) -> st
                 Wire::RefillTerms(_) | Wire::Tickets(_) | Wire::Refused(_) | Wire::Quote(_) | Wire::Swapped(_) | Wire::Invoice(_) | Wire::Lacks(_) | Wire::Verdict(_) | Wire::Ack(_) | Wire::Posted(_) | Wire::Clock(_) | Wire::TokenTerms(_) | Wire::Granted(_) | Wire::Posts(_) | Wire::Kept | Wire::EvidenceList(_) | Wire::Challenge(_) | Wire::Nac(_) => {
                     Wire::Refused("unexpected".into())
                 }
-                Wire::Standing(v) => {
-                    n.absorb_standings(v);
-                    Wire::Standing(n.standings())
-                }
             };
             let _ = n.save();
             r
@@ -246,15 +240,8 @@ pub fn meet(node: &Arc<Mutex<Node>>, addr: &str) -> std::io::Result<(Vec<pave_ke
         }
         _ => vec![],
     };
-    // Now both sides know the same cheats: swap standing against them.
-    let mine = n.standings();
-    let sent2 = write_msg(&mut s, &Wire::Standing(mine))?;
-    let (reply, got2) = read_msg(&mut s)?;
-    if let Wire::Standing(v) = reply {
-        n.absorb_standings(v);
-    }
     let _ = n.save();
-    Ok((new, sent + got + sent2 + got2))
+    Ok((new, sent + got))
 }
 
 /// Two-tier gossip with a peer. Returns (compressed bytes each way, extended bytes received, wants sent).
@@ -331,15 +318,8 @@ fn ask(s: &mut TcpStream, m: &Wire) -> std::io::Result<Wire> {
 /// Swap the coin at `state` with the town: a quote first, then the transfer.
 pub fn swap(node: &Arc<Mutex<Node>>, addr: &str, state: Hash) -> std::io::Result<SwapResult> {
     let mut s = connect(node, addr)?;
-    let mut cheats = pave_protocol::cheat_list(&node.lock().unwrap().view);
-    let quote = loop {
-        let req = node.lock().unwrap().quote_request(state, &cheats).map_err(std::io::Error::other)?;
-        let Wire::Quote(q) = ask(&mut s, &Wire::QuoteAsk(Box::new(req)))? else { return Err(std::io::Error::other("unexpected reply")) };
-        match &q.verdict {
-            Verdict::NeedStanding(list) if *list != cheats => cheats = list.clone(),
-            _ => break q,
-        }
-    };
+    let req = node.lock().unwrap().quote_request(state).map_err(std::io::Error::other)?;
+    let Wire::Quote(quote) = ask(&mut s, &Wire::QuoteAsk(Box::new(req)))? else { return Err(std::io::Error::other("unexpected reply")) };
     let req = node.lock().unwrap().swap_request(&quote).map_err(std::io::Error::other)?;
     let to = req.to.clone();
     let Wire::Swapped(out) = ask(&mut s, &Wire::Swap(Box::new(req)))? else { return Err(std::io::Error::other("unexpected reply")) };
@@ -419,20 +399,14 @@ pub fn pay(node: &Arc<Mutex<Node>>, addr: &str, amount: u64, memo: &str) -> std:
         n.offer(&inv).map_err(std::io::Error::other)?
     };
     let Wire::Lacks(lacks) = step(&mut s, &mut r, "offer", &Wire::Offer(Box::new(offer.clone())))? else { return Err(std::io::Error::other("unexpected reply")) };
-    let mut cheats = pave_protocol::cheat_list(&node.lock().unwrap().view);
-    let mut sent_records = false;
-    loop {
-        let p = node.lock().unwrap().propose(&offer, if sent_records { &[] } else { &lacks }, &cheats).map_err(std::io::Error::other)?;
-        sent_records = true;
-        match step(&mut s, &mut r, "proposal", &Wire::Proposal(Box::new(p)))? {
-            Wire::Verdict(PayVerdict::Accept) => break,
-            Wire::Verdict(PayVerdict::NeedStanding(list)) if list != cheats => cheats = list,
-            Wire::Verdict(v) => {
-                refuse(&mut r, format!("{v:?}"));
-                return Ok(r);
-            }
-            _ => return Err(std::io::Error::other("unexpected reply")),
+    let p = node.lock().unwrap().propose(&offer, &lacks).map_err(std::io::Error::other)?;
+    match step(&mut s, &mut r, "proposal", &Wire::Proposal(Box::new(p)))? {
+        Wire::Verdict(PayVerdict::Accept) => {}
+        Wire::Verdict(v) => {
+            refuse(&mut r, format!("{v:?}"));
+            return Ok(r);
         }
+        _ => return Err(std::io::Error::other("unexpected reply")),
     }
     let rec = node.lock().unwrap().pay_invoice(&inv, offer.state).map_err(std::io::Error::other)?;
     match step(&mut s, &mut r, "payment", &Wire::Payment(Box::new(rec.clone())))? {

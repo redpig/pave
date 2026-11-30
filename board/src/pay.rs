@@ -8,8 +8,8 @@
 //!    the coin's provenance (8-byte prefixes). Nothing else about the
 //!    payer's wallet is revealed, and no coin is revealed before the invoice.
 //! 3. **Lacks.** The payee answers with the ids it doesn't already have.
-//! 4. **Proposal.** The payer sends just those records, the tickets they
-//!    name, and its standing. The payee judges the coin as it stands.
+//! 4. **Proposal.** The payer sends just those records and the tickets they
+//!    name. The payee judges the coin as it stands.
 //! 5. **Payment.** Only on an accept does the payer sign: a transfer, or a
 //!    split with change, committing to the invoice's memo.
 //! 6. **Ack.** The payee checks the payment and signs its record id with the
@@ -21,7 +21,7 @@
 
 use crate::node::{apply_ok, Node};
 use pave_kernel::{Credential, Hash, Op, Record, Scheme, Sig};
-use pave_protocol::{check, cheat_list, head, SignedTicket, Standing};
+use pave_protocol::{check, head, SignedTicket};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -55,13 +55,11 @@ pub struct Proposal {
     pub state: Hash,
     pub records: Vec<Record>,
     pub tickets: Vec<SignedTicket>,
-    pub standing: Standing,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PayVerdict {
     Accept,
-    NeedStanding(Vec<(Vec<u8>, Vec<u8>)>),
     Refuse(String),
 }
 
@@ -185,16 +183,14 @@ impl Node {
         offer.ids.iter().filter(|p| !have.contains(*p)).copied().collect()
     }
 
-    /// Payer: the records the payee lacks, the tickets they name, and standing
-    /// against `cheats`.
-    pub fn propose(&self, offer: &Offer, lacks: &[Prefix], cheats: &[(Vec<u8>, Vec<u8>)]) -> Result<Proposal, String> {
+    /// Payer: the records the payee lacks and the tickets they name.
+    pub fn propose(&self, offer: &Offer, lacks: &[Prefix]) -> Result<Proposal, String> {
         let want: BTreeSet<&Prefix> = lacks.iter().collect();
         let records: Vec<Record> = self.provenance(&offer.state).into_iter().filter(|r| want.contains(&prefix(&r.id()))).collect();
         let coin = self.view.coin(&offer.state).ok_or("the coin is gone")?;
         let named: BTreeSet<&Credential> = records.iter().flat_map(|r| std::iter::once(&r.signer).chain(crate::node::op_recipients(&r.op))).chain(coin.history.iter()).collect();
         let tickets = self.know.tickets.values().filter(|t| named.contains(&t.ticket.credential)).cloned().collect();
-        let standing = Standing::prove(self.view.scheme(), self.key_for(&coin.holder), &coin.holder, cheats).ok_or("this wallet is a known cheat")?;
-        Ok(Proposal { to: offer.to.clone(), state: offer.state, records, tickets, standing })
+        Ok(Proposal { to: offer.to.clone(), state: offer.state, records, tickets })
     }
 
     /// Payee: judge the coin as it stands.
@@ -207,19 +203,12 @@ impl Node {
         for t in &p.tickets {
             self.know.add_ticket(&s, t.clone());
         }
-        if p.standing.verify(&s) {
-            self.know.add_standing(&s, p.standing.clone());
-        }
         let Some(coin) = self.view.coin(&p.state).cloned() else { return PayVerdict::Refuse("unknown coin, or already spent".into()) };
         if coin.amount < amount {
             return PayVerdict::Refuse("the coin doesn't cover the invoice".into());
         }
         if coin.schema != self.invoiced_credit(&p.to) {
             return PayVerdict::Refuse("the coin is in another credit than the invoice".into());
-        }
-        let cheats = cheat_list(&self.view);
-        if !self.know.standing.get(&coin.holder).is_some_and(|st| st.covers(&cheats)) {
-            return PayVerdict::NeedStanding(cheats);
         }
         if self.retired_hop(&p.state).is_some() {
             return PayVerdict::Refuse("a hop ticketed in a group the town replaced, past its last epoch".into());

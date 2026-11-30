@@ -22,16 +22,16 @@
 //!   names a dispatch is handed only to a key with that dispatch's ticket,
 //!   taken only by checking it with the dispatch trusted, and paid only to
 //!   such keys (see [`crate::parcel`]).
-//! - **Banning outlasts the day.** A ruling puts the courier's (basename,
-//!   pseudonym) on dispatch's ruled list. Both pseudonyms come from the
-//!   member credential, so every later check-in and shift request needs
-//!   its standing against the list, on any day, under any slot. The ruling
-//!   also revokes that request's group, which stops its keys.
+//! - **A ruling stops the request's keys.** It revokes the group of the
+//!   shift request the ruled key came from, on dispatch's own ticks, so
+//!   nobody takes from those keys. A ruling isn't a proven double spend, so
+//!   nothing more singles the courier out (as in Briolette): the slots
+//!   still bound its later requests.
 //! - **A lost phone** isn't dispatch's business beyond a second check-in:
 //!   the parcel's token is reminted by its shipper to whoever has the
 //!   package and its label code (see [`crate::parcel`]).
 
-use crate::bulletin::{now, Cheat, CLOCK_SLACK};
+use crate::bulletin::{now, CLOCK_SLACK};
 use crate::request::{Expect, Linkage, Request, RequestSpec};
 use crate::node::{apply_ok, Node};
 use pave_kernel::hash::{hash_of, Hash};
@@ -54,6 +54,10 @@ pub struct Roster {
     /// The clerk that signs shift tickets and badges and rolls the ticks.
     pub clerk: Credential,
 }
+
+/// What a check-in or shift request is made for: today.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShiftTerms(pub u64);
 
 /// What members and couriers know about a dispatch: its roster, the
 /// members' group key, and the records that set up its ticks.
@@ -188,7 +192,6 @@ pub struct Book {
     pub checked_in: BTreeMap<u64, BTreeSet<Vec<u8>>>,
     /// Shift request pseudonyms today, to see which are linked.
     pub requests: crate::slots::Seen,
-    pub ruled: Vec<Cheat>,
     pub revoked: BTreeMap<u32, u32>,
     /// Badges: each courier id's identity key and ticket group. Who the
     /// courier is stays with the co-op, outside pave.
@@ -215,7 +218,7 @@ impl Node {
         apply_ok(&mut self.view, &first)?;
         let roll = Issuer::new();
         let d = Dispatch { roster: Roster { id: first.output(0), label: label.into(), clerk }, roll: roll.group_public_key.clone(), records: vec![budget, first] };
-        let book = Book { dispatch: d.clone(), roll, shifts: BTreeMap::new(), days: BTreeMap::new(), checked_in: BTreeMap::new(), requests: Default::default(), ruled: vec![], revoked: BTreeMap::new(), badges: BTreeMap::new() };
+        let book = Book { dispatch: d.clone(), roll, shifts: BTreeMap::new(), days: BTreeMap::new(), checked_in: BTreeMap::new(), requests: Default::default(), revoked: BTreeMap::new(), badges: BTreeMap::new() };
         self.operator.as_mut().unwrap().dispatches.insert(d.id, book);
         self.save()?;
         Ok(d)
@@ -226,21 +229,21 @@ impl Node {
         self.book(id)?.roll.issue(req)
     }
 
-    /// Dispatch: today's day and ruled list, for a shift request.
-    pub fn shift_terms(&self, id: &Hash) -> Result<(u64, Vec<Cheat>), String> {
-        Ok((today(), self.book(id)?.ruled.clone()))
+    /// Dispatch: today's day, for a check-in or a shift request.
+    pub fn shift_terms(&self, id: &Hash) -> Result<ShiftTerms, String> {
+        self.book(id)?;
+        Ok(ShiftTerms(today()))
     }
 
     /// Courier: check in for today: a join to the day's group, signed by
     /// the member credential under the day's check-in basename.
-    pub fn check_in(&self, d: &Dispatch, card: &MemberCard, terms: &(u64, Vec<Cheat>)) -> Result<(PendingKey, CheckIn), String> {
+    pub fn check_in(&self, d: &Dispatch, card: &MemberCard, terms: &ShiftTerms) -> Result<(PendingKey, CheckIn), String> {
         let (pending, join) = PendingKey::generate(&pave_scheme_briolette::join_nonce());
-        let req = d.check_in_spec().sign(&card.key, &d.roll, terms.0, 0, CheckInBody { dispatch: d.id, join }, &terms.1, &[], &[])?;
+        let req = d.check_in_spec().sign(&card.key, &d.roll, terms.0, 0, CheckInBody { dispatch: d.id, join }, &[], &[])?;
         Ok((pending, req))
     }
 
-    /// Dispatch: answer a check-in: today, a member, with standing against
-    /// every ruling. A member who checked in already today (a new phone) is
+    /// Dispatch: answer a check-in: today, a member. A member who checked in already today (a new phone) is
     /// linked to it and counted once.
     pub fn answer_check_in(&mut self, req: &CheckIn) -> Result<CheckedIn, String> {
         let book = self.book(&req.body.dispatch)?;
@@ -249,7 +252,7 @@ impl Node {
             return Err("check in for today".into());
         }
         let members = d.members();
-        let v = d.check_in_spec().verify(req, members.iter().map(|(n, g)| (n, g)), &book.ruled, &[])?;
+        let v = d.check_in_spec().verify(req, members.iter().map(|(n, g)| (n, g)), &[])?;
         let book = self.book_mut(&req.body.dispatch)?;
         let issuer = book.days.entry(req.period).or_insert_with(Issuer::new);
         let reply = issuer.issue(&req.body.join)?;
@@ -272,14 +275,14 @@ impl Node {
 
     /// Courier: ask for shift tickets for `n` fresh keys, as a member who
     /// checked in today.
-    pub fn shift_request(&mut self, d: &Dispatch, card: &MemberCard, day: &DayCard, terms: &(u64, Vec<Cheat>), n: usize) -> Result<ShiftRequest, String> {
+    pub fn shift_request(&mut self, d: &Dispatch, card: &MemberCard, day: &DayCard, terms: &ShiftTerms, n: usize) -> Result<ShiftRequest, String> {
         let creds: Vec<Credential> = (0..n).map(|_| self.view.scheme().credential(&self.key)).collect();
         let slot = self.slots.take(&d.id, terms.0, SHIFT_SLOTS);
-        d.shift_spec().sign(&card.key, &d.roll, terms.0, slot, ShiftBody { dispatch: d.id, creds }, &terms.1, &[], &[(&day.key, &day.group)])
+        d.shift_spec().sign(&card.key, &d.roll, terms.0, slot, ShiftBody { dispatch: d.id, creds }, &[], &[(&day.key, &day.group)])
     }
 
-    /// Dispatch: answer a shift request: today, a member with standing
-    /// against every ruling, who checked in today. Requests past the slots
+    /// Dispatch: answer a shift request: today, a member who checked in
+    /// today. Requests past the slots
     /// are served and linked to an earlier one.
     pub fn answer_shift(&mut self, req: &ShiftRequest) -> Result<Vec<SignedTicket>, String> {
         let book = self.book(&req.body.dispatch)?;
@@ -293,7 +296,7 @@ impl Node {
         }
         let day = book.days.get(&req.period).ok_or("nobody has checked in today")?;
         let members = d.members();
-        let v = d.shift_spec().verify(req, members.iter().map(|(n, g)| (n, g)), &book.ruled, &[Expect::Shown(&day.group_public_key)]).map_err(|e| if e.contains("extra signature") { "check in first: no day credential".to_string() } else { e })?;
+        let v = d.shift_spec().verify(req, members.iter().map(|(n, g)| (n, g)), &[Expect::Shown(&day.group_public_key)]).map_err(|e| if e.contains("extra signature") { "check in first: no day credential".to_string() } else { e })?;
         let nym = v.nym;
         let used: BTreeSet<u32> = book.shifts.values().flatten().map(|(g, _)| *g).collect();
         let group = loop {
@@ -421,13 +424,10 @@ impl Node {
     }
 
     /// Dispatch: rule a courier out, by a key it took a parcel under: the
-    /// pseudonym of the request that key came from goes on the ruled list,
-    /// and that request's group is revoked.
+    /// group of the request that key came from is revoked.
     pub fn rule_courier(&mut self, id: &Hash, key: &Credential) -> Result<(), String> {
         let book = self.book(id)?;
-        let ((day, slot, nym), groups) = book.shifts.iter().find(|(_, ks)| ks.iter().any(|(_, c)| c == key)).map(|(k, ks)| (k.clone(), ks.iter().map(|(g, _)| *g).collect::<Vec<_>>())).ok_or("not a key this dispatch issued")?;
-        let cheat = (book.dispatch.shift_spec().basename(day, slot), nym);
-        self.book_mut(id)?.ruled.push(cheat);
+        let groups = book.shifts.values().find(|ks| ks.iter().any(|(_, c)| c == key)).map(|ks| ks.iter().map(|(g, _)| *g).collect::<Vec<_>>()).ok_or("not a key this dispatch issued")?;
         self.tick_dispatch(id, &groups)
     }
 

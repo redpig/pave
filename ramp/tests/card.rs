@@ -905,7 +905,7 @@ fn verdict(payer: &mut Node, payee: &mut Node, inv: &pave_board::pay::Invoice) -
     payer.check_invoice(inv).unwrap();
     let offer = payer.offer(inv).unwrap();
     let lacks = payee.lacks(&offer);
-    let p = payer.propose(&offer, &lacks, &pave_protocol::cheat_list(&payer.view)).unwrap();
+    let p = payer.propose(&offer, &lacks).unwrap();
     payee.judge(&p)
 }
 
@@ -1222,27 +1222,30 @@ fn paid_on_by_an_uncertified_shop() {
     assert!(g.paid() > 0);
     let st = share(stall_id);
     assert_eq!((st.fair, st.covered + st.paid()), (0, 495), "paid directly: {st:?}");
-    // The pop-up's two payments are reported, and the town holds it: it
-    // can't show standing for new tickets. Vic, the victim, isn't held.
+    // The pop-up's two payments are reported, and the town holds it: at the
+    // next roll the groups of the tickets it asked for with those are
+    // revoked, so a coin it pays from them is refused. No pseudonym is
+    // held: a wallet answers only proven double-spend challenges. Vic, the
+    // victim, isn't held.
     let holds: Vec<_> = ev.iter().filter_map(|e| match e { CardEvent::Hold { record } => Some(record.clone()), _ => None }).collect();
     assert_eq!(holds.len(), 2, "{ev:?}");
     // A record whose signature isn't its signer's can't get anyone held.
     let mut forged = holds[0].clone();
     forged.signer = vic.receive().unwrap();
     assert!(town.hold(&forged).unwrap_err().contains("isn't signed"));
-    for r in &holds {
-        town.hold(r).unwrap();
-    }
-    let terms = town.refill_terms().unwrap();
-    assert!(popup.refill_request(&terms, 4).unwrap_err().contains("cheat"), "held from new tickets");
-    let t = town.answer_refill(&vic.refill_request(&terms, 4).unwrap()).unwrap();
+    let held: BTreeSet<u32> = holds.iter().flat_map(|r| town.hold(r).unwrap().groups).collect();
+    let vics: BTreeSet<u32> = vic.know.tickets.values().filter(|t| vic.mine.contains(&t.ticket.credential)).map(|t| t.ticket.group).collect();
+    assert!(!held.is_empty() && held.is_disjoint(&vics));
+    let mut all: Vec<&mut Node> = vec![&mut vic, &mut popup];
+    next_epoch(&mut town, &mut all);
+    assert!(held.iter().all(|g| town.operator.as_ref().unwrap().revoked.contains_key(g)));
+    let t = town.answer_refill(&vic.refill_request(&town.refill_terms().unwrap(), 4).unwrap()).unwrap();
     vic.take_tickets(t);
-    // Once it comes forward and the town clears it, it can refill again.
+    // Once it comes forward and the town clears it, the groups come back.
     for r in &holds {
         town.clear_hold(&r.id()).unwrap();
     }
-    let terms = town.refill_terms().unwrap();
-    town.answer_refill(&popup.refill_request(&terms, 4).unwrap()).unwrap();
+    assert!(held.iter().all(|g| !town.operator.as_ref().unwrap().revoked.contains_key(g)));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

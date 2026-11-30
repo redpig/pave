@@ -20,14 +20,15 @@ Checked in [`pave-protocol`](../protocol) (`protocol/tests/protocol.rs`).
 | `FirstSeenWins` (`overwrite`) | CivicGossip, CivicTiered | `View::apply` keeps the first spend | `offline_double_spend_is_detected_and_names_only_the_signer`, `epoch_equivocation_is_a_kernel_conflict` |
 | `EpochDetected` (`noepochevidence`, `honestrepeat`) | CivicSequences | `epochs::roll` spends the current epoch state, so two versions are a kernel conflict | `epoch_equivocation_is_a_kernel_conflict` |
 | `HonestAcceptsInDate` (`ignoreexpiry`, `nolimit`, `latestonly`) | CivicSequences, CivicGossip, CivicTiered | `accept::check`: soft expiry on the last hop, hard expiry from the first ticket, each against its own sequence; transfer limit. CivicGossip checks the same rule; CivicTiered keeps the earlier, stricter rule (soft expiry on every ticket), which doesn't interact with what it checks about hints | `recipients_honor_soft_expiry_and_the_kernel_doesnt`, `expiry_follows_the_last_hop_and_the_mint`, `a_stale_sender_is_refused`, `transfer_limit_is_honored`, `revoked_groups_are_refused_per_issuer` |
-| `Contained`, `NoStranding` (`nowindow`, `nolasthop`) | CivicStanding | `accept::check`: a revoked group stops the last hop always, earlier hops within `Policy::revocation_window` of the revocation | `revocation_taints_history_only_within_its_window` |
+| `Contained`, `NoStranding` (`nolasthop`, `history`) | CivicRevocation | `accept::check`: a revoked group stops the payer, the last hop, and no earlier hop (#67); `check_invoice` refuses a revoked payee | `revocation_stops_the_payer_not_earlier_hops`, `ticket_groups_are_the_wallets` |
 | `HonestNoKnownCheat` (`ignoreevidence`) | CivicGossip, CivicTiered | `accept::check` refuses flagged senders | `known_cheats_are_refused` |
 | `NoForgedEpoch` (`forge`) | CivicGossip, CivicTiered | Epochs come only from signed rolls; `Knowledge::add_epoch_data` keeps data only if a roll commits to it; `Knowledge::add_ticket` verifies the clerk | `epochs_roll_and_commit_their_data`, `tickets_must_come_from_a_trusted_clerk` |
 | `KnownIsSigned` (`hintepoch`) | CivicTiered | `epochs::head` reads only the view's signed records | `false_head_hints_never_advance_an_epoch` |
 | `NoFalseFlag` with hints (`trusthint`); witness `NoFalseHintDelay` | CivicTiered | Hints never reach `View::flagged`; `Policy::wait_on_hints` can only hold off a coin | `false_fork_hints_only_delay` |
 | `HintsSuffice` (`notrigger`) | CivicTiered | `gossip::wants` asks per hint; `gossip::serve` answers only with proofs | `hints_suffice_across_a_relay` |
-| `CheatStopped` (`nostanding`), `NoFalseFlag` (`fakeevidence`) | CivicStanding | `accept::check` requires the sender's `Standing` once any cheat is known; `nonrevoked::prove` refuses for the cheat's key | `senders_show_standing_once_cheats_are_known`, `anyone_can_prove_they_are_not_the_cheat_except_the_cheat`, `the_whole_story_on_ecdaa` |
-| `ClassContained` (`noclassrevoke`) | CivicStanding | `Node::roll_epoch` revokes every group a closed class was given | `the_whole_story_on_ecdaa` |
+| `KnownStopped`, `NoFalseFlag` (`fakeevidence`) | CivicRevocation | `accept::check` refuses the credential evidence names (`refuse_known_cheats`); nothing more offline (#49) | `a_known_double_spend_burdens_no_honest_sender`, `the_whole_story_on_ecdaa` |
+| `LinkedRevoked` (`nolink`) | CivicRevocation | `Node::challenge_new` at each roll revokes `cheat_groups`: the groups of the tickets asked for under the double spender's request pseudonym that epoch (#59) | `the_whole_story_on_ecdaa`, `ticket_groups_are_the_wallets`, `payments` (pay) |
+| `CheatOut` (`noreplace`), `NoFalseEviction` (`anyevict`) | CivicRevocation | `Node::challenge_new` replaces the double spender's class's access group; `answer_access_rejoin` evicts the device whose answer is the challenge's pseudonym (#60) | `the_whole_story_on_ecdaa` |
 | `GossipDiscloses` (`gossiprecords`) | CivicGossip, CivicTiered | `gossip::serve` sends only epoch rolls and evidence | `hints_suffice_across_a_relay` |
 
 ## Mutation checks
@@ -45,17 +46,14 @@ The tests were checked against injected faults matching the TLA+ fault names. Ea
 | `ignoreevidence` | Flagged senders are accepted | 2 |
 | `notrigger` | Fork hints never start a request | 2 |
 | `hintepoch` | Unsigned head hints count toward the known epoch | 2 |
-| `nostanding` | Standing is never required | 2 |
-| `identityproof` | The prover skips its own cheat check and the verifier accepts T = identity | 2 |
 | `nocap` | Ticket `max_spend` is never checked | 2 |
 | `norate` | Ticket requests aren't counted per epoch | 1 |
-| `noclassrevoke` | Closing a class doesn't revoke its groups | 1 |
-| `nowindow` | A revoked group anywhere in the history stops the coin | 1 |
+| `history` | A revoked group anywhere in the history stops the coin | 1 |
+| `nolink`, `noreplace`, `anyevict` | Eviction (board/src/eviction.rs): no linked groups revoked; no access group replaced; any answer evicts | 1 each |
 | `softall` | Soft expiry checks every ticket, not just the last hop | 2 |
 | `nohard` | Hard expiry is never checked | 1 |
 | `nodedupe` (reports) | Every report counts, not each person once per issue | 1 |
 | `ignoreruling` (reports) | A report ruled malicious still counts | 1 |
-| `nostanding` (reports) | A report counts without standing against earlier rulings | 1 |
 | `anypermit` (reports) | Any mirrored permit in a reply covers the issue | 1 |
 | `anymirror` (reports) | Permits and rulings from anyone count | 1 |
 | `anythread` (reports) | A report counts under its issue whatever thread it names | 1 |

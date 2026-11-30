@@ -134,7 +134,7 @@ fn the_clerk_is_rotated() {
     alice.check_invoice(&inv).unwrap();
     let offer = alice.offer(&inv).unwrap();
     let lacks = bob.lacks(&offer);
-    let p = alice.propose(&offer, &lacks, &pave_protocol::cheat_list(&alice.view)).unwrap();
+    let p = alice.propose(&offer, &lacks).unwrap();
     assert_eq!(bob.judge(&p), pave_board::pay::PayVerdict::Accept);
     // Carol hasn't heard of the new clerk: she won't pay to its ticket.
     assert!(carol.check_invoice(&inv).unwrap_err().contains("doesn't trust"));
@@ -158,7 +158,7 @@ fn the_clerk_is_rotated() {
     meet(&mut alice, &mut bob);
     let offer = alice.offer(&inv).unwrap();
     let lacks = bob.lacks(&offer);
-    let p = alice.propose(&offer, &lacks, &pave_protocol::cheat_list(&alice.view)).unwrap();
+    let p = alice.propose(&offer, &lacks).unwrap();
     assert!(matches!(bob.judge(&p), pave_board::pay::PayVerdict::Refuse(e) if e.contains("UntrustedClerk")), "{:?}", bob.judge(&p));
     // The town restarts with its new clerk, and goes on rolling and issuing.
     drop(town);
@@ -207,7 +207,7 @@ fn ticket_lifetimes_by_class_and_refresh() {
         sam.check_invoice(&inv).unwrap();
         let offer = sam.offer(&inv).unwrap();
         let lacks = hal.lacks(&offer);
-        let p = sam.propose(&offer, &lacks, &pave_protocol::cheat_list(&sam.view)).unwrap();
+        let p = sam.propose(&offer, &lacks).unwrap();
         hal.judge(&p)
     };
     assert!(matches!(verdict(&mut sam, &mut hal, 1), pave_board::pay::PayVerdict::Refuse(e) if e.contains("Expired")), "two epochs, not four");
@@ -248,7 +248,7 @@ fn ticket_lifetimes_by_class_and_refresh() {
     meet(sam, &mut hal);
     assert!(sam.check_invoice(&inv).unwrap_err().contains("never committed"));
     let offer = sam.offer(&inv).unwrap();
-    let p = sam.propose(&offer, &hal.lacks(&offer), &pave_protocol::cheat_list(&sam.view)).unwrap();
+    let p = sam.propose(&offer, &hal.lacks(&offer)).unwrap();
     let rec = sam.pay_invoice(&inv, p.state).unwrap();
     hal.take_payment(&rec).unwrap();
     let s2 = hal.view.scheme().clone();
@@ -375,7 +375,7 @@ fn the_registrar_is_rotated() {
         from.check_invoice(&inv)?;
         let offer = from.offer(&inv)?;
         let lacks = to.lacks(&offer);
-        let p = from.propose(&offer, &lacks, &pave_protocol::cheat_list(&from.view))?;
+        let p = from.propose(&offer, &lacks)?;
         match to.judge(&p) {
             pave_board::pay::PayVerdict::Accept => {}
             v => return Err(format!("{v:?}")),
@@ -433,7 +433,7 @@ fn a_coin_carries_its_mint_and_nothing_older() {
     let inv = cy.invoice_for(500, pave_kernel::hash::Hash([1; 32])).unwrap();
     dee.check_invoice(&inv).unwrap();
     let offer = dee.offer(&inv).unwrap();
-    let p = dee.propose(&offer, &cy.lacks(&offer), &pave_protocol::cheat_list(&dee.view)).unwrap();
+    let p = dee.propose(&offer, &cy.lacks(&offer)).unwrap();
     assert!(matches!(cy.judge(&p), pave_board::pay::PayVerdict::Accept));
 
     // A mint the bundle doesn't vouch for: Cy's own key, minting cash from a
@@ -655,6 +655,13 @@ fn ticket_groups_are_the_wallets() {
     assert!(town.answer_refill(&alice.refill_request_in(&town.refill_terms().unwrap(), vec![9]).unwrap()).unwrap_err().contains("revoked"));
     let t = town.answer_refill(&alice.refill_request(&town.refill_terms().unwrap(), 4).unwrap()).unwrap();
     assert!(t.iter().all(|t| ![7, 9].contains(&t.ticket.group)));
+    // A revocation lapses once every ticket issued in the group before it
+    // has expired, so the list stays bounded by a ticket lifetime.
+    let life = town.view.schema(&town.town.cash).unwrap().soft_expiry.unwrap();
+    for _ in 0..life {
+        town.roll_epoch(BTreeSet::new(), BTreeSet::new()).unwrap();
+    }
+    assert!(!town.operator.as_ref().unwrap().revoked.contains_key(&7), "lapsed");
     // With all but three groups revoked, a wallet chooses among those three;
     // with none left, it doesn't ask.
     let left: BTreeSet<u32> = [20, 21, 22].into_iter().collect();

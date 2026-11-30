@@ -238,7 +238,7 @@ impl Node {
 
     /// Voter: ask for a vote coin held under `cred`, anonymously.
     pub fn vote_request(&self, e: &Election, card: &VoterCard, cred: &Credential) -> VoteRequest {
-        e.spec().sign(&card.key, &e.districts[&card.district], 0, 0, VoteBody { election: e.id, cred: cred.clone() }, &[], &[], &[]).expect("no ruled list for votes")
+        e.spec().sign(&card.key, &e.districts[&card.district], 0, 0, VoteBody { election: e.id, cred: cred.clone() }, &[], &[]).expect("a vote request signs")
     }
 
     /// Mint: answer a vote request inside the legal window. A pseudonym seen
@@ -252,7 +252,7 @@ impl Node {
         if !e.open_at(t) {
             return Err("outside the legal window".into());
         }
-        let v = e.spec().verify(req, e.districts.iter(), &[], &[]).map_err(|err| if err.contains("member") { "not on any district's roll".to_string() } else { err })?;
+        let v = e.spec().verify(req, e.districts.iter(), &[]).map_err(|err| if err.contains("member") { "not on any district's roll".to_string() } else { err })?;
         let (district, nym) = (v.group, v.nym);
         let prior = a.issued.get(&nym).cloned();
         let mut tick = None;
@@ -384,7 +384,7 @@ impl Node {
         }
         let s = self.view.scheme().clone();
         self.know.add_ticket(&s, t.clone());
-        let policy = Policy { require_standing: false, honor_ticket_caps: false, ..Policy::wallet([(e.clerk.clone(), e.sequence)].into_iter().collect()) };
+        let policy = Policy { honor_ticket_caps: false, ..Policy::wallet([(e.clerk.clone(), e.sequence)].into_iter().collect()) };
         pave_protocol::check(&self.view, &self.know, state, &sub.record.signer, &policy).map_err(|r| format!("vote refused: {r:?}"))?;
         match self.view.apply(&sub.record) {
             Ok(pave_kernel::Applied::Accepted) => {}

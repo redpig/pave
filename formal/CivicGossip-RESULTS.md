@@ -72,7 +72,7 @@ The three-person run outgrew this two-core workspace. It is worth finishing on a
 6. **What evidence identifies.** The pseudonym K is per basename, so evidence names the coin and the ticket credential it was held under (with that ticket's group number). It does not name the cheater's other coins or tickets.
    - Offline, a peer can refuse that coin (both forks and everything descended from them) and that ticket.
    - A peer can also choose to treat that ticket's group as suspect until the next epoch. That slows down innocent members of the group.
-   - Reaching the cheater's other tickets took the clerk and the challenge test in Briolette. In pave, standing does it: see [CivicStanding](CivicStanding-RESULTS.md).
+   - Reaching the cheater's other tickets takes the clerk: at its next roll it revokes the cheater's linked ticket groups and replaces its class's access group, and the cheater is evicted when it rejoins, as in Briolette (#59, #60): see [CivicRevocation](CivicRevocation-RESULTS.md).
    - The simulation's cheater has only one coin, so "refuse that coin" equals "refuse the cheater" there. A cheater with many coins limits the benefit to the forked coins, plus the group if peers quarantine it.
 
 ## Benefit (gossip_sim.py, 200 seeds)

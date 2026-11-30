@@ -14,7 +14,7 @@ Pave gives you very few primitives, listed in the toolkit's kernel table. A syst
 4. **What is counted or limited**: pseudonyms from basename signatures.
 5. **Whose clock counts**: tick sequences, and which a recipient trusts.
 6. **Where checks run**: at whoever receives, serves, pays or tallies.
-7. **How things are fixed after a loss or a lie**: revocation, standing, remints, evidence.
+7. **How things are fixed after a loss or a lie**: revocation, eviction, remints, evidence.
 
 If something you want doesn't fit one of these, look harder before adding to the kernel. Every application so far has fit, and the toolkit's rule is that a pattern adds no object types of its own.
 
@@ -107,7 +107,7 @@ Every request to a mint in pave is the same type ([`request.rs`](../board/src/re
 | `Period` | (domain, scope, period) | One pseudonym per holder per period: counting |
 | `Scope` | (domain, scope) | One pseudonym per holder for the whole scope: one live coin |
 
-A request is signed by a group credential with standing against the mint's ruled list. It can also be signed under another basename (a pseudonym for a purpose, as counted posts are) or by another group's credential with no basename (showing membership, as a courier's day credential is). The mint checks all of it with one call. Because the spec is data, an app can build any mint's requests from a profile's description.
+A request is signed by a group credential. It can also be signed under another basename (a pseudonym for a purpose, as counted posts are) or by another group's credential with no basename (showing membership, as a courier's day credential is). The mint checks all of it with one call. Because the spec is data, an app can build any mint's requests from a profile's description.
 
 ### Budgets, not caps: slots
 
@@ -125,7 +125,6 @@ A slotted basename can't count people: one person shows up under several pseudon
 
 - **Check in.** A member joins the period's own issuer group with a join signed under (mint, period). Distinct pseudonyms are the count, and a second check-in is linked, so it counts once.
 - **Show the period credential.** Later requests are also signed by the credential the check-in gave, with no basename. That proves "counted this period" and links nothing.
-- **Keep bans on the long-lived credential.** Sign check-ins and requests with the roll credential too, under their own basenames, so standing against a ruled list works across periods. A period credential is a fresh key each period, so a ban on it would end with the period.
 
 This is the town's own layering (class, access credential, refills) applied one level down. Dispatch's daily courier credential is the example.
 
@@ -133,7 +132,7 @@ This is the town's own layering (class, access credential, refills) applied one 
 
 - **Prefer a budget to a cap.** Slots give unlinkable requests up to the budget and linked ones after; a hard refusal past a count turns every edge case (a lost phone, a long day) into a failure.
 - **The span you enforce is the span that's linkable.** Longer spans enforce more and reveal more. An election-long pseudonym can recognize a voter who lost a phone, but it also links that voter's requests all election. Choose deliberately.
-- **Bans must outlive the basename.** A day pseudonym can't stop a banned courier tomorrow. Put the ruled (basename, pseudonym) on a list, and require **standing** against the list with every request. The ruled holder can't produce it, nobody else is affected, and nobody learns who was ruled. Boards and dispatch both do this.
+- **A ban lasts as long as its basename.** A ruling revokes the ticket group of the request the ruled key came from, which stops that request's keys and nothing else. A day pseudonym can't stop a banned courier tomorrow, and pave adds no proof that a holder isn't on a list, following Briolette: no new cryptography where the signatures suffice. Keeping someone out longer means a basename that spans the ban, which links every request in that span. Boards and dispatch revoke the ruled group and leave the rest to the slots, since a ruling isn't a proven double spend.
 - **The authority fixes the basename, not the requester.** If a requester can pick the basename, they pick a fresh one to dodge a limit. So the day must be today; the thread must be the issue's id, derived from the issue's content; the election is the one being run. Check that at the mint.
 - **Name the deployment in it.** Put the mint's or election's id in the basename (`("pave/election/v1", election_id)`), so two elections, two co-ops or two towns never share a pseudonym.
 - **Give it a domain string and a version.** `"pave/dispatch/v1"`, so a basename can't be confused with one from another protocol, and you can change it later.
@@ -151,7 +150,7 @@ This is the town's own layering (class, access credential, refills) applied one 
 | One basename for two purposes | Counting in one purpose links the holder in the other |
 | A hard cap on requests per period | Turns a lost phone or a busy day into a refusal; use slots, and link past the budget |
 | Counting people with a slotted basename | One person appears under several pseudonyms; count with a check-in of its own |
-| A basename for the person's lifetime, "to be safe" | Links everything they ever do with that mint; use the shortest span that enforces what you need, and standing for bans |
+| A basename for the person's lifetime, "to be safe" | Links everything they ever do with that mint; use the shortest span that enforces what you need |
 | Anonymous keys where someone must answer for their conduct | Nobody can be held to account; use a badge on a stable key |
 | Deriving the basename from the content of a free-text field | Two people describing one thing differently become two topics; derive it from structured fields (a category and a cell, as reports do) |
 
@@ -162,7 +161,7 @@ The kernel has no time. Time in pave is a **tick sequence**: an indivisible coin
 - **Use the town's epochs** when your freshness and revocation can follow the town's rhythm: refills, post tokens.
 - **Run your own ticks** when revocation is driven by events, not time. An election ticks when a coin is reissued; dispatch ticks on a ruling. Nothing waits for the town's next epoch.
 - **Leave legal time to the law.** If a deadline is set in wall-clock terms by someone outside the system (polling hours, a court's extension), give the schema no expiry and check the window where the mint and the recipient act. Let the authority move it.
-- **Freshness is the recipient's choice.** A recipient's policy names which clerks it trusts, each with its sequence; whether it honors expiry; its revocation window; whether it requires standing. A board server, a booth and a courier's wallet each set their own.
+- **Freshness is the recipient's choice.** A recipient's policy names which clerks it trusts, each with its sequence; whether it honors expiry; and its revocation window. A board server, a booth and a courier's wallet each set their own.
 - **Get a clock before signing.** If a recipient checks a clock or a window, ask it for its clock first and sign with that. Otherwise a holder can spend a state on something the recipient will refuse. Board posts and ballots both work this way.
 
 ## 6. Put checks where things move
@@ -171,15 +170,15 @@ Every refusal belongs at a point where something changes hands. List them:
 
 | Where | Runs | Examples |
 |---|---|---|
-| **A receiver taking a state** | The ordinary acceptance check (tickets from trusted clerks, expiry, revocation, standing), plus the profile's checks | A courier taking a parcel; a board server taking a post token; a booth taking a vote |
+| **A receiver taking a state** | The ordinary acceptance check (tickets from trusted clerks, expiry, revocation, known double spends), plus the profile's checks | A courier taking a parcel; a board server taking a post token; a booth taking a vote |
 | **A giver choosing whom to give to** | That the recipient's key qualifies | A dispatched parcel handed only to shift keys; the courier shows its ticket with the key, because meets carry tickets only for keys that records already name |
 | **A payer** | That each payee qualifies and hasn't cheated | A shipper pays only shift keys, and never a courier with evidence against it |
 | **A reader or tallier** | Every record, from the mint to the final retire, and the tags | A board copy; an election tally |
-| **A mint** | Roll membership, the basename's scope, caps, standing, request times | Every request handler |
+| **A mint** | Roll membership, the basename's scope, caps, request times | Every request handler |
 
 Two habits:
 
-- **A check that the honest client already does must also be done by the server.** A ruled wallet won't build a request it can't prove standing for, so the server's check never runs in an honest test. Test it with a request built on the terms from before the ruling. Several of pave's mutation checks found exactly this gap.
+- **A check that the honest client already does must also be done by the server.** An honest wallet never signs a slot past the budget, so the mint's slot check never runs in an honest test. Test it with a request signed by hand. Several of pave's mutation checks found exactly this gap.
 - **Make the server's "took it" a kernel record.** A board server retires the post token, a booth retires the vote coin. The retire is the proof the author holds, and a copy can't fake it.
 
 ## 7. Plan for loss and lies
@@ -187,8 +186,8 @@ Two habits:
 | Problem | Tool | Example |
 |---|---|---|
 | Someone uses a state twice | Nothing to build: kernel evidence names the signer's group | A double handoff, a double vote, a double assignment |
-| A credential or batch must stop working | Revoke its ticket group on your ticks | A ruled courier's day keys; a reissued vote coin |
-| A person must stop taking part, unnamed | Standing against a ruled list | A ruled reporter; a banned courier |
+| A credential or batch must stop working | Revoke its ticket group on your ticks | A ruled courier's day keys; a ruled report's tokens; a reissued vote coin |
+| A double spender must stop taking part, unnamed | Eviction: the double spend becomes a proven challenge that each member answers once, at rejoin, under the transfer credential it was issued ([`eviction.rs`](../board/src/eviction.rs)) | The town's double spender |
 | A device is lost with a state on it | Remint, layered on a state that never leaves the issuer | A parcel's lineage coin ([`parcel.rs`](../board/src/parcel.rs)) |
 | A device is lost and the holder can prove who they are to the mint | Reissue under the same pseudonym, revoking the old group | A voter coming back to the vote mint |
 
@@ -223,7 +222,7 @@ Before writing code:
 - [ ] Every mint names its capability, schema and budget per request.
 - [ ] Every request basename has a stated span, a deployment id, a domain string and a version, and the mint fixes it.
 - [ ] Every limit is a slot budget with linking past it, not a refusal; every count is a check-in of its own.
-- [ ] Every ban outlives its basename through standing.
+- [ ] Every ban's length is its basename's span, chosen knowing what that span links.
 - [ ] Every tick sequence names who rolls it and when; every legal window is a wall-clock check.
 - [ ] Every point where something moves has its checks listed, at the server as well as the client.
 - [ ] Every loss has a recovery, and every recovery that mints again is layered so a second one is a double spend.
@@ -249,7 +248,7 @@ Members borrow tools; a tool goes back to the library or straight to the next bo
 | Shown | **Library membership**: a roll |
 | Mint | The library holds a budget of tool tokens, one per tool it owns |
 | Basename | **(library, week, slot)** for borrow requests: a member's first few borrows a week can't be linked to each other; more are served and linked, so the library sees heavy borrowing without knowing who. If the library wants to count distinct borrowers, a weekly check-in under (library, week) does it |
-| Bans | A member who keeps tools goes on the ruled list; standing of the member credential keeps them out in any week, under any slot |
+| Bans | A ruling against a member who keeps a tool revokes the group of the request its key came from, on the library's ticks. A ruling isn't a proven double spend, so it doesn't follow the member into later weeks; the slots bound how much anyone borrows |
 | Clock | The library's own ticks for revocation; due dates are wall-clock terms in the loan's receipt |
 | Checks | The library hands a tool only to a key with a membership ticket for this week; a borrower takes after the usual coin checks |
 | Loss | A lost phone with a tool token on it: the member brings the tool back and the library remints, layered on a lineage coin per tool. A lost tool is a dispute, with the custody chain as evidence |
@@ -270,4 +269,4 @@ Workers at a co-op kitchen trade shifts.
 | Loss | A lost phone: the scheduler remints the shift, layered on a lineage coin per shift; proof is the staff roll credential, under the (kitchen, week) pseudonym |
 | Said | A board for offering and asking for shifts; an accept is a transfer of the shift token, as a job's accept is |
 
-Both are assembled from parts that already exist: rolls, budgets, custody tokens, layered remints, a period basename with standing for bans, own ticks, wall-clock windows, and a board. If your system needs something that isn't on this list, write down why before reaching for the kernel.
+Both are assembled from parts that already exist: rolls, budgets, custody tokens, layered remints, a period basename, own ticks, wall-clock windows, and a board. If your system needs something that isn't on this list, write down why before reaching for the kernel.

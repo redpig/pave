@@ -27,7 +27,7 @@
 //!   a post to any website would. The host sees the connection; the post
 //!   shows only what's in it.
 
-use crate::bulletin::{purpose, Cheat, Copy};
+use crate::bulletin::{purpose, Copy};
 use crate::node::Node;
 use pave_kernel::hash::{hash_of, Hash};
 use pave_kernel::Scheme;
@@ -181,13 +181,6 @@ fn ruled_reports(copy: &Copy) -> BTreeSet<Hash> {
         ReportMsg::Ruling { report, malicious: true } => Some(report),
         _ => None,
     }).collect()
-}
-
-/// The board mint's ruled list from this board: the tag of every report
-/// ruled malicious. A token request needs standing against all of them.
-pub fn ruled(copy: &Copy) -> Vec<Cheat> {
-    let ruled = ruled_reports(copy);
-    copy.items().iter().filter(|i| i.post.kind == "report" && ruled.contains(&i.id)).filter_map(|i| i.cheat()).collect()
 }
 
 /// The ticket groups of reports ruled malicious, revoked at the next roll.

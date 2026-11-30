@@ -21,9 +21,6 @@ fn meet(a: &mut Node, b: &mut Node) {
     a.absorb_bundle(&bb);
     a.outbox.clear();
     b.outbox.clear();
-    let (sa, sb) = (a.standings(), b.standings());
-    b.absorb_standings(sa);
-    a.absorb_standings(sb);
 }
 
 fn gossip_to(from: &Node, to: &mut Node) {
@@ -41,13 +38,9 @@ fn pay(payer: &mut Node, payee: &mut Node, amount: u64) -> Result<usize, String>
     payer.check_invoice(&inv)?;
     let offer = payer.offer(&inv)?;
     let lacks: Vec<Prefix> = payee.lacks(&offer);
-    let mut p = payer.propose(&offer, &lacks, &pave_protocol::cheat_list(&payer.view))?;
+    let p = payer.propose(&offer, &lacks)?;
     let sent = p.records.len();
-    let mut v = payee.judge(&p);
-    if let PayVerdict::NeedStanding(list) = v {
-        p = payer.propose(&offer, &[], &list)?;
-        v = payee.judge(&p);
-    }
+    let v = payee.judge(&p);
     if v != PayVerdict::Accept {
         return Err(format!("{v:?}"));
     }
@@ -86,7 +79,7 @@ fn payments() {
     alice.check_invoice(&inv).unwrap();
     let offer = alice.offer(&inv).unwrap();
     let lacks = bob.lacks(&offer);
-    let p = alice.propose(&offer, &lacks, &[]).unwrap();
+    let p = alice.propose(&offer, &lacks).unwrap();
     assert_eq!(bob.judge(&p), PayVerdict::Accept);
     let rec = alice.pay_invoice(&inv, offer.state).unwrap();
     let _lost = bob.take_payment(&rec).unwrap();
@@ -96,8 +89,12 @@ fn payments() {
     assert!(alice.pending.is_empty());
     assert!(bob.take_payment(&rec).is_err(), "the invoice is settled");
 
-    // A cheat is refused: carol double-spends, bob learns of it, and her
-    // other coin can't get through the handshake.
+    // A double spend, as in Briolette: carol double-spends, and bob learns
+    // of it. Offline that stops the credential she double spent under, and
+    // nothing else: her other coin still gets through. When the town has
+    // the evidence and rolls an epoch, it revokes her linked ticket groups
+    // (her enrollment's), so her other coin is refused as a revoked payer,
+    // and challenges her device, which is evicted when it next rejoins.
     let coins = carol.my_coins();
     let to_a = alice.receive().unwrap();
     carol.cheat(coins[0].state, to_a).unwrap();
@@ -106,9 +103,15 @@ fn payments() {
     carol.cheat(coins[0].state, to_b).unwrap();
     meet(&mut carol, &mut bob);
     meet(&mut alice, &mut bob);
-    assert!(!pave_protocol::cheat_list(&bob.view).is_empty());
-    let err = pay(&mut carol, &mut bob, 20).unwrap_err();
-    assert!(err.contains("known cheat") || err.contains("NoStanding") || err.contains("Refuse"), "{err}");
+    assert_eq!(bob.view.evidence().count(), 1);
+    let other = carol.my_coins().into_iter().find(|c| c.state != coins[0].state).unwrap().state;
+    assert_eq!(bob.check(&other), Ok(()), "the other credential, offline");
+    meet(&mut bob, &mut town);
+    town.roll_epoch(BTreeSet::new(), BTreeSet::new()).unwrap();
+    assert_eq!(town.operator.as_ref().unwrap().challenges.len(), 1);
+    meet(&mut bob, &mut town);
+    meet(&mut carol, &mut bob);
+    assert!(matches!(bob.check(&other), Err(pave_protocol::Refusal::Revoked { .. })), "{:?}", bob.check(&other));
 
 
     // The payee judges the coin itself: once dave knows the town is past
@@ -211,26 +214,9 @@ fn invoices_name_their_credit() {
                     ..wrong.clone()
                 },
                 &lacks,
-                &pave_protocol::cheat_list(&alice.view),
             )
             .unwrap();
         let v = bob.judge(&p);
-        let v = if let PayVerdict::NeedStanding(list) = v {
-            bob.judge(
-                &alice
-                    .propose(
-                        &pave_board::pay::Offer {
-                            to: inv.to.clone(),
-                            ..wrong.clone()
-                        },
-                        &[],
-                        &list,
-                    )
-                    .unwrap(),
-            )
-        } else {
-            v
-        };
         assert_eq!(
             v,
             PayVerdict::Refuse("the coin is in another credit than the invoice".into())

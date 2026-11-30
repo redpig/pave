@@ -40,9 +40,6 @@ fn meet(a: &mut Node, b: &mut Node) {
     a.absorb_bundle(&bb);
     a.outbox.clear();
     b.outbox.clear();
-    let (sa, sb) = (a.standings(), b.standings());
-    b.absorb_standings(sa);
-    a.absorb_standings(sb);
 }
 
 /// The payer's side of a payment the payee has judged, up to the signed record.
@@ -51,7 +48,7 @@ fn pay_record(payer: &mut Node, payee: &mut Node, inv: &Invoice) -> pave_kernel:
     payer.check_invoice(inv).unwrap();
     let offer = payer.offer(inv).unwrap();
     let lacks = payee.lacks(&offer);
-    let p = payer.propose(&offer, &lacks, &pave_protocol::cheat_list(&payer.view)).unwrap();
+    let p = payer.propose(&offer, &lacks).unwrap();
     assert_eq!(payee.judge(&p), pave_board::pay::PayVerdict::Accept);
     payer.pay_invoice(inv, offer.state).unwrap()
 }
@@ -161,7 +158,7 @@ fn main() {
     ben.check_invoice(&inv).unwrap();
     let offer = ben.offer(&inv).unwrap();
     let lacks = cafe.lacks(&offer);
-    let p = ben.propose(&offer, &lacks, &pave_protocol::cheat_list(&ben.view)).unwrap();
+    let p = ben.propose(&offer, &lacks).unwrap();
     if let pave_board::pay::PayVerdict::Refuse(why) = cafe.judge(&p) {
         see("café", &format!("can't take that coin yet ({why}): it's been through too many hands"));
         let amount = held(&ben);

@@ -53,13 +53,9 @@ fn pay(a: &mut Node, b: &mut Node, amount: u64) -> Result<(usize, f64), String> 
     a.check_invoice(&inv).map_err(|e| format!("{e:?}"))?;
     let offer = a.offer(&inv)?;
     let lacks = b.lacks(&offer);
-    let mut p = a.propose(&offer, &lacks, &pave_protocol::cheat_list(&a.view)).unwrap();
+    let p = a.propose(&offer, &lacks).unwrap();
     let t = Instant::now();
-    let mut v = b.judge(&p);
-    if let PayVerdict::NeedStanding(list) = v {
-        p = a.propose(&offer, &[], &list).unwrap();
-        v = b.judge(&p);
-    }
+    let v = b.judge(&p);
     let judge_ms = t.elapsed().as_secs_f64() * 1e3;
     assert_eq!(v, PayVerdict::Accept);
     let rec = a.pay_invoice(&inv, offer.state).unwrap();

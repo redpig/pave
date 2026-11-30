@@ -220,8 +220,9 @@ pub struct Evidence {
 }
 
 impl Evidence {
-    /// The (basename, pseudonym) pair that identifies the cheat's key, for
-    /// asking anyone to prove they aren't it (`Scheme::prove_not_cheat`).
+    /// The (basename, pseudonym) pair that identifies the cheat's key: an
+    /// answer to the challenge under that basename with the same pseudonym is
+    /// the cheat's (board/src/eviction.rs).
     pub fn cheat(&self) -> (Vec<u8>, Vec<u8>) {
         (self.basename.as_bytes().to_vec(), self.nym.clone())
     }

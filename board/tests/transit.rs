@@ -28,9 +28,6 @@ fn meet(a: &mut Node, b: &mut Node) {
     a.absorb_bundle(&bb);
     a.outbox.clear();
     b.outbox.clear();
-    let (sa, sb) = (a.standings(), b.standings());
-    b.absorb_standings(sa);
-    a.absorb_standings(sb);
 }
 
 const HOUR: u64 = 3_600_000;
@@ -59,7 +56,7 @@ fn a_three_day_pass() {
     ben.check_invoice(&inv).unwrap();
     let offer = ben.offer(&inv).unwrap();
     let lacks = agency.lacks(&offer);
-    let p = ben.propose(&offer, &lacks, &pave_protocol::cheat_list(&ben.view)).unwrap();
+    let p = ben.propose(&offer, &lacks).unwrap();
     assert_eq!(agency.judge(&p), PayVerdict::Accept);
     let rec = ben.pay_invoice(&inv, offer.state).unwrap();
     let ack = agency.take_payment(&rec).unwrap();
