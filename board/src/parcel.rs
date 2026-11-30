@@ -203,8 +203,8 @@ pub struct Custody {
 impl Node {
     /// Operator: give a shipper a budget of `count` parcels, held by `to`.
     pub fn issue_parcel_budget(&mut self, to: Credential, count: u64) -> Result<Hash, String> {
-        let op = self.operator.as_ref().ok_or("only the town issues parcel budgets")?;
-        let rec = pave_kernel::sign(self.view.scheme(), &op.root, &op.root_cred, Op::IssueBudget { authority: self.town.genesis.rooting_capability(), schema: parcel_schema(), amount: count, to });
+        self.operator.as_ref().ok_or("only the town issues parcel budgets")?;
+        let rec = self.issue_budget(parcel_schema(), count, to)?;
         apply_ok(&mut self.view, &rec)?;
         self.save()?;
         Ok(rec.output(0))

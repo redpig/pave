@@ -75,14 +75,16 @@ pub struct Election {
     pub sequence: Hash,
     pub clerk: Credential,
     pub schema: Hash,
-    /// The public setup: the mint's capability, the ticks' budget and the
-    /// first tick.
+    /// The public setup: the root's delegation of issuing to the issuer key
+    /// at founding, the mint's capability the issuer hands on, the ticks'
+    /// budget and the first tick. Anyone with the town's genesis checks it.
     pub records: Vec<Record>,
 }
 
 impl Election {
-    pub fn mint(&self) -> &Record {
-        &self.records[0]
+    /// The records giving the mint its capability, the mint's own last.
+    pub fn mint(&self) -> &[Record] {
+        &self.records[..2]
     }
     /// The mint's request spec: the election is the basename, so one voter
     /// has one pseudonym for the whole election.
@@ -187,10 +189,10 @@ impl Node {
     pub fn open_election(&mut self, label: &str, districts: &[&str], choices: &[&str], opens: u64, closes: u64, revote: bool) -> Result<Election, String> {
         let op = self.operator.as_ref().ok_or("only the operator runs elections")?;
         let s = self.view.scheme().clone();
-        let auth = self.town.genesis.rooting_capability();
         let clerk = s.credential(&op.clerk);
-        let derive = sign(&s, &op.root, &op.root_cred, Op::Derive { parent: auth, rights: [rights::ISSUE.to_string()].into_iter().collect(), to: op.minter_cred.clone() });
-        let budget = sign(&s, &op.root, &op.root_cred, Op::IssueBudget { authority: auth, schema: epoch_schema(&format!("election {label}")), amount: 1, to: clerk.clone() });
+        let derive = sign(&s, &op.issuer, &op.issuer_cred, Op::Derive { parent: op.issuing, rights: [rights::ISSUE.to_string()].into_iter().collect(), to: op.minter_cred.clone() });
+        let issuing = self.view.records().iter().find(|r| r.output(0) == op.issuing).cloned().ok_or("no delegation to the issuer")?;
+        let budget = self.issue_budget(epoch_schema(&format!("election {label}")), 1, clerk.clone())?;
         let first = sign(&s, &op.clerk, &clerk, Op::Mint { budget: budget.output(0), schema: budget.op.issued_schema().ok_or("not a budget")?, amount: 1, to: clerk.clone(), change_to: clerk.clone() });
         for r in [&derive, &budget, &first] {
             apply_ok(&mut self.view, r)?;
@@ -208,7 +210,7 @@ impl Node {
             sequence: first.output(0),
             clerk,
             schema: vote_schema(label).id(),
-            records: vec![derive, budget, first],
+            records: vec![issuing, derive, budget, first],
         };
         let a = Authority { election: e.clone(), rolls, issued: BTreeMap::new(), revoked: BTreeMap::new(), ballots: vec![] };
         self.operator.as_mut().unwrap().elections.insert(e.id, a);

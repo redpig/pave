@@ -79,10 +79,10 @@ impl Node {
     /// Town: issue an agency a budget of `amount` passes of a schema of its
     /// own, labelled `label`, to `to`.
     pub fn issue_pass_budget(&mut self, label: &str, amount: u64, to: Credential) -> Result<PassInfo, String> {
-        let op = self.operator.as_ref().ok_or("only the town issues pass budgets")?;
+        self.operator.as_ref().ok_or("only the town issues pass budgets")?;
         let schema = pass_schema(label);
         let id = schema.id();
-        let rec = pave_kernel::sign(self.view.scheme(), &op.root, &op.root_cred, Op::IssueBudget { authority: self.town.genesis.rooting_capability(), schema, amount, to });
+        let rec = self.issue_budget(schema, amount, to)?;
         apply_ok(&mut self.view, &rec)?;
         self.save()?;
         Ok(PassInfo { label: label.into(), schema: id })

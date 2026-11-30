@@ -138,6 +138,12 @@ pub struct Operator {
     /// its key and the root signs nothing they need.
     pub scoper: HolderKey,
     pub scoper_cred: Credential,
+    /// Issues budgets after founding (ramps, parcels, passes, elections,
+    /// dispatch), on the right the root delegated once, `issuing`; the
+    /// trust bundle names it, so the root stays offline.
+    pub issuer: HolderKey,
+    pub issuer_cred: Credential,
+    pub issuing: Hash,
     pub cash_budget: Hash,
 }
 
@@ -450,6 +456,8 @@ impl Node {
         let roles_group = roles.group_public_key.clone();
         let s = BrioletteV1 { group_public_key: registrar.group_public_key.clone(), also: vec![roles.group_public_key.clone()] };
         let (root, clerk, minter, me, scoper) = (roles.join_locally(), roles.join_locally(), roles.join_locally(), roles.join_locally(), roles.join_locally());
+        let issuer = roles.join_locally();
+        let ic = s.credential(&issuer);
         let sc = s.credential(&scoper);
         let (rc, cc, mc) = (s.credential(&root), s.credential(&clerk), s.credential(&minter));
         let genesis = Genesis { label: label.into(), root_rules: ScopeRules::default(), rooting: rc.clone() };
@@ -465,6 +473,9 @@ impl Node {
         // The root delegates creating scopes, once; the scope key makes them.
         let scoping = sign(&s, &root, &rc, Op::Derive { parent: auth, rights: [rights::CREATE_SCOPE.to_string()].into_iter().collect(), to: sc.clone() });
         apply_ok(&mut view, &scoping)?;
+        // And issuing budgets, once, to the issuer key.
+        let issuing = sign(&s, &root, &rc, Op::Derive { parent: auth, rights: [rights::ISSUE.to_string()].into_iter().collect(), to: ic.clone() });
+        apply_ok(&mut view, &issuing)?;
         let jobs = sign(&s, &scoper, &sc, Op::CreateScope { parent: genesis.root_scope(), rules: ScopeRules::default(), authority: scoping.output(0) });
         apply_ok(&mut view, &jobs)?;
         let reports = sign(&s, &scoper, &sc, Op::CreateScope { parent: genesis.root_scope(), rules: ScopeRules::default(), authority: scoping.output(0) });
@@ -513,7 +524,7 @@ impl Node {
             held: vec![],
             holds: vec![],
             rejoined: BTreeSet::new(),
-            trust: TrustBundle { mints: vec![MintKey { schema: cash_schema().id(), holder: mc.clone(), until: None }], clerks: vec![ClerkKey { clerk: cc.clone(), sequence: seq.output(0), until: None }], classes: vec![], old_access: vec![], services: vec![], groups: vec![town.group_public_key.clone(), roles_group.clone()], old_groups: vec![], schemas: vec![cash_schema()], authorities: vec![RightKey { right: rights::CREATE_SCOPE.into(), holder: sc.clone() }] },
+            trust: TrustBundle { mints: vec![MintKey { schema: cash_schema().id(), holder: mc.clone(), until: None }], clerks: vec![ClerkKey { clerk: cc.clone(), sequence: seq.output(0), until: None }], classes: vec![], old_access: vec![], services: vec![], groups: vec![town.group_public_key.clone(), roles_group.clone()], old_groups: vec![], schemas: vec![cash_schema()], authorities: vec![RightKey { right: rights::CREATE_SCOPE.into(), holder: sc.clone() }, RightKey { right: rights::ISSUE.into(), holder: ic.clone() }] },
             attest: Default::default(),
             root,
             root_cred: rc,
@@ -522,6 +533,9 @@ impl Node {
             minter_cred: mc,
             scoper,
             scoper_cred: sc,
+            issuer,
+            issuer_cred: ic,
+            issuing: issuing.output(0),
             cash_budget: cash.output(0),
         };
         let mut node = Node {
@@ -573,6 +587,14 @@ impl Node {
         node.open_boards()?;
         node.save()?;
         Ok(node)
+    }
+
+    /// Operator: a budget of `amount` of `schema` for `to`, signed by the
+    /// issuer key under the right the root delegated at founding, so the
+    /// root needn't come online for it.
+    pub(crate) fn issue_budget(&self, schema: Schema, amount: u64, to: Credential) -> Result<Record, String> {
+        let op = self.operator.as_ref().ok_or("only the town issues budgets")?;
+        Ok(sign(self.view.scheme(), &op.issuer, &op.issuer_cred, Op::IssueBudget { authority: op.issuing, schema, amount, to }))
     }
 
     /// Operator: a fresh random ticket group for a batch from `class`.
@@ -690,6 +712,16 @@ impl Node {
             keep.insert(r.id(), r.clone());
             if let Op::CreateScope { authority, .. } = &r.op {
                 if let Some(d) = self.view.records().iter().find(|d| d.output(0) == *authority && matches!(d.op, Op::Derive { .. })).filter(|_| !vouched(r)) {
+                    keep.insert(d.id(), d.clone());
+                }
+            }
+        }
+        // The delegation to the issuer key, until a published bundle names it:
+        // what it issues (a parcel budget, an election) checks without it then.
+        let issuing = self.operator.as_ref().map(|op| (op.issuing, op.issuer_cred.clone()));
+        if let Some((cap, issuer)) = issuing {
+            if !self.know.trust().is_some_and(|b| b.authorizes(rights::ISSUE, &issuer)) {
+                if let Some(d) = self.view.records().iter().find(|d| d.output(0) == cap) {
                     keep.insert(d.id(), d.clone());
                 }
             }

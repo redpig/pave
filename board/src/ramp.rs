@@ -174,23 +174,10 @@ impl Node {
         amount: u64,
         to: Credential,
     ) -> Result<Hash, String> {
-        let op = self
-            .operator
-            .as_ref()
-            .ok_or("only the town issues ramp budgets")?;
+        self.operator.as_ref().ok_or("only the town issues ramp budgets")?;
         let schema = ramp_schema(label);
         let id = schema.id();
-        let rec = pave_kernel::sign(
-            self.view.scheme(),
-            &op.root,
-            &op.root_cred,
-            Op::IssueBudget {
-                authority: self.town.genesis.rooting_capability(),
-                schema,
-                amount,
-                to: to.clone(),
-            },
-        );
+        let rec = self.issue_budget(schema, amount, to.clone())?;
         apply_ok(&mut self.view, &rec)?;
         // The ramp's budget key is the one trusted to mint its credit.
         self.trust_mint(&id, &to)?;

@@ -445,6 +445,25 @@ fn a_new_member_starts_at_the_current_epoch() {
     let stranger = dee.receive().unwrap();
     let rogue = pave_kernel::sign(dee.view.scheme(), &dee.key, &stranger, pave_kernel::Op::CreateScope { parent: town.town.genesis.root_scope(), rules: Default::default(), authority: pave_kernel::hash::Hash([6; 32]) });
     assert!(dee.view.apply(&rogue).is_err(), "a scope by a key the bundle doesn't name");
+    // A budget the town issues after founding is the issuer key's, under the
+    // right the root delegated: a member takes it on that key, as it does
+    // an election's handing on of it. Before the first bundle, enrollment
+    // brought the delegation.
+    let shipper = dee.receive().unwrap();
+    let parcels = town.issue_parcel_budget(shipper, 5).unwrap();
+    let budget = town.view.creator(&parcels).unwrap().clone();
+    assert!(budget.signer != town.town.genesis.rooting);
+    assert_eq!(dee.view.apply(&budget), Ok(pave_kernel::Applied::Accepted));
+    let mut ann = ann;
+    assert_eq!(ann.view.apply(&budget), Ok(pave_kernel::Applied::Accepted));
+    let e = town.open_election("mayor", &["north"], &["yes", "no"], 0, u64::MAX, false).unwrap();
+    // Its public records start with the root's delegation from founding, so
+    // anyone can tally; everything since is the issuer's and the clerk's.
+    assert_eq!(e.records[0].output(0), town.operator.as_ref().unwrap().issuing);
+    for r in &e.records[1..] {
+        assert!(r.signer != town.town.genesis.rooting);
+        assert!(!matches!(dee.view.apply(r), Err(_)), "{:?}", dee.view.apply(r));
+    }
     let seq = town.town.sequence;
     let rolls = |n: &Node| n.view.records().iter().filter(|r| matches!(&r.op, pave_kernel::Op::Transfer { receipt, .. } if n.know.epoch_data.contains_key(receipt))).count();
     assert_eq!(rolls(&dee), 1, "the current epoch's roll, not thirty");

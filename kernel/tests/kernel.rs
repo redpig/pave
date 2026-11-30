@@ -433,6 +433,17 @@ fn a_right_is_exercised_on_its_key() {
     assert_eq!(w.apply(&scope), Ok(Applied::Accepted));
     assert!(w.scope(&scope.output(0)).is_some());
     check_all(&w).unwrap();
+    // A trusted key may hand on the right it's trusted for, from a parent
+    // this view hasn't seen; not another right, nor nothing.
+    w.trust_right(rights::ISSUE, BTreeSet::new());
+    let unseen = Hash([4; 32]);
+    let on = op(&scoper, Op::Derive { parent: unseen, rights: [rights::CREATE_SCOPE.to_string()].into_iter().collect(), to: other.cred.clone() });
+    assert_eq!(w.apply(&on), Ok(Applied::Accepted));
+    let wider = op(&scoper, Op::Derive { parent: unseen, rights: [rights::CREATE_SCOPE.to_string(), rights::ISSUE.to_string()].into_iter().collect(), to: other.cred.clone() });
+    assert_eq!(w.apply(&wider), Err(Reject::UnknownCapability(unseen)));
+    let none = op(&scoper, Op::Derive { parent: unseen, rights: BTreeSet::new(), to: other.cred.clone() });
+    assert_eq!(w.apply(&none), Err(Reject::UnknownCapability(unseen)));
+    check_all(&w).unwrap();
     // A capability the view does know is checked as ever: a trusted key
     // can't use one it doesn't hold.
     let theirs = op(&other, Op::CreateScope { parent: root_scope, rules: ScopeRules::default(), authority: auth });

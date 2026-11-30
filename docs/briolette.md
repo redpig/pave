@@ -96,7 +96,7 @@ Taken:
 6. **Retiring a rotated registrar's group.** Its credentials are ticketed only until a last epoch in the bundle, by which members rejoin the new group once each, and the town's own key moves at rotation (`board/src/rejoin.rs`).
 7. **Mints trusted by key alone.** A coin's provenance starts at its mint, as a token's base does; the bundle carries the gated schemas' definitions with their keys.
 8. **Epochs taken on the clerk's signature.** A new member starts from the epoch its enrollment hands over, and a wallet behind takes a later one from any peer: at epoch 30 a new member checks one roll, not thirty.
-9. **The root offline.** A scope key the bundle names creates the town's scopes, on a right the root delegated once; a member takes them on that key, so after the first bundle nothing it checks is the root's.
+9. **The root offline.** A scope key and an issuer key the bundle names create the town's scopes and issue every budget after founding, on rights the root delegated once; a member takes what they do on their keys, so after the first bundle nothing it checks is the root's.
 10. **A replaced registrar group dropped.** The town's role keys come from an issuer of their own, so a member-registrar rotation moves none; once what the old group's members signed for is dead, the bundle drops it (`drop_group`).
 
 Next:

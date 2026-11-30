@@ -306,12 +306,15 @@ pub struct Copy {
 }
 
 impl Copy {
-    /// An empty copy, given the record deriving the mint's capability, the
-    /// token schema and the clerk whose tickets count.
-    pub fn new(info: BoardInfo, scheme: S, genesis: Genesis, mint: &Record, schema: Hash, clerk: Credential) -> Result<Copy, String> {
+    /// An empty copy, given the records deriving the mint's capability (the
+    /// mint's own last), the token schema and the clerk whose tickets count.
+    pub fn new(info: BoardInfo, scheme: S, genesis: Genesis, mint: &[Record], schema: Hash, clerk: Credential) -> Result<Copy, String> {
         let mut view = View::new(scheme, genesis);
-        apply_ok(&mut view, mint).map_err(|e| format!("board mint: {e}"))?;
-        Ok(Copy { info, view, clerks: vec![(clerk, None)], schema, mint: mint.output(0), subs: BTreeMap::new(), order: vec![] })
+        for r in mint {
+            apply_ok(&mut view, r).map_err(|e| format!("board mint: {e}"))?;
+        }
+        let mint = mint.last().ok_or("no board mint")?.output(0);
+        Ok(Copy { info, view, clerks: vec![(clerk, None)], schema, mint, subs: BTreeMap::new(), order: vec![] })
     }
 
     /// The clerks whose tickets count, from the town's trust bundle.
@@ -446,7 +449,7 @@ impl Node {
     pub(crate) fn open_boards(&mut self) -> Result<(), String> {
         for info in self.board_infos() {
             if !self.boards.contains_key(&info.scope) {
-                let copy = Copy::new(info.clone(), self.view.scheme().clone(), self.town.genesis.clone(), &self.town.post_mint, self.town.posts, self.town.clerk.clone())?;
+                let copy = Copy::new(info.clone(), self.view.scheme().clone(), self.town.genesis.clone(), std::slice::from_ref(&self.town.post_mint), self.town.posts, self.town.clerk.clone())?;
                 self.boards.insert(info.scope, copy);
             }
         }

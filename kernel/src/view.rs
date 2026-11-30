@@ -455,17 +455,25 @@ impl<S: Scheme> View<S> {
                 e.scope = Some(Scope { id: rec.output(0), parent: Some(*parent), rules: rules.clone() });
             }
             Op::Derive { parent, rights, to } => {
-                let p = self.shared.get(parent).ok_or(Reject::UnknownCapability(*parent))?;
-                if p.holder != rec.signer {
-                    return Err(Reject::NotHolder(*parent));
-                }
-                if !rights.is_subset(&p.rights) {
-                    return Err(Reject::Widening);
-                }
+                let schema = match self.shared.get(parent) {
+                    Some(p) => {
+                        if p.holder != rec.signer {
+                            return Err(Reject::NotHolder(*parent));
+                        }
+                        if !rights.is_subset(&p.rights) {
+                            return Err(Reject::Widening);
+                        }
+                        p.schema
+                    }
+                    // A parent this view hasn't seen: a key trusted for
+                    // every right it hands on may hand them on.
+                    None if !rights.is_empty() && rights.iter().all(|r| self.trusted_rights.get(r).is_some_and(|k| k.contains(&rec.signer))) => None,
+                    None => return Err(Reject::UnknownCapability(*parent)),
+                };
                 e.shared = Some(Shared {
                     id: rec.output(0),
                     parent: Some(*parent),
-                    schema: p.schema,
+                    schema,
                     rights: rights.clone(),
                     holder: to.clone(),
                 });
